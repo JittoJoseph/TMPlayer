@@ -25,10 +25,13 @@
 # CI installs it and checks the file is there. The app's own updater does not use it: it replaces
 # the whole file, which works the same whether or not the information is embedded.
 #
-# Every native the app loads (TDLib inside the tdl-coroutines jar, libmpv and FFmpeg inside the
-# mediamp runtime jar) was linked against glibc 2.38 and GCC 13's libstdc++, which is the floor
-# for both: Ubuntu 24.04, Debian 13, Fedora 39, Mint 22, openSUSE Tumbleweed or Leap 16, RHEL 10,
-# Arch, or newer.
+# The floor is glibc 2.35 and GCC 12's libstdc++ (GLIBCXX_3.4.30): Ubuntu 22.04, Pop!_OS 22.04,
+# Debian 12, Mint 21, Fedora 36, openSUSE Leap 15.5, RHEL 9 or Arch, or newer (issue #30). The
+# published TDLib and libmpv were linked on Ubuntu 24.04 against glibc 2.38, so a release builds the
+# app image with -PtmplayerLinuxNatives=<dir>: desktop/build.gradle.kts then swaps in the TDLib,
+# libmpv, libmediampv and their six Ubuntu libraries that scripts/build-tdlib-linux.sh and
+# scripts/build-mpv-linux-2-35.sh build on Ubuntu 22.04, each checked against
+# natives/linux-2-35/PINS.txt. glibc-floor.sh checks the result (MAX_GLIBC, MAX_GLIBCXX).
 set -euo pipefail
 
 version="${1:?usage: package.sh <version> [tar] [appimage]}"
@@ -80,6 +83,17 @@ if command -v strip >/dev/null; then
   while IFS= read -r -d '' f; do
     if is_elf "$f"; then strip --strip-unneeded "$f" 2>/dev/null || true; fi
   done < <(find "$stage/lib/app" "$stage/lib/runtime" -type f \( -name '*.so' -o -name '*.so.*' -o -path '*/runtime/bin/*' \) -print0 2>/dev/null)
+fi
+
+# xwayland-satellite (MPL-2.0), built by scripts/build-xwayland-satellite-linux.sh: the app starts it
+# on a fractional output scale under sway and kin (XwaylandSatellite.kt). SATELLITE_DIR unset
+# (a local build) ships without it and the app falls back to a system one, or to soft text.
+if [ -n "${SATELLITE_DIR:-}" ]; then
+  [ -x "$SATELLITE_DIR/xwayland-satellite" ] || { echo "no xwayland-satellite in $SATELLITE_DIR" >&2; exit 1; }
+  mkdir -p "$stage/lib/satellite"
+  cp -a "$SATELLITE_DIR/." "$stage/lib/satellite/"
+  install -Dm644 "$SATELLITE_DIR/LICENSE" "$share/doc/tmplayer/LICENSE-xwayland-satellite-MPL-2.0.txt"
+  install -Dm644 "$SATELLITE_DIR/SOURCE.txt" "$share/doc/tmplayer/SOURCE-xwayland-satellite.txt"
 fi
 
 has() { local f; for f in "${formats[@]}"; do [ "$f" = "$1" ] && return 0; done; return 1; }

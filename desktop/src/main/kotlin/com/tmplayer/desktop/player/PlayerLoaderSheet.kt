@@ -14,9 +14,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -39,6 +37,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.tmplayer.data.MediaItem
 import com.tmplayer.data.OpeningStall
+import com.tmplayer.data.SeekWait
 import com.tmplayer.data.Td
 import com.tmplayer.data.Thumbnails
 import com.tmplayer.player.OpeningProgress
@@ -49,6 +48,8 @@ import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.player.PlayerLoader
 import com.tmplayer.ui.player.rememberLoaderContent
 import kotlinx.coroutines.delay
+import com.tmplayer.ui.components.PressButton
+import com.tmplayer.ui.components.PressOutlinedButton
 
 /**
  * The desktop's pre-roll: the shared [PlayerLoader] over the whole window while [phase] is
@@ -93,6 +94,13 @@ internal fun BoxScope.LoaderSheet(
     signals: (() -> OpeningProgress.Signals)? = null,
     /** Where the video starts, for "Finding 13:54"; 0 for the start. */
     startMs: Long = 0,
+    /**
+     * Once per wait at [OpeningStall.NUDGE_MS] with nothing arriving: the connections reopened and
+     * the playing file's stalled download dropped, as the phone does ([com.tmplayer.data.Td.nudgeForStream]
+     * with the file's id). Without the id a download TDLib calls active but that sends nothing was
+     * never asked for again.
+     */
+    onNudge: () -> Unit,
 ) {
     val s = LocalStrings.current
     val loading = phase as? Phase.Loading
@@ -102,7 +110,8 @@ internal fun BoxScope.LoaderSheet(
     val shown = last[0] ?: return
 
     val thumbnail by produceState(thumbnailOverride, item.thumbnailFileId) {
-        if (value != null || item.thumbnailFileId <= 0) return@produceState
+        // An 18+ video's frame is not even fetched while it is hidden (LG7).
+        if (value != null || item.thumbnailFileId <= 0 || com.tmplayer.ui.components.SensitiveGate.hidden(item)) return@produceState
         val frame = runCatching { Thumbnails.full(item.thumbnailFileId) }.getOrNull() ?: return@produceState
         // A square or upright thumbnail is, as a rule, the channel's logo: never shown big.
         if (frame.height > 0 && frame.width.toFloat() / frame.height >= 1.3f) value = frame
@@ -117,6 +126,7 @@ internal fun BoxScope.LoaderSheet(
     val buffered by rememberUpdatedState(bufferedMs)
     val measure by rememberUpdatedState(signals)
     val seeks by rememberUpdatedState(startMs > 0)
+    val nudge by rememberUpdatedState(onNudge)
     // The line, in stages ([OpeningProgress]); a new one for each wait.
     var opening by remember(item.fileId) { mutableStateOf(OpeningProgress()) }
     var line by remember(item.fileId) { mutableStateOf(0f) }
@@ -157,7 +167,7 @@ internal fun BoxScope.LoaderSheet(
             stage = opening.stage
             if (!nudged && OpeningStall.nudgeDue(local = (fraction ?: 0f) >= 1f, lastProgressAtMs = lastAt, nowMs = now)) {
                 nudged = true
-                com.tmplayer.data.Td.nudgeForStream()
+                nudge()
             }
             stalled = OpeningStall.stalled(opening = true, local = (fraction ?: 0f) >= 1f, lastProgressAtMs = lastAt, nowMs = now)
             fraction?.let { meter.sample((it * item.sizeBytes).toLong(), now) }
@@ -166,18 +176,36 @@ internal fun BoxScope.LoaderSheet(
             // The line as measured while bytes move, for choosing a lighter copy next time (CP80).
             // TDLib's bytes only: the player's reads include the start already on the disk.
             if (fraction != null && fraction != 1f && now == lastAt) com.tmplayer.player.LineSpeed.note(meter.bytesPerSec)
-            note = if (!speedNotes) {
-                null
-            } else if (now - started > SLOW_MS && rate >= StreamStats.MIN_MEANINGFUL_SPEED && (fraction ?: 0f) < 1f) {
+            // One decision for every screen (FQ1, StartVerdict).
+            val verdict = com.tmplayer.data.StartVerdict.of(
+                com.tmplayer.data.StartVerdict.Facts(
+                    waitedMs = now - started,
+                    quietMs = now - lastAt,
+                    local = (fraction ?: 0f) >= 1f,
+                    deviceOffline = false,
+                    bytesPerSec = rate,
+                    speedLimited = com.tmplayer.data.Td.speedLimitedNow(),
+                ),
+                slowAfterMs = SLOW_MS,
+            )
+            val speedLine = if (rate >= StreamStats.MIN_MEANINGFUL_SPEED) {
                 val figure = s.formatter.speed(rate)
-                val said = if (real) s.playerDownloadingRate(figure) else s.playerCachingRate(figure)
-                // Telegram's own cap on an account without Premium (CP83): said, nothing offered.
-                if (com.tmplayer.data.Td.speedLimitedNow()) said + "\n" + s.playerSpeedLimited else said
-            } else if (now - started > SLOW_MS && (fraction ?: 0f) < 1f && rate < StreamStats.MIN_MEANINGFUL_SPEED) {
-                // Nothing measurable arriving yet: said quietly, long before the stall sheet.
-                s.connectSlowTitle
+                if (real) s.playerDownloadingRate(figure) else s.playerCachingRate(figure)
             } else {
                 null
+            }
+            note = if (!speedNotes) {
+                null
+            } else {
+                when (verdict) {
+                    // Telegram's own cap on an account without Premium (CP83): said, nothing offered.
+                    com.tmplayer.data.StartVerdict.State.Quota -> listOfNotNull(speedLine, s.playerSpeedLimited).joinToString("\n")
+                    // Nothing measurable arriving yet: said quietly, long before the stall sheet.
+                    com.tmplayer.data.StartVerdict.State.Slow, com.tmplayer.data.StartVerdict.State.Stalled -> s.connectSlowTitle
+                    com.tmplayer.data.StartVerdict.State.Waiting ->
+                        speedLine.takeIf { now - started > SLOW_MS && (fraction ?: 0f) < 1f }
+                    com.tmplayer.data.StartVerdict.State.Offline -> null
+                }
             }
             delay(TICK_MS)
         }
@@ -202,6 +230,7 @@ internal fun BoxScope.LoaderSheet(
                 durationSec = item.durationSec,
                 thumbnail = thumbnail,
                 screenWidthPx = widthPx,
+                gated = item,
             )
             PlayerLoader(content = content, progress = progress, status = status, note = note)
             if (stalledOverride ?: stalled) {
@@ -213,6 +242,7 @@ internal fun BoxScope.LoaderSheet(
                     onDownloadFirst = onDownloadFirst,
                     onBack = onBack,
                     lighter = lighter,
+                    tries = tries,
                 )
             }
             Box(Modifier.align(Alignment.TopStart).padding(12.dp)) {
@@ -237,11 +267,20 @@ internal fun BoxScope.PlaybackStall(
     onDownloadFirst: (() -> Unit)?,
     onBack: () -> Unit,
     lighter: Pair<String, () -> Unit>? = null,
+    /** A seek is in flight: the wait after it is a seek's ([SeekWait]), given longer and counted afresh by each seek of a burst. */
+    seeking: Boolean = false,
+    /** As [LoaderSheet]'s: the connections reopened and the playing file's stalled download dropped, once per wait. */
+    onNudge: () -> Unit,
 ) {
     val fraction by rememberUpdatedState(downloaded)
     val buffered by rememberUpdatedState(bufferedMs)
+    val nudge by rememberUpdatedState(onNudge)
     var stalled by remember { mutableStateOf(false) }
     var tries by remember { mutableStateOf(0) }
+    var lastSeekAt by remember { mutableStateOf(0L) }
+    LaunchedEffect(seeking) {
+        if (seeking) lastSeekAt = System.currentTimeMillis()
+    }
     LaunchedEffect(buffering, tries) {
         stalled = false
         if (!buffering) return@LaunchedEffect
@@ -257,16 +296,18 @@ internal fun BoxScope.PlaybackStall(
                 lastFraction = fraction
                 lastBuffered = bufferedNow
             }
-            if (!nudged && OpeningStall.nudgeDue(local = (fraction ?: 0f) >= 1f, lastProgressAtMs = lastAt, nowMs = now)) {
+            val local = (fraction ?: 0f) >= 1f
+            // A wait that began with a seek is given longer, and each seek of a burst starts it again.
+            if (!nudged && SeekWait.nudgeDue(local, lastAt, lastSeekAt, now)) {
                 nudged = true
-                com.tmplayer.data.Td.nudgeForStream()
+                nudge()
             }
-            stalled = OpeningStall.stalled(opening = true, local = (fraction ?: 0f) >= 1f, lastProgressAtMs = lastAt, nowMs = now)
+            stalled = SeekWait.stalled(local, lastAt, lastSeekAt, now)
             delay(TICK_MS)
         }
     }
     if (buffering && stalled) {
-        StalledPanel(onRetry = { tries++; onRetry() }, onDownloadFirst = onDownloadFirst, onBack = onBack, midPlay = true, lighter = lighter)
+        StalledPanel(onRetry = { tries++; onRetry() }, onDownloadFirst = onDownloadFirst, onBack = onBack, midPlay = true, lighter = lighter, tries = tries)
     }
 }
 
@@ -278,6 +319,8 @@ private fun BoxScope.StalledPanel(
     onBack: () -> Unit,
     midPlay: Boolean = false,
     lighter: Pair<String, () -> Unit>? = null,
+    /** How often Try again was pressed in this wait: after one, the line says what else to try. */
+    tries: Int = 0,
 ) {
     val s = LocalStrings.current
     val link by Td.link.collectAsState()
@@ -290,9 +333,13 @@ private fun BoxScope.StalledPanel(
         ) {
             Text(if (midPlay) s.playerStalledMidTitle else s.playerStalledTitle, style = MaterialTheme.typography.headlineSmall, color = Color.White, textAlign = TextAlign.Center)
             Text(
-                when (OpeningStall.reason(link)) {
-                    OpeningStall.Reason.NoLine -> s.playerStalledNoLine
-                    OpeningStall.Reason.Slow -> if (midPlay) s.playerStalledMidSlow else s.playerStalledSlow
+                when {
+                    // Connected, Try again pressed, still nothing: not the same line again, but
+                    // what is left to try (HX111: a friend on Windows saw only the spinner).
+                    OpeningStall.saysBlocked(tries, link) -> s.playerStalledBlocked
+                    OpeningStall.reason(link) == OpeningStall.Reason.NoLine -> s.playerStalledNoLinePlain
+                    midPlay -> s.playerStalledMidSlow
+                    else -> s.playerStalledSlow
                 },
                 color = Color.White.copy(alpha = 0.8f),
                 textAlign = TextAlign.Center,
@@ -307,18 +354,18 @@ private fun BoxScope.StalledPanel(
                 Text(s.playerStalledDownloadHint, color = Color.White.copy(alpha = 0.65f), textAlign = TextAlign.Center)
             }
             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = onRetry, modifier = Modifier.focusRequester(focus)) { Text(s.commonTryAgain) }
+                PressButton(onClick = onRetry, modifier = Modifier.focusRequester(focus)) { Text(s.commonTryAgain) }
                 if (slow && lighter != null) {
-                    OutlinedButton(onClick = lighter.second) { Text(lighter.first, color = Color.White) }
+                    PressOutlinedButton(onClick = lighter.second) { Text(lighter.first, color = Color.White) }
                 }
                 if (onDownloadFirst != null) {
-                    OutlinedButton(onClick = onDownloadFirst) { Text(s.playerDownloadFirst, color = Color.White) }
+                    PressOutlinedButton(onClick = onDownloadFirst) { Text(s.playerDownloadFirst, color = Color.White) }
                 }
                 TextButton(onClick = onBack) { Text(s.playerGoBack, color = Color.White) }
             }
         }
     }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) { val _ = runCatching { focus.requestFocus() } }
 }
 
 private const val SLOW_MS = OpeningProgress.SPEED_NOTE_AFTER_MS

@@ -4,6 +4,8 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, type JSX } from 'solid-js'
 import { createWindowVirtualizer } from '@tanstack/solid-virtual'
 import { form } from '../form'
+import { FIRST_CONTROL, gridOwns, gridTarget, isTextField, rowOf } from './shellKeys'
+import { rowColumns } from './detailRow'
 
 /** One of the TV app's dp at this window's size, as tv.css's --dp: 960 x 540 dp fill the screen. */
 export const tvDp = () => Math.min(window.innerWidth / 960, window.innerHeight / 540)
@@ -32,23 +34,27 @@ export function VirtualGrid<T>(props: {
     const [top, setTop] = createSignal(0)
     const layout = () => props.layout(width() || el?.clientWidth || window.innerWidth)
     // Each row's first item and the one after its last: full rows of `cols`, a wide item alone.
-    const ranges = createMemo(() => {
-        const cols = layout().cols
-        const out: [number, number][] = []
-        let start = 0
-        props.items.forEach((item, i) => {
-            if (props.wide?.(item)) {
-                if (i > start) out.push([start, i])
-                out.push([i, i + 1])
-                start = i + 1
-            } else if (i + 1 - start === cols) {
-                out.push([start, i + 1])
-                start = i + 1
-            }
-        })
-        if (start < props.items.length) out.push([start, props.items.length])
-        return out
-    })
+    const ranges = createMemo(
+        () => {
+            const cols = layout().cols
+            const out: [number, number][] = []
+            let start = 0
+            props.items.forEach((item, i) => {
+                if (props.wide?.(item)) {
+                    if (i > start) out.push([start, i])
+                    out.push([i, i + 1])
+                    start = i + 1
+                } else if (i + 1 - start === cols) {
+                    out.push([start, i + 1])
+                    start = i + 1
+                }
+            })
+            if (start < props.items.length) out.push([start, props.items.length])
+            return out
+        },
+        [] as [number, number][],
+        { equals: (a, b) => a.length === b.length && a.every((r, i) => r[0] === b[i][0] && r[1] === b[i][1]) },
+    )
     const rows = () => ranges().length
     const measureTop = () => setTop(el.getBoundingClientRect().top + window.scrollY)
     onMount(() => {
@@ -83,24 +89,82 @@ export function VirtualGrid<T>(props: {
         const last = items[items.length - 1]
         if (props.onEnd && last && last.index >= rows() - 3) props.onEnd()
     })
+    // The numbers of the rows drawn now; the same numbers (so the same rows) while only their places move.
+    const rowNumbers = createMemo(
+        () => v.getVirtualItems().map((r) => r.index),
+        [] as number[],
+        { equals: (a, b) => a.length === b.length && a.every((n, i) => n === b[i]) },
+    )
+    // Space under the floating bar that a focused item must clear, and above the top edge.
+    const CLEAR_BOTTOM = 96
+    const CLEAR_TOP = 12
+    const primary = (li: Element | null) => li?.querySelector<HTMLElement>(FIRST_CONTROL) ?? null
+    const settle = (target: HTMLElement) => {
+        const r = target.getBoundingClientRect()
+        if (r.bottom > window.innerHeight - CLEAR_BOTTOM) window.scrollBy(0, r.bottom - (window.innerHeight - CLEAR_BOTTOM))
+        else if (r.top < CLEAR_TOP) window.scrollBy(0, r.top - CLEAR_TOP)
+    }
+    let frame = 0
+    onCleanup(() => cancelAnimationFrame(frame))
+    // Takes the keyboard to item `to`: drawn already, or scrolled to first (only a few rows are in the page) and taken a frame later.
+    const focusItem = (to: number) => {
+        cancelAnimationFrame(frame)
+        const take = () => {
+            const target = primary(el.querySelector(`li[data-item="${to}"]`))
+            if (!target) return false
+            target.focus({ preventScroll: true })
+            settle(target)
+            return true
+        }
+        if (take()) return
+        const row = rowOf(ranges(), to)
+        if (row < 0) return
+        v.scrollToIndex(row, { align: 'auto' })
+        let tries = 0
+        const wait = () => {
+            if (!take() && ++tries < 120) frame = requestAnimationFrame(wait)
+        }
+        frame = requestAnimationFrame(wait)
+    }
+    // The arrows, Home, End, Page keys walk the items, not the page (HX17); the TV's remote has its own walk (tv/focus.ts).
+    const onKeys = (e: KeyboardEvent) => {
+        if (e.defaultPrevented || form() === 'tv') return
+        const from = e.target instanceof Element ? e.target : null
+        const li = from?.closest('li[data-item]') ?? null
+        if (!li || !el.contains(li) || isTextField(from as HTMLElement) || from !== primary(li)) return
+        const at = Number((li as HTMLElement).dataset.item)
+        const mods = { ctrl: e.ctrlKey, alt: e.altKey, meta: e.metaKey, shift: e.shiftKey }
+        const to = gridTarget(e.key, mods, at, ranges(), Math.floor(window.innerHeight / layout().estimate))
+        // Home, End and the Page keys are spent even at an edge: the window's scroll would leave the keyboard on an off screen card.
+        if (to === null && !gridOwns(e.key, mods)) return
+        e.preventDefault()
+        if (to !== null) focusItem(to)
+    }
     return (
-        <div ref={el} class="vgrid" role="list" aria-label={props.label} style={{ height: `${v.getTotalSize()}px` }}>
-            <For each={v.getVirtualItems()}>
-                {(row) => {
-                    const first = () => ranges()[row.index]?.[0] ?? 0
-                    const cells = () => {
-                        const [a, b] = ranges()[row.index] ?? [0, 0]
-                        return props.items.slice(a, b)
-                    }
+        <div ref={el} class="vgrid" role="list" aria-label={props.label} style={{ height: `${v.getTotalSize()}px` }} onKeyDown={onKeys}>
+            {/* Keyed by the row's number: the virtualizer hands out new row objects at every scroll or
+                measure, and a row kept by its object was built again (and every card in it drawn again). */}
+            <For each={rowNumbers()}>
+                {(index) => {
+                    const row = () => v.getVirtualItems().find((r) => r.index === index)
+                    const first = () => ranges()[index]?.[0] ?? 0
+                    const cells = createMemo(
+                        () => {
+                            const [a, b] = ranges()[index] ?? [0, 0]
+                            return props.items.slice(a, b)
+                        },
+                        [] as T[],
+                        { equals: (a, b) => a.length === b.length && a.every((x, i) => x === b[i]) },
+                    )
                     return (
                         <ul
                             class={`vrow ${props.rowClass}`}
                             role="presentation"
-                            data-index={row.index}
+                            data-index={index}
                             ref={(r) => queueMicrotask(() => r.isConnected && v.measureElement(r))}
-                            style={{ transform: `translateY(${row.start - top()}px)`, '--cols': layout().cols }}
+                            style={{ transform: `translateY(${(row()?.start ?? 0) - top()}px)`, '--cols': layout().cols }}
                         >
-                            <For each={cells()}>{(item, i) => <li role="listitem" classList={{ wide: !!props.wide?.(item) }}>{props.children(item, first() + i())}</li>}</For>
+                            <For each={cells()}>{(item, i) => <li role="listitem" data-item={first() + i()} classList={{ wide: !!props.wide?.(item) }}>{props.children(item, first() + i())}</li>}</For>
                         </ul>
                     )
                 }}
@@ -119,4 +183,14 @@ export function cardLayout(width: number): GridLayout {
     const card = (width - gap * (cols - 1)) / cols
     // The 2:3 art, the name under it (two lines) and the facts.
     return { cols, estimate: Math.round(card * 1.5 + (dp ? 62 * dp : 6 + 36 + 4 + 16) + rowGap) }
+}
+
+/**
+ * The Details layout's rows: one across on a phone, up to three on a wide screen, never narrower
+ * than the apps' 340 dp (a TV's 520 dp), so a story line never stretches across a monitor.
+ */
+export function rowLayout(width: number): GridLayout {
+    const dp = form() === 'tv' ? tvDp() : 0
+    const [min, gap, rowGap, art] = dp ? [520 * dp, 12 * dp, 10 * dp, 96 * dp * 1.5 + 20 * dp] : window.innerWidth >= 840 ? [340, 12, 10, 96 * 1.5 + 20] : [340, 12, 10, 72 * 1.5 + 20]
+    return { cols: rowColumns(width, min, gap), estimate: Math.round(art + rowGap) }
 }

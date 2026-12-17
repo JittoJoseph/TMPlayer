@@ -16,10 +16,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -35,8 +33,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.tmplayer.data.DeviceForm
 import com.tmplayer.data.Feedback
+import com.tmplayer.data.FeedbackReport
+import com.tmplayer.data.FeedbackReports
 import com.tmplayer.data.SettingsStore
 import com.tmplayer.data.WhatsNew
 import com.tmplayer.desktop.BuildInfo
@@ -48,7 +52,10 @@ import com.tmplayer.i18n.LanguageNotice
 import com.tmplayer.i18n.Translator
 import com.tmplayer.platform.Background
 import com.tmplayer.ui.auth.QrCode
+import com.tmplayer.ui.components.FeedbackHost
 import com.tmplayer.ui.components.TmAlertDialog
+import com.tmplayer.ui.components.PressButton
+import com.tmplayer.ui.components.PressOutlinedButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.i18n.rememberLanguageNotice
 import com.tmplayer.ui.i18n.rememberWhatsNew
@@ -78,11 +85,22 @@ fun LanguagePopup(settings: SettingsStore, onClose: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(s.languagePickerNote, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
-                LanguageList(settings, columns = 3)
+                // Three columns where the window has room for names like "Español (Latinoamérica)" whole, two or one as it
+                // narrows, so a name never breaks in the middle of a word.
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val windowDp = with(density) { androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp() }
+                LanguageList(settings, columns = languageColumns(windowDp))
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text(s.commonClose) } },
     )
+}
+
+/** How many columns the language list gets in a window [window] wide: each cell wants about 230 dp at the usual font. */
+internal fun languageColumns(window: androidx.compose.ui.unit.Dp): Int = when {
+    window >= 1000.dp -> 3
+    window >= 640.dp -> 2
+    else -> 1
 }
 
 /** "What's new": the highlights of [WhatsNew.VERSION] and a link to the whole changelog. */
@@ -93,12 +111,24 @@ fun WhatsNewPopup(onClose: () -> Unit) {
         onDismissRequest = onClose,
         title = { Text(s.whatsnewTitle(WhatsNew.VERSION)) },
         text = {
-            Column(Modifier.widthIn(max = 520.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // Scrolls: the sheet has grown to four groups, and a small window must still reach Close.
+            Column(
+                Modifier.widthIn(max = 520.dp).heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(s.whatsnewSubtitle, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
-                for (line in WhatsNew.highlights) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Icon(TmIcons.CheckCircle, contentDescription = null, tint = Tone.accent, modifier = Modifier.size(20.dp))
-                        Text(line, style = MaterialTheme.typography.bodyLarge)
+                for (section in WhatsNew.sections(DeviceForm.Desktop)) {
+                    Text(
+                        section.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 4.dp).semantics { heading() },
+                    )
+                    for (line in section.lines) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Icon(TmIcons.CheckCircle, contentDescription = null, tint = Tone.accent, modifier = Modifier.size(20.dp))
+                            Text(line, style = MaterialTheme.typography.bodyLarge)
+                        }
                     }
                 }
             }
@@ -147,35 +177,49 @@ private fun linuxPrettyName(): String? {
 }
 
 /**
- * "Report a problem" on the desktop: the prefilled bug report in the browser, an email instead
- * for somebody without a GitHub account, and the same report as a QR code for filing it from a
- * phone.
+ * "Report a problem" and "Request a feature" on the desktop. With the build's inbox (HX64) the
+ * report is written here, shown word for word and sent ([FeedbackHost]), with GitHub and e-mail
+ * kept as the ways round. Without one (forks, CI): the prefilled GitHub page in the browser, an
+ * email instead for somebody without a GitHub account, and the same page as a QR code for filing
+ * it from a phone.
  */
 @Composable
-fun FeedbackPopup(onClose: () -> Unit) {
+fun FeedbackPopup(onClose: () -> Unit, kind: FeedbackReport.Kind = FeedbackReport.Kind.Problem) {
     val s = LocalStrings.current
     val facts = remember { desktopFeedbackFacts() }
-    val issue = remember(facts) { Feedback.issueUrl(facts) }
+    val feature = kind == FeedbackReport.Kind.Feature
+    val issue = remember(facts, feature) { if (feature) Feedback.featureUrl(facts) else Feedback.issueUrl(facts) }
+    if (FeedbackReports.available) {
+        FeedbackHost(
+            kind = kind,
+            facts = facts,
+            onDone = onClose,
+            onGithub = { OpenExternal.browse(issue) },
+            onEmail = { OpenExternal.mail(Feedback.mailto(facts, feature)) },
+            shotKit = rememberShotKit(),
+        )
+        return
+    }
     val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = issue) {
         value = withContext(Dispatchers.Default) { QrCode.render(issue, 400) }
     }
     TmAlertDialog(
         onDismissRequest = onClose,
         icon = { Icon(TmIcons.Bug, contentDescription = null, tint = Tone.accent) },
-        title = { Text(s.feedbackTitle) },
+        title = { Text(if (feature) s.feedbackFeatureTitle else s.feedbackTitle) },
         text = {
             Row(Modifier.widthIn(max = 640.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(s.feedbackBodyDesktop, style = MaterialTheme.typography.bodyMedium)
-                    Button(onClick = { OpenExternal.browse(issue); onClose() }) { Text(s.feedbackOpenGithub) }
-                    OutlinedButton(onClick = { OpenExternal.mail(Feedback.mailto(facts)); onClose() }) { Text(s.feedbackEmail) }
+                    Text(if (feature) s.feedbackFeatureBodyDesktop else s.feedbackBodyDesktop, style = MaterialTheme.typography.bodyMedium)
+                    PressButton(onClick = { OpenExternal.browse(issue); onClose() }) { Text(s.feedbackOpenGithub) }
+                    PressOutlinedButton(onClick = { OpenExternal.mail(Feedback.mailto(facts, feature)); onClose() }) { Text(s.feedbackEmail) }
                     Text(s.feedbackEmailDetail(Feedback.EMAIL), style = MaterialTheme.typography.bodySmall, color = Tone.muted)
                 }
                 Box(
                     Modifier.size(180.dp).clip(RoundedCornerShape(Corner.Large)).background(Color.White),
                     contentAlignment = Alignment.Center,
                 ) {
-                    bitmap?.let { Image(it, contentDescription = s.feedbackQr, modifier = Modifier.fillMaxSize().padding(8.dp)) }
+                    bitmap?.let { Image(it, contentDescription = if (feature) s.feedbackFeatureQr else s.feedbackQr, modifier = Modifier.fillMaxSize().padding(8.dp)) }
                 }
             }
         },
@@ -201,7 +245,7 @@ fun LanguageNoticeCard(language: String, onKeep: () -> Unit, onChange: () -> Uni
         Text(s.languageNowInBody, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
             TextButton(onClick = onChange) { Text(s.commonChange) }
-            Button(onClick = onKeep) { Text(s.languageKeep) }
+            PressButton(onClick = onKeep) { Text(s.languageKeep) }
         }
     }
 }
@@ -224,7 +268,7 @@ fun UpdateFailedCard(version: String, onOpen: () -> Unit, onDismiss: () -> Unit,
         Text(s.updateDidNotInstall(version), style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End)) {
             TextButton(onClick = onDismiss) { Text(s.commonDismiss) }
-            Button(onClick = onOpen) { Text(s.commonOpen) }
+            PressButton(onClick = onOpen) { Text(s.commonOpen) }
         }
     }
 }
@@ -236,7 +280,7 @@ fun UpdateFailedCard(version: String, onOpen: () -> Unit, onDismiss: () -> Unit,
  */
 @Composable
 fun ShellNotices(state: ShellState, modifier: Modifier = Modifier) {
-    val playing = state.nowPlaying != null
+    val playing = state.playerUp
     val failed by produceState<String?>(null) { value = withContext(Dispatchers.IO) { SelfUpdate.failedUpdate() } }
     var failedSeen by remember { mutableStateOf(false) }
     val failedVersion = failed?.takeUnless { failedSeen }
@@ -273,21 +317,15 @@ fun ShellNotices(state: ShellState, modifier: Modifier = Modifier) {
     }
     if (picking) LanguagePopup(state.settings, onClose = { picking = false })
     if (whatsNew.showing && !playing && !state.updatePopup) WhatsNewPopup(onClose = { whatsNew.showing = false })
-    // The quick tour, offered once to an install signed in before it existed (CP69), behind the
-    // other notices. Taking it opens the tour over the window (Shell.kt).
-    val s = LocalStrings.current
+    // The quick tour as a Tips card (R3), once, behind the other notices: not a dialog. Show me
+    // opens the tour over the window (Shell.kt); Not now turns the card off for good.
     val tour by state.settings.tourState.collectAsState(initial = SettingsStore.TourState.Done)
-    if (tour == SettingsStore.TourState.Never && language == null && !whatsNew.showing && !playing && !state.updatePopup) {
+    if (SettingsStore.tipsDue(tour) && language == null && !whatsNew.showing && !playing && !state.updatePopup) {
         val scope = rememberCoroutineScope()
-        ConfirmDialog(
-            title = s.tourOfferTitle,
-            message = s.tourOfferBody,
-            confirmLabel = s.tourOfferTake,
-            cancelLabel = s.deviceNotNow,
-            destructive = false,
-            focusConfirm = true,
-            onConfirm = { scope.launch { runCatching { state.settings.openTour() } } },
-            onDismiss = { scope.launch { runCatching { state.settings.markTourDone() } } },
+        com.tmplayer.ui.onboarding.TipsCard(
+            onShow = { scope.launch { val _ = runCatching { state.settings.openTour() } } },
+            onDismiss = { scope.launch { val _ = runCatching { state.settings.markTourSkipped() } } },
+            modifier = modifier.widthIn(max = 640.dp),
         )
     }
 }

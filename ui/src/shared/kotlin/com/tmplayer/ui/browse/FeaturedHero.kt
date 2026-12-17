@@ -10,6 +10,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -22,6 +31,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -29,9 +40,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import com.tmplayer.data.FeaturedPick
 import com.tmplayer.data.SeriesShelf
 import com.tmplayer.i18n.Messages
@@ -42,6 +55,7 @@ import com.tmplayer.ui.online.MetaScoresRow
 import com.tmplayer.ui.online.rememberMetaExtras
 import com.tmplayer.ui.theme.Motion
 import com.tmplayer.ui.theme.Tone
+import com.tmplayer.ui.theme.rememberMotionAllowed
 import com.tmplayer.ui.theme.rememberReducedMotion
 
 /*
@@ -55,14 +69,18 @@ import com.tmplayer.ui.theme.rememberReducedMotion
  * "Film  ·  2026  ·  Drama, Thriller  ·  2h 02m", or "Series  ·  2024  ·  Crime  ·  3 seasons":
  * the kind, the year (the provider's, else the name's), up to two genres and a film's length or a
  * show's seasons where the provider's [extras] know them. A film with no answer still has its
- * length from Telegram.
+ * length from Telegram. With [leftSec] (a video or a show's episode being watched,
+ * [SeriesWatch.leftSec]) the time left stands in place of the length or seasons:
+ * "Film  ·  2021  ·  1h 56m left".
  */
-fun featuredFactsLine(pick: FeaturedPick, meta: MetaInfo?, extras: MetaExtras?, s: Messages): String {
+fun featuredFactsLine(pick: FeaturedPick, meta: MetaInfo?, extras: MetaExtras?, s: Messages, leftSec: Long? = null): String {
     val series = pick.series
     val item = pick.item
     val year = meta?.year ?: SeriesShelf.episodeOf(item).year
     val genres = extras?.genres?.take(2)?.joinToString(", ")?.ifBlank { null }
-    val length = if (series != null) {
+    val length = if (leftSec != null && leftSec > 0) {
+        s.browseTimeLeft(s.formatter.duration(leftSec))
+    } else if (series != null) {
         (extras?.seasons ?: series.seasons.count { it.number > 0 }.takeIf { it > 1 })?.let { s.metadataSeasons(it) }
     } else {
         (extras?.runtimeMin?.let { it * 60L } ?: item.durationSec.toLong().takeIf { it > 0 })?.let { s.formatter.duration(it) }
@@ -90,14 +108,18 @@ fun FeaturedInfo(
     textAlign: TextAlign = TextAlign.Start,
     scoreLogoHeight: androidx.compose.ui.unit.Dp = 16.dp,
     scoreLines: Int = 1,
+    /** The time left of a film being watched, in seconds ([SeriesWatch.leftSec]); null for none. */
+    leftSec: Long? = null,
+    /** What the provider has beyond the name; only a test gives it, the page asks for it here. */
+    extras: MetaExtras? = rememberMetaExtras(meta),
 ) {
     val s = LocalStrings.current
-    val extras = rememberMetaExtras(meta)
-    val facts = remember(pick, meta, extras, s) { featuredFactsLine(pick, meta, extras, s) }
+    val facts = remember(pick, meta, extras, s, leftSec) { featuredFactsLine(pick, meta, extras, s, leftSec) }
     val overview = meta?.overview?.trim().orEmpty()
+    // No spacedBy: a gap above a part that is not drawn would be a gap with nothing under it, so
+    // each part carries its own gap above it.
     Column(
         modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
         horizontalAlignment = when (textAlign) {
             TextAlign.Center -> Alignment.CenterHorizontally
             else -> Alignment.Start
@@ -112,17 +134,58 @@ fun FeaturedInfo(
             textAlign = textAlign,
         )
         // The first three sites' scores, on one line, each with its mark.
-        extras?.let { MetaScoresRow(it, maxLines = scoreLines, limit = 3, centered = textAlign == TextAlign.Center, logoHeight = scoreLogoHeight) }
+        extras?.let {
+            MetaScoresRow(
+                it,
+                Modifier.padding(top = INFO_GAP),
+                maxLines = scoreLines,
+                limit = 3,
+                centered = textAlign == TextAlign.Center,
+                logoHeight = scoreLogoHeight,
+            )
+        }
         if (overview.isNotEmpty() && overviewLines > 0) {
+            val style = MaterialTheme.typography.bodyMedium
             Text(
                 overview,
-                style = MaterialTheme.typography.bodyMedium,
+                style = style,
                 color = Tone.muted,
                 maxLines = overviewLines,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = textAlign,
+                modifier = Modifier.wholeLinesOnly(style, INFO_GAP),
             )
         }
+    }
+}
+
+/** The gap between the facts, the scores and the overview. */
+private val INFO_GAP = 6.dp
+
+/**
+ * Shows only as many whole lines of the text as the height left over holds, under a gap of [gap]:
+ * the text is asked for exactly that height, so Compose ends the last line it has room for with its
+ * ellipsis, and nothing at all, gap included, is drawn when not even one line fits. A text given a
+ * height shorter than one line otherwise draws that line with the bottom of its glyphs cut off.
+ * With no limit on the height the text is as long as its own line count says.
+ */
+@Composable
+internal fun Modifier.wholeLinesOnly(style: androidx.compose.ui.text.TextStyle, gap: androidx.compose.ui.unit.Dp): Modifier {
+    // The height of one line as the text itself will have it, at the font scale in force.
+    val measurer = rememberTextMeasurer()
+    val line = remember(style, measurer) { measurer.measure("Ag", style).size.height.toFloat() }
+    return layout { measurable, constraints ->
+        val gapPx = gap.roundToPx()
+        if (!constraints.hasBoundedHeight || line <= 0f) {
+            val placeable = measurable.measure(constraints.copy(minHeight = 0))
+            return@layout layout(placeable.width, placeable.height + gapPx) { placeable.place(0, gapPx) }
+        }
+        // One pixel of slack, so a line that fits to the pixel is not lost to rounding.
+        val lines = ((constraints.maxHeight - gapPx + 1) / line).toInt()
+        if (lines <= 0) return@layout layout(0, 0) {}
+        val room = kotlin.math.ceil(lines * line).toInt().coerceAtMost(constraints.maxHeight - gapPx)
+        val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = room))
+        layout(placeable.width, placeable.height + gapPx) { placeable.place(0, gapPx) }
     }
 }
 
@@ -131,6 +194,15 @@ fun FeaturedInfo(
  * sliding from one to the next as the pages turn. With [onPick] each mark is a button for its page
  * (a pointer's click, and the keyboard on a desktop where [focusable]); without it the row is only
  * a picture, the page's own description saying which page it is.
+ *
+ * With [progress] (0 to 1, read as the marks are laid out, so a frame of it recomposes nothing) the
+ * page up is a pill whose fill grows with the time the hero has held it. Without it, or where motion
+ * is off, the pill is whole.
+ *
+ * With [stretch] (the pager's position, read in the draw pass only) the marks are a picture that
+ * follows the finger, as the intro draws them ([StretchDots]): 8 dp between every pair of
+ * neighbours, the pill stretching across to the next slot mid swipe. [offAlpha] is the dots' ink
+ * off the page up (0.32 on a phone, 0.5 on a television and the intro).
  */
 @Composable
 fun CarouselDots(
@@ -139,8 +211,17 @@ fun CarouselDots(
     modifier: Modifier = Modifier,
     onPick: ((Int) -> Unit)? = null,
     focusable: Boolean = true,
+    /** Ten-foot marks for a television, where a 6 dp dot is lost: 10 dp dots, a 36 dp pill, the others clearer. */
+    large: Boolean = false,
+    progress: (() -> Float)? = null,
+    offAlpha: Float = if (large) TV_OFF_ALPHA else OFF_ALPHA,
+    stretch: (() -> Float)? = null,
 ) {
     if (count < 2) return
+    if (stretch != null) {
+        StretchedDots(count, stretch, offAlpha, modifier)
+        return
+    }
     val s = LocalStrings.current
     Row(
         modifier.then(if (onPick == null) Modifier.clearAndSetSemantics { } else Modifier),
@@ -153,18 +234,91 @@ fun CarouselDots(
                 label = s.homeFeaturedPage(page + 1, count),
                 onClick = onPick?.let { pick -> { pick(page) } },
                 focusable = focusable,
+                large = large,
+                progress = progress.takeIf { page == current },
+                offAlpha = offAlpha,
             )
         }
     }
 }
 
+/** [CarouselDots] with a stretch position: one Canvas, laid out by [StretchDots], mirrored in RTL. */
 @Composable
-private fun Dot(on: Boolean, label: String, onClick: (() -> Unit)?, focusable: Boolean) {
+private fun StretchedDots(count: Int, position: () -> Float, offAlpha: Float, modifier: Modifier) {
+    val ink = Tone.text
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    Spacer(
+        modifier
+            .clearAndSetSemantics { }
+            .size(StretchDots.width(count).dp, StretchDots.HEIGHT.dp)
+            .drawWithCache {
+                val xs = FloatArray(count + 2)
+                val u = 1.dp.toPx()
+                val dot = StretchDots.DOT * u
+                val top = (size.height - dot) / 2f
+                val corner = CornerRadius(dot / 2f)
+                onDrawBehind {
+                    StretchDots.layout(count, position(), xs)
+                    scale(if (rtl) -1f else 1f, 1f, pivot = center) {
+                        for (k in 0 until count) {
+                            drawRoundRect(ink, Offset(xs[k] * u, top), Size(dot, dot), corner, alpha = offAlpha)
+                        }
+                        val trail = xs[count] * u
+                        drawRoundRect(ink, Offset(trail, top), Size(xs[count + 1] * u - trail, dot), corner)
+                    }
+                }
+            },
+    )
+}
+
+/**
+ * The stretching marks' layout in dp (UR-10 row 14): 6 dp dots, a 24 dp pill, 8 dp between every
+ * pair of neighbours (66 dp for four). From page i to i + 1 at share f the pill's trailing edge
+ * moves 14 x max(0, 2f - 1) and its leading edge 14 x min(1, 2f) from its slot, and dots i and
+ * i + 1 slide from their page i places to their page i + 1 places; the others never move.
+ */
+internal object StretchDots {
+    const val DOT = 6f
+    const val PILL = 24f
+    const val GAP = 8f
+    const val HEIGHT = 24f
+
+    fun width(count: Int): Float = PILL + (count - 1) * (DOT + GAP)
+
+    /**
+     * Writes each dot's left edge to [out] 0 until [count], the pill's left edge to [out] at [count]
+     * and its right edge at [count] + 1, for [position] held to 0..count - 1 (NaN reads as 0).
+     */
+    fun layout(count: Int, position: Float, out: FloatArray) {
+        val last = (count - 1).toFloat()
+        val p = if (position.isNaN()) 0f else position.coerceIn(0f, last)
+        val i = kotlin.math.min(count - 2, kotlin.math.floor(p).toInt())
+        val f = p - i
+        for (k in 0 until count) {
+            val from = centre(k, i)
+            out[k] = from + (centre(k, i + 1) - from) * f - DOT / 2f
+        }
+        val slot = centre(i, i) - PILL / 2f
+        out[count] = slot + (DOT + GAP) * kotlin.math.max(0f, 2f * f - 1f)
+        out[count + 1] = slot + PILL + (DOT + GAP) * kotlin.math.min(1f, 2f * f)
+    }
+
+    /** Mark [k]'s centre with page [active] up. */
+    private fun centre(k: Int, active: Int): Float {
+        val before = k * (DOT + GAP) + if (active < k) PILL - DOT else 0f
+        return before + (if (k == active) PILL else DOT) / 2f
+    }
+}
+
+@Composable
+private fun Dot(on: Boolean, label: String, onClick: (() -> Unit)?, focusable: Boolean, large: Boolean, progress: (() -> Float)?, offAlpha: Float) {
+    val size = if (large) TV_DOT_SIZE else DOT_SIZE
+    val pill = if (large) TV_PILL_WIDTH else PILL_WIDTH
     val still = rememberReducedMotion() || Motion.reduced
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusedAsState()
     val width by animateDpAsState(
-        if (on) PILL_WIDTH else DOT_SIZE,
+        if (on) pill else size,
         Motion.standard(if (still) 0 else Motion.Slow),
         label = "dotWidth",
     )
@@ -172,7 +326,7 @@ private fun Dot(on: Boolean, label: String, onClick: (() -> Unit)?, focusable: B
         when {
             on -> Tone.text
             focused -> Tone.text.copy(alpha = 0.7f)
-            else -> Tone.text.copy(alpha = OFF_ALPHA)
+            else -> Tone.text.copy(alpha = offAlpha)
         },
         Motion.standard(Motion.Fast),
         label = "dotInk",
@@ -198,14 +352,46 @@ private fun Dot(on: Boolean, label: String, onClick: (() -> Unit)?, focusable: B
             .padding(horizontal = DOT_GAP / 2, vertical = TARGET_PAD),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
-            Modifier
-                .width(width)
-                .height(DOT_SIZE)
-                .clip(CircleShape)
-                .background(ink),
-        )
+        val moving = rememberMotionAllowed()
+        if (progress != null) {
+            Box(
+                Modifier
+                    .width(width)
+                    .height(size)
+                    .clip(CircleShape)
+                    .background(Tone.text.copy(alpha = offAlpha)),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Box(
+                    Modifier
+                        .testTag(DOT_FILL_TAG)
+                        .fillAmount { dotFill(progress(), moving) }
+                        .height(size)
+                        .background(ink),
+                )
+            }
+        } else {
+            Box(
+                Modifier
+                    .width(width)
+                    .height(size)
+                    .clip(CircleShape)
+                    .background(ink),
+            )
+        }
     }
+}
+
+/** The share of the active pill that is filled: all of it where motion is off or [progress] is not a number, else [progress] held to 0..1. */
+internal fun dotFill(progress: Float, moving: Boolean): Float =
+    if (!moving || progress.isNaN()) 1f else progress.coerceIn(0f, 1f)
+
+const val DOT_FILL_TAG = "carouselDotFill"
+
+private fun Modifier.fillAmount(fraction: () -> Float): Modifier = layout { measurable, constraints ->
+    val w = (constraints.maxWidth * fraction()).roundToInt()
+    val placeable = measurable.measure(constraints.copy(minWidth = w, maxWidth = w))
+    layout(w, placeable.height) { placeable.place(0, 0) }
 }
 
 private const val FACTS_SEPARATOR = "  ·  "
@@ -216,6 +402,11 @@ private const val OFF_ALPHA = 0.32f
 private val DOT_SIZE = 6.dp
 private val PILL_WIDTH = 24.dp
 private val DOT_GAP = 6.dp
+
+/** The television's marks, seen from the sofa. */
+private val TV_DOT_SIZE = 10.dp
+private val TV_PILL_WIDTH = 36.dp
+private const val TV_OFF_ALPHA = 0.5f
 
 /** Above and below each mark, so a pointer or a finger has something to hit. */
 private val TARGET_PAD = 8.dp

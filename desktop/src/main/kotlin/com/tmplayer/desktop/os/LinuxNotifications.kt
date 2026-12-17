@@ -66,7 +66,7 @@ internal class LinuxNotifications(
     private val connect: () -> DBusConnection = {
         DBusConnectionBuilder.forSessionBus().withShared(false).build()
     },
-) : TransferNotifier, DockProgress, DesktopNotices {
+) : TransferNotifier, DockProgress, DesktopNotices, KeyedResults {
 
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "tmplayer-notify").apply { isDaemon = true }
@@ -98,14 +98,19 @@ internal class LinuxNotifications(
     private val progressIds = mutableMapOf<Long, UInt32>()
 
     /**
-     * What pressing a completion notification opens, by the server's id; bounded, oldest out.
-     * Synchronised, since the signal handler reading it runs on one of dbus-java's threads.
+     * What pressing a completion notification opens, and whether its profile still allows it
+     * ([PressEntry]), by the server's id; bounded, oldest out. Synchronised, since the signal
+     * handler reading it runs on one of dbus-java's threads.
      */
-    private val targets: MutableMap<Long, OpenTarget> = java.util.Collections.synchronizedMap(
-        object : LinkedHashMap<Long, OpenTarget>() {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, OpenTarget>?) = size > MAX_TARGETS
+    private val targets: MutableMap<Long, PressEntry> = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<Long, PressEntry>() {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, PressEntry>?) = size > MAX_TARGETS
         },
     )
+
+    /** What was posted under a key ([KeyedResults]), by the server's id or notify-send's. Worker thread only. */
+    private val keyedIds = KeyedServerIds()
+    private val keyedTool = KeyedServerIds()
 
     private val kinds = mutableMapOf<Long, Kind>()
     private var lastDock: Int? = null
@@ -179,7 +184,44 @@ internal class LinuxNotifications(
 
     override fun cancel(id: Long) = post { closeProgress(id) }
 
-    private fun finish(id: Long, title: String, body: String, category: String, urgency: Byte, open: OpenTarget?) {
+    override fun result(key: Long, id: Long, title: String, body: String, open: OpenTarget?, failed: Boolean, mayOpen: () -> Boolean) = post {
+        val category = if (failed) LinuxNotificationText.CATEGORY_ERROR else LinuxNotificationText.CATEGORY_COMPLETE
+        finish(id, title, body, category, URGENCY_NORMAL, open, key, mayOpen)
+    }
+
+    override fun keyedNotice(key: Long, title: String, body: String?, onPress: (() -> Unit)?, buttons: List<NoticeButton>) = post {
+        postNotice(title, body, onPress, buttons, key)
+    }
+
+    override fun dismiss(key: Long) = post {
+        for (at in keyedIds.take(key)) {
+            val _ = runCatching { server()?.CloseNotification(UInt32(at)) }
+            targets.remove(at)
+            presses.remove(at)
+            buttonPresses.remove(at)
+        }
+        for (toolId in keyedTool.take(key)) notifySend()?.takeIf { it.canReplace }?.expire(toolId)
+    }
+
+    /** Keeps [serverId] under [key], bounded ([KeyedServerIds]). */
+    private fun keep(key: Long?, serverId: UInt32) {
+        if (key != null) keyedIds.add(key, serverId.toLong())
+    }
+
+    private fun keepTool(key: Long?, toolId: Long?) {
+        if (key != null && toolId != null) keyedTool.add(key, toolId)
+    }
+
+    private fun finish(
+        id: Long,
+        title: String,
+        body: String,
+        category: String,
+        urgency: Byte,
+        open: OpenTarget?,
+        key: Long? = null,
+        mayOpen: (() -> Boolean)? = null,
+    ) {
         closeProgress(id)
         val notifications = server()
         if (notifications != null) {
@@ -191,11 +233,15 @@ internal class LinuxNotifications(
                     LinuxNotificationText.hints(category, urgency = urgency, percent = null),
                     DEFAULT_EXPIRY,
                 )
-            }.onSuccess { serverId -> if (open != null) targets[serverId.toLong()] = open }
+            }.onSuccess { serverId ->
+                // One entry, so the target and its gate are kept and dropped together (a result is gated).
+                if (open != null) targets[serverId.toLong()] = PressEntry(open, mayOpen, gated = key != null)
+                keep(key, serverId)
+            }
                 .onFailure { Logger.w(TAG, "completion notification refused: ${it.message}") }
             return
         }
-        notifySend()?.send(title, body, category, "normal", null, replaces = null)
+        keepTool(key, notifySend()?.send(title, body, category, "normal", null, replaces = null))
     }
 
     private fun closeProgress(id: Long) {
@@ -204,7 +250,7 @@ internal class LinuxNotifications(
         val serverId = progressIds.remove(id) ?: return
         val notifications = server()
         if (notifications != null) {
-            runCatching { notifications.CloseNotification(serverId) }
+            val _ = runCatching { notifications.CloseNotification(serverId) }
         } else {
             // notify-send cannot close one; replacing it with a short lived empty one is the nearest.
             notifySend()?.takeIf { it.canReplace }?.expire(serverId.toLong())
@@ -212,6 +258,10 @@ internal class LinuxNotifications(
     }
 
     override fun notice(title: String, body: String?, onPress: (() -> Unit)?, buttons: List<NoticeButton>) = post {
+        postNotice(title, body, onPress, buttons, key = null)
+    }
+
+    private fun postNotice(title: String, body: String?, onPress: (() -> Unit)?, buttons: List<NoticeButton>, key: Long?) {
         val notifications = server()
         if (notifications != null) {
             // "default" is a press on the body, which every server with actions offers; each
@@ -231,11 +281,12 @@ internal class LinuxNotifications(
             }.onSuccess { serverId ->
                 if (onPress != null) presses[serverId.toLong()] = onPress
                 if (buttons.isNotEmpty() && serverActions) buttonPresses[serverId.toLong()] = buttons
+                keep(key, serverId)
             }
                 .onFailure { Logger.w(TAG, "notice refused: ${it.message}") }
-            return@post
+            return
         }
-        notifySend()?.send(title, body.orEmpty(), LinuxNotificationText.CATEGORY_NOTICE, "normal", null, replaces = null)
+        keepTool(key, notifySend()?.send(title, body.orEmpty(), LinuxNotificationText.CATEGORY_NOTICE, "normal", null, replaces = null))
     }
 
     override fun dockProgress(fraction: Float?) = post {
@@ -255,7 +306,7 @@ internal class LinuxNotifications(
     }
 
     private fun post(block: () -> Unit) {
-        runCatching {
+        val _ = runCatching {
             worker.execute { runCatching(block).onFailure { Logger.w(TAG, "notification failed: ${it.message}") } }
         }
     }
@@ -287,14 +338,16 @@ internal class LinuxNotifications(
                         val buttons = buttonPresses.remove(signal.id.toLong())
                         if (index != null) {
                             presses.remove(signal.id.toLong())
-                            buttons?.getOrNull(index)?.let { runCatching(it.onPress) }
+                            val _ = buttons?.getOrNull(index)?.let { runCatching(it.onPress) }
                             return@addSigHandler
                         }
                         presses.remove(signal.id.toLong())?.let { press ->
-                            runCatching(press)
+                            val _ = runCatching(press)
                             return@addSigHandler
                         }
-                        val target = targets[signal.id.toLong()] ?: return@addSigHandler
+                        // A stale result of a profile locked or left since (HX88) opens nothing, and
+                        // neither does a result whose gate is missing.
+                        val target = targets[signal.id.toLong()]?.targetToOpen() ?: return@addSigHandler
                         open(target)
                     }
                 }
@@ -308,7 +361,7 @@ internal class LinuxNotifications(
 
     private fun open(target: OpenTarget) {
         when (target) {
-            OpenTarget.DownloadsScreen -> runCatching(onOpenDownloads)
+            OpenTarget.DownloadsScreen -> { val _ = runCatching(onOpenDownloads) }
             is OpenTarget.File -> OpenExternal.reveal(File(target.path))
             is OpenTarget.Folder -> OpenExternal.open(File(target.path))
         }
@@ -457,7 +510,7 @@ internal class NotifySend private constructor(val canReplace: Boolean) {
 
     /** Replaces a progress notification with one that goes at once. */
     fun expire(id: Long) {
-        runCatching {
+        val _ = runCatching {
             ProcessBuilder(COMMAND, "-a", LinuxNotifications.APP_NAME, "-r", id.toString(), "-t", "1", "--", " ")
                 .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .start().waitFor(WAIT_S, TimeUnit.SECONDS)

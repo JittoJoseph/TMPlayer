@@ -58,6 +58,21 @@ class UpdateFeedTest {
     }
 
     @Test
+    fun `an asset that is not https is left out (security audit L9)`() {
+        val plain = feed.replace("https://x/TMPlayer-1.20.0-universal.apk", "http://x/TMPlayer-1.20.0-universal.apk")
+        val release = UpdateFeed.parseFeed(plain)!!
+        assertNull(release.assets["android-universal"])
+        assertTrue(release.assets.containsKey("android-armeabi-v7a"))
+        val github = """{"tag_name":"v2.0.1","assets":[
+            {"name":"tmplayer_2.0.1_amd64.deb","browser_download_url":"http://github.com/d/r/releases/download/v2.0.1/tmplayer_2.0.1_amd64.deb"},
+            {"name":"TMPlayer-2.0.1-windows-x64.msi","browser_download_url":"ftp://x/TMPlayer-2.0.1-windows-x64.msi"},
+            {"name":"SHA256SUMS-2.0.1.txt","browser_download_url":"https://"}]}"""
+        val r = UpdateFeed.parseGitHub(github)!!
+        assertTrue(r.assets.isEmpty())
+        assertNull(r.checksumsUrl)
+    }
+
+    @Test
     fun `a feed of another schema or with no version is not read`() {
         assertNull(UpdateFeed.parseFeed(feed.replace("\"schema\": 1", "\"schema\": 2")))
         assertNull(UpdateFeed.parseFeed("""{"schema":1,"assets":{}}"""))
@@ -356,6 +371,30 @@ class UpdateFeedTest {
         Updates.fetch = { Release("1.28.1", "s") }
         Updates.check(quiet = true)
         assertEquals(UpdateState.Idle, Updates.state.value)
+    }
+
+    @Test
+    fun `an offer made to the old version is gone once the newer build runs`() = runBlocking {
+        // 1.28.1 heard of 1.29.2, and its window said "You have 1.28.1".
+        Updates.configure(installedVersion = "1.28.1")
+        Updates.fetch = { Release("1.29.2", "f") }
+        Updates.check(quiet = true)
+        assertEquals("1.29.2", (Updates.state.value as UpdateState.Available).release.version)
+        assertEquals("You have 1.28.1.", UpdateWords.youHave(Updates.installedVersion))
+
+        // A development build of main after that tag (the Gradle default, 1.29.3-dev) is past it,
+        // as is the release itself, so the same answer is no longer news.
+        for (running in listOf("1.29.3-dev", "1.29.2")) {
+            Updates.configure(installedVersion = running)
+            Updates.check(quiet = true)
+            assertEquals(running, UpdateState.Idle, Updates.state.value)
+        }
+
+        // The release that follows the development build is still offered.
+        Updates.fetch = { Release("1.29.3", "f") }
+        Updates.check(quiet = true)
+        assertEquals("1.29.3", (Updates.state.value as UpdateState.Available).release.version)
+        assertEquals("You have 1.29.2.", UpdateWords.youHave(Updates.installedVersion))
     }
 
     // ---- the state the side bar reads ---------------------------------------------------------

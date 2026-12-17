@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,6 +40,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.ui.platform.testTag
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -45,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -66,12 +70,15 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -83,13 +90,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tmplayer.data.Account
 import com.tmplayer.desktop.os.OsInfo
+import com.tmplayer.ui.components.scrimDismiss
+import com.tmplayer.ui.components.FloatingChrome
 import com.tmplayer.ui.browse.BrowseSection
 import com.tmplayer.ui.browse.BrowseTab
 import com.tmplayer.ui.browse.HistoryTab
 import com.tmplayer.ui.browse.onChatsPage
 import com.tmplayer.ui.components.LocalBottomChrome
+import com.tmplayer.ui.components.toastFloor
 import com.tmplayer.ui.components.captionStyle
 import com.tmplayer.ui.components.pressScale
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.nav.BackHandler
@@ -129,6 +140,17 @@ fun NavFrame(
     // page stays at the same place in the tree either way, so a change of layout keeps its state.
     val tv = BigScreen.on
     var pictureX by remember { mutableFloatStateOf(Float.NaN) }
+    // How tall the bar stands as drawn (its margin included): a larger font or a longer word makes its cells grow, and
+    // the page keeps that much room at its foot, never less than the bar at its usual size.
+    var barPx by remember { mutableIntStateOf(0) }
+    val clearance = maxOf(NavBarClearance, with(LocalDensity.current) { barPx.toDp() } + NAV_CLEARANCE_GAP)
+    // The profile open now (WP-103): its saved photo or letter stands in for Telegram's picture, and
+    // its name for Telegram's, until Telegram has answered (or offline). Null before the profiles open.
+    val profileFlow = remember { com.tmplayer.desktop.profiles.DesktopProfiles.flow() }
+    val profileList by remember(profileFlow) {
+        profileFlow?.switcher?.profiles ?: kotlinx.coroutines.flow.MutableStateFlow(null)
+    }.collectAsState()
+    val accountFocus = remember { FocusRequester() }
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
             // The TV's bar is drawn over the page (in the overlay below), as the Android TV app
@@ -138,14 +160,15 @@ fun NavFrame(
             // On a television, one focus group that remembers where the remote was: Down from the
             // bar and the end of a video put it back on that item (ShellState.focusPage).
             Box(Modifier.weight(1f).fillMaxWidth().focusRequester(state.pageFocus).then(if (tv || state.destination.isModal) Modifier.focusRestorer().focusGroup() else Modifier)) {
-                CompositionLocalProvider(LocalBottomChrome provides if (barShown && !tv) NavBarClearance else 0.dp) {
+                CompositionLocalProvider(LocalBottomChrome provides if (barShown && !tv) clearance else 0.dp) {
                     content()
                 }
             }
         }
         if (barShown) {
             var frameX by remember { mutableFloatStateOf(0f) }
-            Box(Modifier.fillMaxSize().onGloballyPositioned { frameX = it.boundsInRoot().left }) {
+            androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { frameX = it.boundsInRoot().left }) {
+                val room = maxWidth
                 if (tv) {
                     TvTopBar(state, update, account, onPicturePlaced = { pictureX = it }, modifier = Modifier.align(Alignment.TopStart))
                 }
@@ -154,8 +177,12 @@ fun NavFrame(
                         state,
                         update,
                         account,
-                        Modifier.align(Alignment.BottomCenter),
+                        // The bar tells toasts where its top edge is, so they stand above it.
+                        Modifier.align(Alignment.BottomCenter).toastFloor().onSizeChanged { barPx = it.height },
                         onPicturePlaced = { pictureX = it },
+                        profile = profileList?.active,
+                        accountFocus = accountFocus,
+                        room = room,
                     )
                 }
                 ProfilePopover(
@@ -163,6 +190,11 @@ fun NavFrame(
                     update,
                     anchorX = with(LocalDensity.current) { (pictureX - frameX).toDp() },
                     below = if (tv) TV_BAR_HEIGHT else null,
+                    name = account?.name,
+                    account = account,
+                    profileFlow = profileFlow,
+                    profileList = profileList,
+                    focusBack = accountFocus,
                 )
             }
         } else {
@@ -171,8 +203,11 @@ fun NavFrame(
     }
 }
 
-/** Which of the bar's buttons the page on screen lights, or null for none (a page behind the picture). */
-internal enum class NavPlace { Home, Chats, Search }
+/**
+ * Which of the bar's buttons the page on screen lights, or null for none (a page behind the
+ * picture). The order is the bar's: the highlight slides to the place's ordinal.
+ */
+internal enum class NavPlace { Home, Chats, Search, Downloads }
 
 /** The bar's lit button for where the window is. */
 internal fun navPlaceOf(state: ShellState): NavPlace? = when {
@@ -181,17 +216,27 @@ internal fun navPlaceOf(state: ShellState): NavPlace? = when {
     else -> when (state.destination) {
         Destination.Home -> NavPlace.Home
         Destination.Chats -> NavPlace.Chats
-        Destination.Settings, Destination.Favourites, Destination.History, Destination.Downloads -> null
+        Destination.Downloads -> NavPlace.Downloads
+        Destination.Settings, Destination.Favourites, Destination.History -> null
     }
 }
 
 /** True on the pages behind the picture, which then wears a ring. */
 private fun inProfile(state: ShellState): Boolean =
     !state.paletteOpen && state.openChat == null &&
-        state.destination in setOf(Destination.Favourites, Destination.History, Destination.Downloads, Destination.Settings)
+        state.destination in setOf(Destination.Favourites, Destination.History, Destination.Settings)
 
 /** The command key as the OS names it, for the tooltips. */
 private val COMMAND = if (OsInfo.isMac) "⌘" else "Ctrl+"
+
+/** The Choose chats button's size on the desktop's headers and bar, a header icon button's. */
+internal val CHOOSE_CHATS_SIZE = 40.dp
+
+/** The Downloads button's key as the tooltips name it (ShellState.onPreviewKey). */
+internal val DOWNLOADS_SHORTCUT = "${COMMAND}J"
+
+/** The Choose chats button's key as the tooltips name it (ShellState.onPreviewKey). */
+internal val CHOOSE_CHATS_SHORTCUT = "${COMMAND}Shift+A"
 
 @Composable
 private fun NavBar(
@@ -200,6 +245,10 @@ private fun NavBar(
     account: Account?,
     modifier: Modifier = Modifier,
     onPicturePlaced: (Float) -> Unit,
+    profile: com.tmplayer.data.Profile? = null,
+    accountFocus: FocusRequester? = null,
+    /** How wide the window is: the bar never stands wider than that, less its margins. */
+    room: Dp = Dp.Infinity,
 ) {
     val s = LocalStrings.current
     val current = navPlaceOf(state)
@@ -209,7 +258,8 @@ private fun NavBar(
     // its name in the tooltip.
     // Drawn once the choice is read, so a compact bar never opens wide and shrinks.
     val compact = state.settings.compactNav.collectAsState(initial = null).value ?: return
-    val cell = if (compact) NavCellSize(COMPACT_ITEM, COMPACT_ITEM) else NavCellSize(NAV_ITEM, NAV_ITEM_HEIGHT)
+    val fitted = rememberFittedCell(listOf(s.browseTabHome, s.navChats, s.commonSearch, s.navDownloads), room)
+    val cell = if (compact) NavCellSize(COMPACT_ITEM, COMPACT_ITEM) else fitted
     // The highlight slides between places, but jumps with the cells when the setting changes them.
     var lastCell by remember { mutableStateOf(cell) }
     val resized = lastCell != cell
@@ -259,10 +309,14 @@ private fun NavBar(
                         state.showChats(if (open.onChatsPage) open else BrowseSection.of(BrowseTab.Chats))
                     }
                     NavButton(TmIcons.Search, s.commonSearch, "${COMMAND}K", current == NavPlace.Search) { state.paletteOpen = !state.paletteOpen }
+                    // Downloads is a place of its own (R2), with the number running; the key opens it from anywhere.
+                    NavButton(TmIcons.Download, s.navDownloads, DOWNLOADS_SHORTCUT, current == NavPlace.Downloads, badge = inFlight) { state.toggleDownloads() }
                     ProfileButton(
                         account = account,
+                        profile = profile,
+                        focus = accountFocus,
                         ringed = inProfile(state),
-                        badged = inFlight > 0 || update != null,
+                        badged = update != null,
                         open = state.profileOpen,
                         onPlaced = onPicturePlaced,
                         onClick = { state.profileOpen = !state.profileOpen },
@@ -274,10 +328,63 @@ private fun NavBar(
     }
 }
 
-/** A place's cell on the bar, which the compact bar makes a round icon button. */
-private data class NavCellSize(val width: Dp, val height: Dp) {
+/**
+ * The cell every place gets: [NAV_ITEM] by [NAV_ITEM_HEIGHT] at the usual font, wider for the widest of [labels] at
+ * the font in use (a larger system font, or a language with a longer word for Downloads, cut it to "Downlo..") and
+ * taller for the caption's line, so a name is always whole and the five cells (the picture's too) stay equal.
+ *
+ * The bar never runs wider than [room] (the window) less its margins: where five cells that wide do not
+ * fit (twice the font in a small window, with a wide system font: Téléchargements on Ubuntu's DejaVu),
+ * the cells take the room there is and the caption stops growing at the size that fits, rather than
+ * the last cells being squeezed and their names cut.
+ */
+@Composable
+private fun rememberFittedCell(labels: List<String>, room: Dp): NavCellSize {
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val density = LocalDensity.current
+    val caption = captionStyle().copy(fontWeight = FontWeight.SemiBold)
+    val brand = com.tmplayer.ui.components.LocalBrandBadge.current
+    val badgeStyle = MaterialTheme.typography.labelSmall
+    return remember(labels, caption, density, room, brand, badgeStyle) {
+        fun widest(style: androidx.compose.ui.text.TextStyle): Dp = with(density) {
+            (labels.maxOfOrNull { measurer.measure(it, style, maxLines = 1, softWrap = false).size.width } ?: 0).toDp()
+        }
+        // What stands on the bar beside the five cells (four places and the picture, as wide as each other): its
+        // padding, the gaps and a preview's word.
+        val badge = brand?.let { with(density) { measurer.measure(it, badgeStyle, maxLines = 1).size.width.toDp() } + BRAND_SIDES } ?: 0.dp
+        val besides = NAV_PADDING * 2 + NAV_GAP * 4 + badge + NAV_MARGIN * 2
+        val budget = if (room == Dp.Infinity) Dp.Infinity else maxOf(NAV_ITEM, (room - besides) / 5)
+        var style = caption
+        var scale = 1f
+        var words = widest(style)
+        // Smaller in steps until the widest name fits the cell the window leaves, measured each time (glyphs do not scale exactly).
+        while (words + NAV_LABEL_SIDES * 2 > budget && scale > MIN_LABEL_SCALE) {
+            scale = maxOf(MIN_LABEL_SCALE, scale * 0.94f)
+            style = caption.copy(fontSize = caption.fontSize * scale, lineHeight = caption.lineHeight * scale)
+            words = widest(style)
+        }
+        val line = with(density) { (style.lineHeight.takeIf { it.isSp } ?: 12.sp).toDp() }
+        NavCellSize(
+            width = maxOf(NAV_ITEM, words + NAV_LABEL_SIDES * 2),
+            height = maxOf(NAV_ITEM_HEIGHT, GLYPH_SLOT + 2.dp + line + 10.dp),
+            labelScale = scale,
+        )
+    }
+}
+
+/**
+ * A place's cell on the bar, which the compact bar makes a round icon button. [labelScale] is below 1 where the
+ * window is too narrow for the caption at the font in use.
+ */
+private data class NavCellSize(val width: Dp, val height: Dp, val labelScale: Float = 1f) {
     val compact: Boolean get() = width == height
 }
+
+/** The smallest the caption is drawn to fit a narrow window: 0.6 of the font in use. */
+private const val MIN_LABEL_SCALE = 0.6f
+
+/** A preview's word on the bar: its own 6 dp each side and its 8 dp and 6 dp of margin. */
+private val BRAND_SIDES = 26.dp
 
 private val LocalNavCell = androidx.compose.runtime.staticCompositionLocalOf { NavCellSize(NAV_ITEM, NAV_ITEM_HEIGHT) }
 
@@ -292,24 +399,51 @@ private fun NavButton(
     label: String,
     shortcut: String?,
     chosen: Boolean,
+    /** A count over the icon's top end (Downloads running); 0 draws none. */
+    badge: Int = 0,
     onClick: () -> Unit,
 ) {
     BarTooltip(label, shortcut) {
-        NavCell(label, chosen, onClick, role = Role.Tab) { tint ->
-            // Fills in with a drop as the place is chosen, as the phone's bar does.
-            com.tmplayer.ui.components.SelectableIcon(icon, selected = chosen, tint = tint, size = 22.dp)
+        NavCell(label, chosen, onClick, role = Role.Tab, description = if (badge > 0) "$label, $badge" else label) { tint ->
+            Box(contentAlignment = Alignment.Center) {
+                // Fills in with a drop as the place is chosen, as the phone's bar does.
+                com.tmplayer.ui.components.SelectableIcon(icon, selected = chosen, tint = tint, size = 22.dp)
+                if (badge > 0) {
+                    Text(
+                        if (badge > 99) "99+" else badge.toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Tone.onAccent,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .offset(x = 10.dp, y = (-6).dp)
+                            .clip(CircleShape)
+                            .background(Tone.accent)
+                            .border(1.5.dp, FloatingTone.menu, CircleShape)
+                            .padding(horizontal = 4.dp)
+                            .testTag(NAV_BADGE_TAG),
+                    )
+                }
+            }
         }
     }
 }
 
+/** On every cell of the bar, so a test takes the bar's tabs and not a page's own (a show's seasons). */
+internal const val NAV_TAB_TAG = "nav-tab"
+
+/** The test tag of the count over the Downloads button. */
+internal const val NAV_BADGE_TAG = "nav-badge"
+
 @Composable
 private fun NavCell(
-    label: String,
+    /** The caption under the glyph; null draws none (the account: a long name has no place on the bar). */
+    label: String?,
     chosen: Boolean,
     onClick: () -> Unit,
     role: Role,
     modifier: Modifier = Modifier,
-    description: String = label,
+    description: String = label.orEmpty(),
     glyph: @Composable (Color) -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
@@ -319,6 +453,7 @@ private fun NavCell(
     // little under the press, as the phone's buttons do.
     val tint by animateColorAsState(if (chosen) Tone.accent else Tone.text, Motion.standard(Motion.Fast), label = "navIcon")
     val ink by animateColorAsState(if (chosen) Tone.accent else Tone.muted, Motion.standard(Motion.Fast), label = "navLabel")
+    // The picture's cell, with no caption, is as wide as the places' all the same: the bar's slots stay equal.
     Column(
         modifier
             .size(cell.width, cell.height)
@@ -326,6 +461,7 @@ private fun NavCell(
             .clip(RoundedCornerShape(cell.height / 2))
             .then(if (focused) Modifier.border(2.dp, Tone.accent, RoundedCornerShape(cell.height / 2)) else Modifier)
             .clickable(interactionSource = interactions, indication = androidx.compose.foundation.LocalIndication.current, role = role, onClick = onClick)
+            .testTag(NAV_TAB_TAG)
             .semantics {
                 contentDescription = description
                 selected = chosen
@@ -335,26 +471,42 @@ private fun NavCell(
         verticalArrangement = Arrangement.Center,
     ) {
         // One height for every glyph, the ringed picture included, so the names sit on one line.
-        Box(Modifier.size(GLYPH_SLOT), contentAlignment = Alignment.Center) { glyph(tint) }
-        if (cell.compact) return@Column
+        // A caption-less cell (the account's picture) has the full touch target, the picture a size up.
+        Box(Modifier.size(if (label == null) FloatingChrome.AvatarTarget else GLYPH_SLOT), contentAlignment = Alignment.Center) { glyph(tint) }
+        if (cell.compact || label == null) return@Column
         Spacer(Modifier.height(2.dp))
+        val caption = captionStyle()
         Text(
             label,
-            style = captionStyle(),
+            style = if (cell.labelScale < 1f) caption.copy(fontSize = caption.fontSize * cell.labelScale, lineHeight = caption.lineHeight * cell.labelScale) else caption,
             fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
             color = ink,
             maxLines = 1,
+            // The cell was sized from the name measured on one line without wrapping; a fallback font (ダウンロード on Linux)
+            // can lay it out wider than that measure (37 dp measured, 60+ drawn), so the paragraph is also given room
+            // beyond the cell (see the modifier) and is never wrapped or ellipsised.
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
-            modifier = Modifier.padding(horizontal = 4.dp),
+            // Across the whole cell, centred, rather than at the name's own measured width: a paragraph laid out at
+            // exactly that (rounded) width counts a Chinese, Japanese or Korean name as not fitting on macOS's fonts.
+            modifier = Modifier.padding(horizontal = 4.dp).fillMaxWidth().wrapContentWidth(Alignment.CenterHorizontally, unbounded = true),
         )
     }
 }
 
-/** The viewer's picture, ringed while one of its lists is open, with a dot for news behind it. */
+/**
+ * The account's picture (WP-103), with no caption (a long name has no place on the bar: the name is its
+ * screen reader label and its hover tip), ringed while one of its lists is open, with a dot
+ * for news behind it. The phone's chain: Telegram's picture once it is there, else the profile's
+ * saved photo, else the letter on the profile's colour, and the person glyph only when no name is
+ * known. A screen reader hears "Account, Asha" (with ", an update is ready" while one waits).
+ */
 @Composable
 private fun ProfileButton(
     account: Account?,
+    profile: com.tmplayer.data.Profile?,
+    focus: FocusRequester?,
     ringed: Boolean,
     badged: Boolean,
     open: Boolean,
@@ -362,36 +514,75 @@ private fun ProfileButton(
     onClick: () -> Unit,
 ) {
     val s = LocalStrings.current
-    // "You", as the phone's bar says: short like the other names, and never blank.
-    val name = s.navYou
-    BarTooltip(s.navProfile, null) {
+    val name = desktopAccountName(account, profile)
+    val named = name?.let { s.navAccountNamed(it) } ?: s.navAccount
+    BarTooltip(named, null) {
         NavCell(
-            label = name,
+            label = null,
             chosen = ringed || open,
             onClick = onClick,
             role = Role.Button,
-            description = s.navProfile,
-            modifier = Modifier.onGloballyPositioned { onPlaced(it.boundsInRoot().center.x) },
+            description = if (badged) "$named, ${s.navUpdateWaiting}" else named,
+            modifier = Modifier.onGloballyPositioned { onPlaced(it.boundsInRoot().center.x) }.then(if (focus != null) Modifier.focusRequester(focus) else Modifier).testTag(NAV_ACCOUNT_TAG),
         ) { _ ->
             val ring by animateColorAsState(if (ringed || open) Tone.accent else Color.Transparent, Motion.standard(Motion.Fast), label = "profileRing")
-            Box(Modifier.size(PICTURE + 6.dp).border(2.dp, ring, CircleShape), contentAlignment = Alignment.Center) {
-                if (account != null) {
-                    ChatAvatar(account.miniThumbnail, account.photoFileId, account.name, PICTURE)
-                } else {
-                    Box(Modifier.size(PICTURE).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
-                        Icon(TmIcons.Account, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(PICTURE * 0.7f))
-                    }
-                }
+            Box(Modifier.size(FloatingChrome.Avatar).border(FloatingChrome.AvatarRing, ring, CircleShape), contentAlignment = Alignment.Center) {
+                androidx.compose.runtime.key(profile?.id) { AccountPictureDesktop(account, profile, name, FloatingChrome.AvatarPicture) }
                 if (badged) {
+                    // On the circle's rim at the top end (45 degrees), inside the ring's box so the cell never clips it.
+                    val rim = FloatingChrome.Avatar / 2 * (1 - 0.7071f) - FloatingChrome.AvatarDot / 2
                     Box(
                         Modifier
                             .align(Alignment.TopEnd)
-                            .size(9.dp)
+                            .padding(top = rim.coerceAtLeast(0.dp), end = rim.coerceAtLeast(0.dp))
+                            .size(FloatingChrome.AvatarDot)
+                            .testTag(NAV_DOT_TAG)
                             .clip(CircleShape)
                             .background(Tone.caution)
                             .border(1.5.dp, FloatingTone.menu, CircleShape),
                     )
                 }
+            }
+        }
+    }
+}
+
+/** Who the picture is: Telegram's name once it is known, else the profile's own, else nobody yet. */
+internal fun desktopAccountName(account: Account?, profile: com.tmplayer.data.Profile?): String? =
+    account?.name?.trim()?.takeIf { it.isNotEmpty() } ?: profile?.shownName?.trim()?.takeIf { it.isNotEmpty() }
+
+/** The first word of [name], for the bar's short caption; the whole name when it has no space. */
+internal fun firstName(name: String): String =
+    name.trim().split(' ', '\t', '\n').firstOrNull { it.isNotEmpty() } ?: name
+
+/** The tag of the account's cell on the bar. */
+internal const val NAV_ACCOUNT_TAG = "nav-account"
+
+/** The tag of the update dot on the account's picture. */
+internal const val NAV_DOT_TAG = "nav-account-dot"
+
+/** The tag of the account's round picture, on the bar and in the menu's head. */
+internal const val NAV_PICTURE_TAG = "nav-account-picture"
+
+/** The tag of the account menu's head (picture, name, @username). */
+internal const val NAV_MENU_HEAD_TAG = "nav-account-head"
+
+/** The tag of the account menu's card. */
+internal const val NAV_MENU_TAG = "nav-account-menu"
+
+/**
+ * The account's round picture at [size]: Telegram's (its letter while it loads), else the profile's
+ * saved photo or letter, else the person glyph, never an empty disc.
+ */
+@Composable
+private fun AccountPictureDesktop(account: Account?, profile: com.tmplayer.data.Profile?, name: String?, size: Dp) {
+    Box(Modifier.size(size).clip(CircleShape).testTag(NAV_PICTURE_TAG), contentAlignment = Alignment.Center) {
+        val telegram = account != null && (account.photoFileId > 0 || account.miniThumbnail?.isNotEmpty() == true)
+        when {
+            telegram && account != null -> ChatAvatar(account.miniThumbnail, account.photoFileId, name ?: account.name, size)
+            name != null -> com.tmplayer.ui.lock.ProfileAvatar(name, profile?.photo, size)
+            else -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+                Icon(TmIcons.Account, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(size * 0.7f))
             }
         }
     }
@@ -426,19 +617,34 @@ internal fun TipIconButton(
     tint: Color = Color.Unspecified,
 ) {
     BarTooltip(label, shortcut, below = true) {
-        androidx.compose.material3.IconButton(onClick = onClick, enabled = enabled) {
+        PressIconButton(onClick = onClick, enabled = enabled) {
             Icon(icon, contentDescription = label, tint = if (tint == Color.Unspecified) androidx.compose.material3.LocalContentColor.current else tint)
         }
     }
 }
 
 /**
- * The viewer's own lists, behind their picture: a small card that grows out of the bar over the
- * picture, as on the phone. A click outside, Esc or picking a row closes it; Up and Down walk the
- * rows, and focus starts on the first.
+ * The account menu behind the picture: a small card that grows out of the bar over the picture, as
+ * on the phone. In the window (WP-103) it is the phone's account menu: whose account it is (the
+ * picture, the name, the @username), Switch profile (two or more) or Add account (one), Settings
+ * with its key, Refresh where the page has one, the viewing summary and the lists, Update, and Sign
+ * out last. A click outside, Esc or picking a row closes it, and Esc puts the keyboard back on the
+ * picture; Up and Down walk the rows, and focus starts on the first. The big screen's keeps its
+ * own order (WP-02).
  */
 @Composable
-private fun BoxScope.ProfilePopover(state: ShellState, update: NavUpdate?, anchorX: Dp, below: Dp? = null) {
+private fun BoxScope.ProfilePopover(
+    state: ShellState,
+    update: NavUpdate?,
+    anchorX: Dp,
+    below: Dp? = null,
+    name: String? = null,
+    account: Account? = null,
+    profileFlow: com.tmplayer.ui.lock.ProfileFlow? = null,
+    profileList: com.tmplayer.data.AccountList? = null,
+    /** The picture on the bar, which has the keyboard again when Esc closes the menu. */
+    focusBack: FocusRequester? = null,
+) {
     val s = LocalStrings.current
     val open = state.profileOpen
     val reduced = rememberReducedMotion() || Motion.reduced
@@ -448,21 +654,37 @@ private fun BoxScope.ProfilePopover(state: ShellState, update: NavUpdate?, ancho
         Box(
             Modifier
                 .matchParentSize()
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { state.profileOpen = false },
+                .scrimDismiss { state.profileOpen = false },
         )
     }
     val favourites by state.settings.favorites.collectAsState(initial = emptySet())
     val watching by state.settings.continueWatching.collectAsState(initial = emptyList())
     val watchedVideos by state.watched.watched.collectAsState(initial = emptyMap())
     val inFlight = rememberDownloadsInFlight()
-    val half = POPOVER_WIDTH / 2
+    // The menu also acts on the account (WP-02 on the big screen, WP-103 in the window): Switch
+    // profile with two profiles or more and Add account with one, then Sign out. The questions are
+    // composed here, outside the popover's own content, so closing the popover never cuts a backup
+    // started from it. Sign out asks the app lock's PIN first when Settings is shut; Add account's PIN
+    // is the profile flow's own (ProfileFlow.add), asked once.
+    val severalProfiles = profileList?.let { com.tmplayer.data.ProfilePicker.atLaunch(it) } == true
+    var signOutAsked by remember { mutableStateOf(false) }
+    if (signOutAsked) SignOutDialog(state, onDismiss = { signOutAsked = false }, name = name)
+    val window = below == null
+    val shownName = desktopAccountName(account, profileList?.active)
     // Over the floating bar at the foot, or hanging under the TV's bar at the top (plan 8.7).
     val origin = TransformOrigin(0.5f, if (below != null) 0f else 1f)
     Box(
         Modifier
             .align(if (below != null) Alignment.TopStart else Alignment.BottomStart)
             .padding(top = below?.plus(4.dp) ?: 0.dp, bottom = if (below != null) 0.dp else NAV_MARGIN + NAV_HEIGHT + 8.dp)
-            .offset(x = if (anchorX.value.isNaN()) 0.dp else (anchorX - half).coerceAtLeast(8.dp)),
+            // Centred on the picture it opened from, clamped inside the window so neither edge cuts it off.
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
+                val edge = 8.dp.roundToPx()
+                val want = if (anchorX.value.isNaN()) edge else anchorX.roundToPx() - placeable.width / 2
+                val x = want.coerceIn(edge, (constraints.maxWidth - placeable.width - edge).coerceAtLeast(edge))
+                layout(x + placeable.width, placeable.height) { placeable.place(x, 0) }
+            },
     ) {
         AnimatedVisibility(
             visible = open,
@@ -488,39 +710,165 @@ private fun BoxScope.ProfilePopover(state: ShellState, update: NavUpdate?, ancho
                             Key.DirectionUp -> focus.moveFocus(FocusDirection.Previous)
                             Key.Escape -> {
                                 state.profileOpen = false
+                                // The keyboard goes back to the picture that opened the menu.
+                                if (window) { val _ = runCatching { focusBack?.requestFocus() } }
                                 true
                             }
                             else -> false
                         }
                     }
-                    .padding(vertical = 6.dp),
+                    .semantics { paneTitle = shownName?.let { s.navAccountNamed(it) } ?: s.navAccount }
+                    .padding(vertical = 8.dp)
+                    .testTag(NAV_MENU_TAG),
             ) {
-                com.tmplayer.ui.components.ViewingSummary(
+                // One grouping for the window and the big screen alike (user, 2026-11-25), as the
+                // phone's sheet has it, left to right on one 16 dp edge and divided only between
+                // groups: header | library tiles | rows | version. Refresh and the switcher are the
+                // header's two small buttons; the old "Your viewing" block is gone, its numbers on the
+                // tiles they belong to. Sign out is in Settings, Account; the big screen, which the
+                // remote reaches Settings on slowly, keeps it as the last row (WP-02).
+                AccountMenuHead(
+                    account,
+                    profileList?.active,
+                    shownName ?: s.navAccount,
+                    onRefresh = state.refreshAction?.let { refresh -> close(refresh) },
+                    onSwitch = if (profileFlow != null && severalProfiles) close { profileFlow.ask() } else null,
+                )
+                MenuDivider()
+                com.tmplayer.ui.components.LibraryTiles(
+                    starred = favourites.size,
                     watching = watching.size,
                     watched = watchedVideos.size,
-                    starred = favourites.size,
-                    onWatching = close { state.showHistory(HistoryTab.Continue) },
-                    onWatched = close { state.showHistory(HistoryTab.Watched) },
-                    onStarred = close { state.go(Destination.Favourites) },
+                    onFavourites = close { state.go(Destination.Favourites) },
+                    onHistory = close { state.showHistory(HistoryTab.Continue) },
+                    onWatchLater = close { state.showHistory(HistoryTab.WatchLater) },
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                    firstFocus = first,
                 )
-                HorizontalDivider(Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = Tone.outline)
-                PopoverRow(TmIcons.StarOutline, s.browseTabFavourites, favourites.size.takeIf { it > 0 }?.toString(), Modifier.focusRequester(first), onClick = close { state.go(Destination.Favourites) })
-                PopoverRow(TmIcons.Download, s.navDownloads, inFlight.takeIf { it > 0 }?.toString(), onClick = close { state.go(Destination.Downloads) })
-                PopoverRow(TmIcons.History, s.browseTabHistory, null, onClick = close { state.showHistory(HistoryTab.Continue) })
-                PopoverRow(TmIcons.Clock, s.browseTabWatchLater, null, onClick = close { state.showHistory(HistoryTab.WatchLater) })
-                HorizontalDivider(Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = Tone.outline)
+                MenuDivider()
                 PopoverRow(TmIcons.Settings, s.navSettings, null, shortcut = "$COMMAND,", onClick = close { state.go(Destination.Settings) })
-                if (update != null) {
-                    // Amber, as on the television's rail and the phone's popover: the one row that is news.
-                    HorizontalDivider(Modifier.padding(horizontal = 14.dp, vertical = 4.dp), color = Tone.outline)
-                    PopoverRow(TmIcons.Refresh, update.label, update.version, ink = Tone.caution, onClick = close { state.updatePopup = true })
+                if (profileFlow != null) {
+                    PopoverRow(
+                        TmIcons.Person,
+                        if (severalProfiles) s.profilesSwitchOrAdd else s.profilesAdd,
+                        null,
+                        // The picker for both (it has the Add tile); with one profile in the window, Add account itself.
+                        onClick = close { if (severalProfiles || below != null) profileFlow.ask() else profileFlow.add() },
+                    )
                 }
+                if (below != null && profileFlow != null) {
+                    PopoverRow(TmIcons.SignOut, s.settingsSignOutConfirm, null, ink = Tone.danger, onClick = close { signOutAsked = true })
+                }
+                MenuDivider()
+                VersionFooterRow(close { state.updatePopup = true })
             }
-            LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
+            LaunchedEffect(Unit) { val _ = runCatching { first.requestFocus() } }
         }
     }
 }
 
+/**
+ * The popover's last line: the app's tile and "v1.28.7" with the update state beside it (user,
+ * 2026-11-25); a click copies the full line for support (WP-104) and says so. On the menu's one left
+ * edge, 16 dp in.
+ */
+@Composable
+private fun VersionFooterRow(onUpdate: () -> Unit) {
+    val s = LocalStrings.current
+    val info = rememberDesktopVersion()
+    val copier = com.tmplayer.ui.components.rememberVersionCopier(info)
+    com.tmplayer.ui.components.VersionMark(
+        info = info,
+        modifier = Modifier.padding(horizontal = 4.dp),
+        onClick = copier::copy,
+        onClickLabel = s.aboutVersionCopy,
+        onUpdate = onUpdate,
+        message = if (copier.copied) s.aboutVersionCopied else null,
+    )
+}
+
+/** A thin line between two groups of the menu, on the same 16 dp edge as its content; never between rows of one group. */
+@Composable
+private fun MenuDivider() {
+    HorizontalDivider(Modifier.padding(horizontal = POPOVER_EDGE, vertical = 8.dp), color = Tone.outline)
+}
+
+/**
+ * The window's account menu header (WP-103): the picture at 48 dp, the name in two lines at most and
+ * the @username under it when Telegram has one, so two profiles of the same name read apart (one node
+ * for a screen reader), and at the end two small icon buttons, each with a tip: Refresh (F5) where
+ * the page has one and the switcher with two profiles or more.
+ */
+@Composable
+private fun AccountMenuHead(
+    account: Account?,
+    profile: com.tmplayer.data.Profile?,
+    name: String,
+    onRefresh: (() -> Unit)? = null,
+    onSwitch: (() -> Unit)? = null,
+) {
+    val s = LocalStrings.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = POPOVER_EDGE, end = 8.dp, top = 4.dp, bottom = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier
+                .weight(1f)
+                .semantics(mergeDescendants = true) {}
+                .testTag(NAV_MENU_HEAD_TAG),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            androidx.compose.runtime.key(profile?.id) { AccountPictureDesktop(account, profile, desktopAccountName(account, profile), 48.dp) }
+            Column(Modifier.weight(1f)) {
+                Text(name, style = MaterialTheme.typography.titleMedium, color = Tone.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val username = account?.username?.trim()?.trimStart('@')?.takeIf { it.isNotEmpty() }
+                if (username != null) {
+                    Text("@$username", style = MaterialTheme.typography.bodyMedium, color = Tone.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        if (onRefresh != null) HeadIconButton(TmIcons.Refresh, s.commonRefresh, "F5", NAV_MENU_REFRESH_TAG, onRefresh)
+        if (onSwitch != null) HeadIconButton(TmIcons.ChevronDown, s.profilesSwitchProfile, null, NAV_MENU_SWITCH_TAG, onSwitch)
+    }
+}
+
+/** A 40 dp icon button of the menu's header: a hover fill, the keyboard's ring, a tip and a name for a screen reader. */
+@Composable
+private fun HeadIconButton(icon: ImageVector, label: String, shortcut: String?, tag: String, onClick: () -> Unit) {
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
+    val hovered by interactions.collectIsHoveredAsState()
+    BarTooltip(label, shortcut) {
+        Box(
+            Modifier
+                .size(POPOVER_ROW)
+                .clip(CircleShape)
+                .background(if (hovered || focused) Tone.surfaceHigh else Color.Transparent)
+                .then(if (focused) Modifier.border(2.dp, Tone.accent, CircleShape) else Modifier)
+                .clickable(interactionSource = interactions, indication = androidx.compose.foundation.LocalIndication.current, role = Role.Button, onClick = onClick)
+                .semantics { contentDescription = label }
+                .testTag(tag),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = Tone.text, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+/** The tags of the header's Refresh and switcher buttons. */
+internal const val NAV_MENU_REFRESH_TAG = "nav-account-refresh"
+internal const val NAV_MENU_SWITCH_TAG = "nav-account-switch"
+
+/**
+ * One row of the menu: a fixed 20 dp icon column, then the label on the same left edge in every row
+ * (16 dp in), the key that does the same said quietly at the end, 40 dp high, filled under the
+ * pointer and under the keyboard's focus.
+ */
 @Composable
 private fun PopoverRow(
     icon: ImageVector,
@@ -534,16 +882,17 @@ private fun PopoverRow(
 ) {
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusVisibleAsState()
+    val hovered by interactions.collectIsHoveredAsState()
     Row(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp)
+            .padding(horizontal = 8.dp)
             .height(POPOVER_ROW)
-            // The card's 20 dp corner less the 6 dp inset, so a lit row runs parallel to it.
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (focused) Tone.surfaceHigh else Color.Transparent)
+            // The card's 20 dp corner less the 8 dp inset, so a lit row runs parallel to it.
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (focused || hovered) Tone.surfaceHigh else Color.Transparent)
             .clickable(interactionSource = interactions, indication = androidx.compose.foundation.LocalIndication.current, role = Role.Button, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -563,6 +912,9 @@ private fun PopoverRow(
         }
     }
 }
+
+/** The menu's one left edge: header, tiles, rows and version all start this far in. */
+private val POPOVER_EDGE = 16.dp
 
 /**
  * Makes [action] the window's refresh (F5, Ctrl+R) while the calling page is on screen, the
@@ -606,6 +958,10 @@ val NavBarClearance: Dp get() = NAV_MARGIN + NAV_HEIGHT + 8.dp
 
 private val NAV_ITEM = 68.dp
 
+/** The room a cell keeps each side of its name, and the gap the page keeps above the bar. */
+private val NAV_LABEL_SIDES = 6.dp
+private val NAV_CLEARANCE_GAP = 8.dp
+
 /** Between two places, as much as the bar keeps round them. */
 private val NAV_GAP = 6.dp
 
@@ -619,8 +975,7 @@ private val NAV_PADDING = 6.dp
 private val NAV_HEIGHT = NAV_ITEM_HEIGHT + NAV_PADDING * 2
 private val NAV_MARGIN = 16.dp
 private val NAV_SHADOW = 10.dp
-private val PICTURE = 22.dp
 private val GLYPH_SLOT = 28.dp
-private val POPOVER_WIDTH = 232.dp
+private val POPOVER_WIDTH = 320.dp
 private val POPOVER_ROW = 40.dp
 private val POPOVER_SHAPE = RoundedCornerShape(20.dp)

@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.ui
 
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Stable
@@ -29,12 +30,16 @@ data class LaunchOptions(
     val layout: DesktopLayout? = null,
     /** Full screen at the start; null leaves it to Settings' "Start in full screen". */
     val fullscreen: Boolean? = null,
+    /** `--go=downloads`, `--go=search` or `--go=resume`: where the Linux launcher's actions open (WP-52); null for none. */
+    val go: LaunchGo.Place? = null,
 ) {
     companion object {
         fun parse(args: List<String>): LaunchOptions {
             var layout: DesktopLayout? = null
             var fullscreen: Boolean? = null
+            var go: LaunchGo.Place? = null
             for (raw in args) {
+                LaunchGo.Place.from(raw)?.let { go = it }
                 when (raw.trim().lowercase()) {
                     "--tv", "--big-screen", "--layout=tv" -> {
                         layout = DesktopLayout.Tv
@@ -46,7 +51,7 @@ data class LaunchOptions(
                     "--windowed" -> fullscreen = false
                 }
             }
-            return LaunchOptions(layout, fullscreen)
+            return LaunchOptions(layout, fullscreen, go)
         }
     }
 }
@@ -76,6 +81,13 @@ object BigScreen {
  * multiplying that, but never less than the [MIN_WIDTH] by [MIN_HEIGHT] the desktop's layouts are
  * made for, and never smaller than the desktop's own. A 1920 by 1080 television at 100 per cent is
  * 1.6 at Default and 1.8 (1067 by 600) at Larger and Largest; a 4K one at 100 per cent twice that.
+ *
+ * Audit against the Android TV text floor (WP-04, 14 sp on a 960 by 540 dp screen, 28 px at 1080p):
+ * the desktop keeps the phone type scale, whose smallest style is 11 sp, so on a 1920 by 1080
+ * television at Default it draws at 11 x 1.6 = 17.6 px, about 8.8 dp of the 960 by 540 screen. That
+ * is under the TV's floor, because this room is 1200 by 675 dp (a desktop's density, more text per
+ * screen than a TV app). Not changed here: raising it means a big-screen type scale of its own,
+ * which is a separate piece of work.
  */
 object TvScale {
     const val ROOM_WIDTH = 1200f
@@ -98,17 +110,70 @@ object TvScale {
  * in place rather than throwing the tree's state away.
  */
 @Composable
-fun ProvideInterfaceScale(scale: UiScale, bigScreen: Boolean, content: @Composable () -> Unit) {
+fun ProvideInterfaceScale(
+    scale: UiScale,
+    bigScreen: Boolean,
+    /** Desktop only: the Huge step, 1.5, which the shared [UiScale] does not have (WP-50). */
+    huge: Boolean = false,
+    /** The OS text size (SystemAccessibility), on top of the interface size as Android's font scale is. */
+    textScale: Float = 1f,
+    content: @Composable () -> Unit,
+) {
     val base = LocalDensity.current
+    // Linux with a fractional output scale (LinuxScale): the part of it AWT cannot apply on X11.
+    val extra = com.tmplayer.desktop.os.LinuxScale.extraDensity
     val factor = if (bigScreen) {
         // Read only in the big-screen mode: a desktop window being resized recomposes nothing here.
         val window = LocalWindowInfo.current.containerSize
-        TvScale.factor(window.width / base.density, window.height / base.density, scale)
+        TvScale.factor(window.width / (base.density * extra), window.height / (base.density * extra), scale)
     } else {
-        scale.factor
+        DesktopSize.of(scale, huge).factor
     }
-    val scaled = remember(base.density, base.fontScale, factor) { Density(base.density * factor, base.fontScale) }
+    val font = base.fontScale * textScale
+    val scaled = remember(base.density, font, factor, extra) { Density(base.density * factor * extra, font) }
     CompositionLocalProvider(LocalDensity provides scaled, content = content)
+}
+
+/**
+ * The interface sizes the desktop offers (WP-50): the shared [UiScale]'s four and [Huge], 1.5,
+ * which only a computer needs (a television has its own scale and a phone its font setting), so it
+ * lives here and core's [UiScale] is unchanged. [Huge] is a desktop choice (`huge_size` in
+ * desktop.properties) on top of the stored [UiScale], which it leaves alone.
+ */
+enum class DesktopSize(val scale: UiScale, val factor: Float) {
+    Smaller(UiScale.Smaller, UiScale.Smaller.factor),
+    Default(UiScale.Default, UiScale.Default.factor),
+    Larger(UiScale.Larger, UiScale.Larger.factor),
+    Largest(UiScale.Largest, UiScale.Largest.factor),
+    Huge(UiScale.Largest, 1.5f),
+    ;
+
+    /** The word on the segment, in the UI language. */
+    val label: String get() = if (this == Huge) com.tmplayer.i18n.L.interfaceSizeHuge else scale.label
+
+    /** The size [direction] steps away, or this one at either end. */
+    fun step(direction: Int): DesktopSize = entries.getOrNull(ordinal + direction) ?: this
+
+    companion object {
+        /** The size for the stored [scale] and the Huge choice. */
+        fun of(scale: UiScale, huge: Boolean): DesktopSize = if (huge) Huge else entries.first { it != Huge && it.scale == scale }
+    }
+}
+
+/** Ctrl+= and Ctrl+- (Cmd on a Mac) step the interface size, Ctrl+0 puts it back to Default (WP-50). */
+internal object InterfaceSize {
+
+    /** [direction] 1 larger, -1 smaller, 0 back to Default. A step at either end changes nothing. */
+    suspend fun step(settings: com.tmplayer.data.SettingsStore, prefs: com.tmplayer.desktop.DesktopPrefs, direction: Int) {
+        val now = DesktopSize.of(settings.uiScale.first(), prefs.now.hugeSize)
+        apply(settings, prefs, if (direction == 0) DesktopSize.Default else now.step(direction))
+    }
+
+    suspend fun apply(settings: com.tmplayer.data.SettingsStore, prefs: com.tmplayer.desktop.DesktopPrefs, size: DesktopSize) {
+        prefs.update { it.copy(hugeSize = size == DesktopSize.Huge) }
+        // Huge leaves the shared size as it was, so a step back down from it lands on Largest.
+        if (size != DesktopSize.Huge) settings.setUiScale(size.scale)
+    }
 }
 
 /**
@@ -121,6 +186,13 @@ class TvBarFocus {
     val search = FocusRequester()
     val home = FocusRequester()
     val chats = FocusRequester()
+    val downloads = FocusRequester()
+
+    /** The Choose chats button, after the places: Back from that screen puts the remote on it. */
+    val chooseChats = FocusRequester()
+
+    /** The button opened Choose chats, so closing it returns the remote to the button. */
+    var chooseChatsPressed = false
 
     /** Whether the remote is on the bar. */
     var focused by mutableStateOf(false)
@@ -143,6 +215,7 @@ class TvBarFocus {
         NavPlace.Home -> home
         NavPlace.Chats -> chats
         NavPlace.Search -> search
+        NavPlace.Downloads -> downloads
         null -> picture
     }
 }

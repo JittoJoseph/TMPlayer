@@ -4,14 +4,20 @@ import { createSignal } from 'solid-js'
 import type { Api, Ctx } from './worker'
 import type { RpcError } from './types'
 import { failure } from '../errors'
+import { retrying } from '../retry'
 import { showCrashCard } from '../crash'
+import { createFloodClock, floodSeconds } from './flood'
+import { noteNames } from '../logs'
+import { names, picker } from '../accounts'
 
 type Out =
     | { id: number; value: unknown }
     | { id: number; error: RpcError }
     | { id: number; event: unknown; ask?: number }
+    | { link: string }
 
 interface Pending {
+    method: string
     resolve: (v: unknown) => void
     reject: (e: unknown) => void
     onEvent?: (data: unknown) => unknown
@@ -25,12 +31,17 @@ let started!: (w: Worker) => void
 const ready = new Promise<Worker>((r) => (started = r))
 
 function start() {
-    const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: 'telegram' })
+    // Its name tells the worker whose storage to open (HX88): `telegram` is the adopted profile's.
+    const w = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module', name: names.worker })
     w.onmessage = async (ev: MessageEvent<Out>) => {
         const msg = ev.data
+        // The line to Telegram as mtcute reports it: offline, connecting, updating or connected.
+        if ('link' in msg) return void (worker === w && typeof msg.link === 'string' && setLink(msg.link.slice(0, 16)))
         const call = pending.get(msg.id)
         if (!call) return
         if ('event' in msg) {
+            // Partial lists come as events (the chats a page at a time): their titles are learned the same way as an answer's.
+            noteNames(msg.event)
             const answer = await call.onEvent?.(msg.event)
             if (msg.ask != null) w.postMessage({ reply: msg.id, ask: msg.ask, value: answer })
             return
@@ -38,8 +49,14 @@ function start() {
         pending.delete(msg.id)
         if ('error' in msg) {
             if (msg.error.code === 401) onUnauthorized?.()
+            // A read Telegram asked to hold back: the player says for how long (the read waits it out itself, stream/reader.ts).
+            if (call.method === 'chunk') noteFlood(floodSeconds(msg.error))
             call.reject(Object.assign(new Error(msg.error.message), msg.error))
-        } else call.resolve(msg.value)
+        } else {
+            // Every chat, video and topic title the page shows comes through here: the log's scrubber learns them (WB18).
+            noteNames(msg.value)
+            call.resolve(msg.value)
+        }
     }
     // The worker failed to load or died of an error it did not catch (HX10): the calls in flight
     // fail with "no answer" (their screens offer Try again) and a new worker takes over, from the
@@ -47,9 +64,10 @@ function start() {
     w.onerror = (ev) => {
         ev.preventDefault()
         console.error('[rpc] the Telegram worker failed', ev.message)
-        if (worker !== w) return
+        if (worker !== w || stopped) return
         w.terminate()
         worker = null
+        setLink(null)
         for (const [, p] of pending) p.reject(Object.assign(new Error('Telegram worker restarted'), { code: -1 }))
         pending.clear()
         const now = Date.now()
@@ -57,10 +75,33 @@ function start() {
         if (restarts.length >= MAX_RESTARTS) return void showCrashCard()
         restarts.push(now)
         start()
+        // What the old worker knew (the rows a page said were on screen) is gone: screens say it again.
+        for (const fn of [...restartListeners]) fn()
     }
     worker = w
     started(w)
 }
+
+const restartListeners = new Set<() => void>()
+/** Called after a crashed Telegram worker is replaced; returns the way to stop listening. */
+export function onWorkerRestart(fn: () => void): () => void {
+    restartListeners.add(fn)
+    return () => void restartListeners.delete(fn)
+}
+
+/**
+ * The worker's line to Telegram ('offline', 'connecting', 'updating', 'connected'), null while the
+ * worker has not said: the banner (net.ts) and the player's "why" (player/openStall.ts) read it.
+ */
+const [link, setLink] = createSignal<string | null>(null)
+export { link }
+
+const flood = createFloodClock()
+const noteFlood = flood.note
+/** Seconds left of the flood wait Telegram asked a file read for; 0 when there is none. */
+export const floodLeft = flood.left
+/** A new video opens: a wait that belonged to the last one is not told for it. */
+export const clearFlood = flood.clear
 
 let restarts: number[] = []
 const MAX_RESTARTS = 3
@@ -74,10 +115,23 @@ const RESTART_WINDOW_MS = 5 * 60_000
 const [sessionHere, setSessionHere] = createSignal<'waiting' | 'here' | 'elsewhere'>('waiting')
 export { sessionHere }
 
-const LOCK = 'tmplayer-telegram'
+/** One lock per profile (HX88): two tabs never run one profile's client, two profiles may run in two tabs. */
+const LOCK = names.lock
 const STEAL = 'tmplayer-use-here'
 
-function claim() {
+let claimed = false
+/** Whether this tab started its profile's client (false on the picker at launch, before a choice). */
+export const sessionOpen = () => claimed && !stopped
+/** Set once the page let its client go (a sign out of this profile): nothing starts it again. */
+let stopped = false
+
+/**
+ * Starts this tab's Telegram client for its profile. At once when there is nothing to choose; after
+ * the picker when the tab starts on it, so a profile nobody chose never opens a client.
+ */
+export function openSession() {
+    if (claimed || stopped) return
+    claimed = true
     const locks = navigator.locks
     if (!locks) {
         start()
@@ -106,6 +160,7 @@ function claim() {
             // "Use it here" in another tab took the session: this one stops at once.
             worker?.terminate()
             worker = null
+            setLink(null)
             for (const [, p] of pending) p.reject(new DOMException('session moved to another tab', 'AbortError'))
             pending.clear()
             document.querySelectorAll('video').forEach((v) => v.pause())
@@ -113,7 +168,20 @@ function claim() {
             locks.request(LOCK, () => (location.reload(), new Promise<void>(() => {})))
         })
 }
-claim()
+if (!picker()) openSession()
+
+/**
+ * Stops this tab's client for good (the page is about to leave its profile): the worker goes, so
+ * its storage can be deleted, and calls still waiting fail.
+ */
+export function stopSession() {
+    stopped = true
+    worker?.terminate()
+    worker = null
+    setLink(null)
+    for (const [, p] of pending) p.reject(new DOMException('session closed', 'AbortError'))
+    pending.clear()
+}
 
 /** "Use it here": this tab takes the session from the other one, which stops. */
 export function useHere() {
@@ -143,7 +211,7 @@ export function call<M extends keyof Api>(method: M, args: Args<Api[M]>, opts: C
     if (signal?.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'))
     const id = ++nextId
     return new Promise((resolve, reject) => {
-        pending.set(id, { resolve: resolve as (v: unknown) => void, reject, onEvent })
+        pending.set(id, { method, resolve: resolve as (v: unknown) => void, reject, onEvent })
         signal?.addEventListener(
             'abort',
             () => {
@@ -158,9 +226,16 @@ export function call<M extends keyof Api>(method: M, args: Args<Api[M]>, opts: C
     })
 }
 
+/** The calls that only read a list: safe to ask again. */
+const QUIET_READS = new Set<string>(['chats', 'search', 'topics'])
+
 /** The worker's calls as plain functions: `api.chats(60)`. */
 export const api = new Proxy({} as { [M in keyof Api]: (...args: Args<Api[M]>) => Promise<Result<Api[M]>> }, {
-    get: (_, method: string) => (...args: unknown[]) => call(method as keyof Api, args as never),
+    get: (_, method: string) => (...args: unknown[]) =>
+        // The reads that fill a list are tried again quietly (retry.ts) before the page shows an error.
+        QUIET_READS.has(method)
+            ? retrying(() => call(method as keyof Api, args as never))
+            : call(method as keyof Api, args as never),
 })
 
 // Local testing only: the calls in the console.

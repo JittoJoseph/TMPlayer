@@ -101,9 +101,9 @@
             android:gravity="center"
             android:orientation="vertical"
             android:paddingLeft="@dimen/player_sheet_side"
-            android:paddingTop="16dp"
+            android:paddingTop="@dimen/player_sheet_v"
             android:paddingRight="@dimen/player_sheet_side"
-            android:paddingBottom="16dp">
+            android:paddingBottom="@dimen/player_sheet_v">
 
             <!-- The picture side: the poster and, under it, the name of what it is. -->
             <LinearLayout
@@ -125,7 +125,7 @@
                 android:id="@+id/status_poster"
                 android:layout_width="@dimen/player_poster_width"
                 android:layout_height="@dimen/player_poster_height"
-                android:layout_marginBottom="22dp"
+                android:layout_marginBottom="16dp"
                 android:background="@drawable/bg_poster"
                 android:contentDescription="@null"
                 android:scaleType="centerCrop"
@@ -139,15 +139,12 @@
               without saying what it had gone wrong for. It sits above the warning rather than below
               it because it is what the viewer chose, and the failure is what happened to it.
             -->
-            <TextView
+            <com.tmplayer.player.FileNameView
                 android:id="@+id/status_name"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="14dp"
-                android:ellipsize="end"
-                android:gravity="center"
+                android:gravity="start"
                 android:maxLines="2"
-                android:maxWidth="720dp"
                 android:textColor="@color/text_primary"
                 android:textSize="15sp"
                 android:visibility="gone" />
@@ -168,8 +165,8 @@
             -->
             <ImageView
                 android:id="@+id/status_icon"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
                 android:layout_marginBottom="16dp"
                 android:contentDescription="@null"
                 android:src="@drawable/ic_warning"
@@ -178,13 +175,12 @@
 
             <TextView
                 android:id="@+id/status_title"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="6dp"
-                android:gravity="center"
+                android:layout_marginBottom="8dp"
+                android:gravity="start"
                 android:maxLines="2"
                 android:ellipsize="end"
-                android:maxWidth="820dp"
                 android:textColor="@color/text_primary"
                 android:textSize="@dimen/player_title_size"
                 android:textStyle="bold" />
@@ -195,44 +191,57 @@
             -->
             <TextView
                 android:id="@+id/status_meta"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="10dp"
-                android:gravity="center"
+                android:layout_marginBottom="8dp"
+                android:gravity="start"
                 android:maxLines="1"
                 android:ellipsize="end"
-                android:maxWidth="720dp"
                 android:textColor="#9A9AA5"
-                android:textSize="13sp"
+                android:textSize="@dimen/player_text_small"
                 android:visibility="gone" />
 
             <TextView
                 android:id="@+id/status_text"
                 android:accessibilityLiveRegion="polite"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="20dp"
-                android:gravity="center"
-                android:maxWidth="720dp"
+                android:gravity="start"
                 android:textColor="#9A9AA5"
                 android:textSize="15sp" />
+
+            <!--
+              The failed format in one plain line (FormatLine), under the sentence that says the
+              device cannot play it: "HEVC Main 10 L5.0, 3840 x 2160, E-AC-3 5.1". Up only on a
+              codec or container failure that knew its format; smaller and dimmer than the sentence.
+            -->
+            <TextView
+                android:id="@+id/status_format"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="start"
+                android:textColor="#80808C"
+                android:textSize="@dimen/player_text_small"
+                android:textIsSelectable="false"
+                android:visibility="gone" />
 
             <ProgressBar
                 android:id="@+id/status_progress"
                 style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="@dimen/player_progress_width"
+                android:layout_width="match_parent"
                 android:layout_height="6dp"
+                android:layout_marginTop="16dp"
                 android:max="1000"
                 android:progressDrawable="@drawable/bg_status_progress" />
 
             <TextView
                 android:id="@+id/status_detail"
                 android:accessibilityLiveRegion="polite"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="14dp"
-                android:gravity="center"
-                android:maxWidth="720dp"
+                android:layout_marginTop="16dp"
+                android:gravity="start"
                 android:textColor="@color/text_primary"
                 android:textSize="15sp" />
 
@@ -246,8 +255,9 @@
             <ProgressBar
                 android:id="@+id/status_spinner"
                 style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="@dimen/player_progress_width"
+                android:layout_width="match_parent"
                 android:layout_height="6dp"
+                android:layout_marginTop="16dp"
                 android:background="@drawable/bg_status_track"
                 android:indeterminate="true"
                 android:indeterminateTint="@color/accent" />
@@ -260,7 +270,7 @@
             -->
             <com.tmplayer.player.SheetActions
                 android:id="@+id/status_actions"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content">
 
                 <!--
@@ -274,7 +284,6 @@
                     style="@style/PlayerSheetButton.Primary"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="24dp"
                     android:text="Try again"
                     android:visibility="gone" />
 
@@ -296,8 +305,29 @@
                     style="@style/PlayerSheetButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
                     android:text="Try the other decoder"
+                    android:visibility="gone" />
+
+                <!--
+                  On a decoding failure with a second engine in the app (PR2): the same video in
+                  VLC, or back in ExoPlayer after VLC failed. The second line keeps VLC for every
+                  video on this device, offered only after ExoPlayer failed and never under the
+                  kids lock, which keeps Settings as they are.
+                -->
+                <Button
+                    android:id="@+id/status_engine"
+                    style="@style/PlayerSheetButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Play in VLC"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/status_engine_always"
+                    style="@style/PlayerSheetButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Always use VLC on this device"
                     android:visibility="gone" />
 
                 <Button
@@ -305,7 +335,6 @@
                     style="@style/PlayerSheetButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
                     android:text="Reload from scratch"
                     android:visibility="gone" />
 
@@ -318,7 +347,6 @@
                     style="@style/PlayerSheetButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
                     android:text="Play Telegram's 480p"
                     android:visibility="gone" />
 
@@ -328,7 +356,6 @@
                     style="@style/PlayerSheetButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
                     android:text="Open in another app"
                     android:visibility="gone" />
 
@@ -339,12 +366,24 @@
                   is no key: the gesture exists, but a viewer looking at a failure should not have to
                   know it. One button, doing what the sentence described.
                 -->
+                <!--
+                  What went wrong, in words a report or a forum post can carry: the format line, the
+                  device's decoders and the error underneath, on the clipboard. Not the title, the chat
+                  or the file name. On every failure, quietest, above Go back.
+                -->
+                <Button
+                    android:id="@+id/status_copy"
+                    style="@style/PlayerSheetButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Copy details"
+                    android:visibility="gone" />
+
                 <Button
                     android:id="@+id/status_back"
                     style="@style/PlayerSheetButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
                     android:text="Go back"
                     android:visibility="gone" />
             </com.tmplayer.player.SheetActions>
@@ -363,11 +402,15 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|end"
-        android:layout_margin="@dimen/player_chip_margin"
+        android:layout_marginLeft="@dimen/player_chip_margin_h"
+        android:layout_marginTop="@dimen/player_chip_margin_v"
+        android:layout_marginRight="@dimen/player_chip_margin_h"
+        android:layout_marginBottom="@dimen/player_chip_margin_v"
         android:gravity="end"
         android:orientation="vertical">
 
         <!--
+          Status text, not a button, so bare (no card), with BareText's shadow.
           How much of the video has arrived, shown only while the transport controls are up. That
           is when the question gets asked, and it keeps a permanent figure off the picture the rest
           of the time.
@@ -377,11 +420,8 @@
             android:accessibilityLiveRegion="polite"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="@drawable/bg_player_chip"
-            android:paddingLeft="18dp"
-            android:paddingTop="10dp"
-            android:paddingRight="18dp"
-            android:paddingBottom="10dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp"
             android:textColor="@color/text_primary"
             android:textSize="14sp"
             android:visibility="gone" />
@@ -395,19 +435,19 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:background="@drawable/bg_player_chip"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingLeft="18dp"
-            android:paddingTop="10dp"
-            android:paddingRight="18dp"
-            android:paddingBottom="10dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp"
             android:visibility="gone">
 
+            <!-- On a tonal disc, so the ring reads on a bright frame. -->
             <ProgressBar
-                android:layout_width="20dp"
-                android:layout_height="20dp"
-                android:indeterminateTint="@color/accent" />
+                android:layout_width="32dp"
+                android:layout_height="32dp"
+                android:background="@drawable/bg_player_spinner_disc"
+                android:indeterminateTint="@android:color/white"
+                android:padding="6dp" />
 
             <TextView
                 android:id="@+id/rebuffer_text"

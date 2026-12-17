@@ -2,6 +2,8 @@ package com.tmplayer.data
 
 import kotlin.concurrent.Volatile
 
+import com.tmplayer.online.MetaKind
+import com.tmplayer.online.MetaQuery
 import com.tmplayer.platform.Background
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,8 +15,10 @@ import kotlinx.coroutines.launch
  *
  * Names are all the app has to go on, and a guess is sometimes wrong: two different films with one
  * title folded into one tile, a poster for somebody else's film, a title nobody would recognise. So
- * each of those can be put right by hand, from the video's menu, and the answer is kept on this
- * device (and in a backup), never sent anywhere.
+ * each of those can be put right by hand, from the video's "Fix this video" ([VideoFix]), and the
+ * answer is kept on this device (and in a backup and the sync file). Only a renamed title can
+ * leave, and only when the viewer ticks "Tell the developer the right title" there and agrees after
+ * seeing exactly what goes ([TitleReport]); nothing else here is ever sent.
  */
 data class VideoCorrection(
     /** "Not the same video": never folded together with any other file. */
@@ -23,23 +27,48 @@ data class VideoCorrection(
     val wrongMatch: Boolean = false,
     /** "Rename": the title to read in place of the file name, for the tile and for grouping. */
     val title: String? = null,
+    /** "Choose the right poster": the TMDB title the viewer picked, followed on every screen. */
+    val pick: PosterPick? = null,
+    /**
+     * "Choose your own picture": the viewer set one from a file on a device, which [CustomPosters]
+     * keeps. Only this fact travels (sync, backup): the picture itself stays on the device that
+     * chose it, so on another device it falls back to the online poster or the thumbnail.
+     */
+    val ownPoster: Boolean = false,
 ) {
-    val isEmpty: Boolean get() = !separate && !wrongMatch && title.isNullOrBlank()
+    val isEmpty: Boolean get() = !separate && !wrongMatch && title.isNullOrBlank() && pick == null && !ownPoster
+
+    /** The viewer's pick of a poster. Picking one lifts a "Wrong match", which it answers. */
+    fun withPick(chosen: PosterPick?): VideoCorrection = copy(pick = chosen, wrongMatch = if (chosen != null) false else wrongMatch)
+
+    /** "Wrong match" (or its undo). Turning a match down drops a pick: nothing is shown for it. */
+    fun withWrongMatch(wrong: Boolean): VideoCorrection = copy(wrongMatch = wrong, pick = if (wrong) null else pick)
+
+    /** Back to automatic: no pick and no "Wrong match"; a rename and "Not the same video" stay. */
+    fun resetMatch(): VideoCorrection = copy(pick = null, wrongMatch = false)
 
     /**
      * One line per correction, so the stored value reads as what it means: `separate`, `wrong`,
-     * `title=Night Train (2019)`. A title is the last line and keeps any characters it has.
+     * `tmdb=film:123`, `poster=own`, `title=Night Train (2019)`. A title is the last line and keeps any
+     * characters it has.
      */
     fun encode(): String = buildList {
         if (separate) add(SEPARATE)
         if (wrongMatch) add(WRONG)
+        pick?.let { add("$TMDB${if (it.show) SHOW else FILM}:${it.tmdbId}") }
+        if (ownPoster) add(OWN_POSTER)
         title?.trim()?.takeIf { it.isNotEmpty() }?.let { add("$TITLE${it.replace('\n', ' ')}") }
     }.joinToString("\n")
 
     companion object {
         private const val SEPARATE = "separate"
         private const val WRONG = "wrong"
+        private const val OWN_POSTER = "poster=own"
         private const val TITLE = "title="
+        private const val TMDB = "tmdb="
+        private const val FILM = "film"
+        private const val SHOW = "show"
+        private val PICK = Regex("""tmdb=(film|show):(\d{1,9})""")
 
         fun decode(text: String?): VideoCorrection {
             if (text.isNullOrBlank()) return VideoCorrection()
@@ -47,9 +76,30 @@ data class VideoCorrection(
             return VideoCorrection(
                 separate = SEPARATE in lines,
                 wrongMatch = WRONG in lines,
+                ownPoster = lines.any { it.trim() == OWN_POSTER },
                 title = lines.firstOrNull { it.startsWith(TITLE) }?.removePrefix(TITLE)?.trim()?.ifEmpty { null },
+                // Anything but `tmdb=film:<id>` or `tmdb=show:<id>` is no pick, and the rest still reads.
+                pick = lines.firstNotNullOfOrNull { line ->
+                    val found = PICK.matchEntire(line.trim()) ?: return@firstNotNullOfOrNull null
+                    val id = found.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return@firstNotNullOfOrNull null
+                    PosterPick(id, show = found.groupValues[1] == SHOW)
+                },
             )
         }
+    }
+}
+
+/** A TMDB title the viewer chose for a video: its id, and whether it is a show (else a film). */
+data class PosterPick(val tmdbId: Int, val show: Boolean = false) {
+    val kind: MetaKind get() = if (show) MetaKind.Show else MetaKind.Film
+
+    /** The `{tmdb-123}` question this pick forces: the title and year of [base] kept where it has them. */
+    fun forcing(base: MetaQuery?, fallbackTitle: String = ""): MetaQuery {
+        val query = base ?: MetaQuery(title = fallbackTitle)
+        // A film pick drops the episode code the file's name carried: a film has none.
+        val season = if (show) query.season else null
+        val episode = if (show) query.episode else null
+        return query.copy(season = season, episode = episode, tmdbId = tmdbId, kind = kind, anime = false, imdbId = null)
     }
 }
 
@@ -93,6 +143,38 @@ object VideoCorrections {
     }
 
     fun of(item: MediaItem, all: Map<String, VideoCorrection> = current): VideoCorrection? = all[item.id]
+
+    /**
+     * The lookup's question for [item] ([MediaItem.metaQuery]), forced to the title the viewer
+     * picked for it where they did ("Choose the right poster"); [base] otherwise. A pick holds
+     * even for a file whose name asks nothing by itself.
+     */
+    fun queryOf(item: MediaItem, base: MetaQuery? = item.metaQuery, all: Map<String, VideoCorrection> = current): MetaQuery? {
+        val correction = all[item.id]
+        val pick = correction?.pick ?: return base
+        return pick.forcing(base, correction.title ?: item.title)
+    }
+
+    /**
+     * Other files in [pool] that stand for the same title as [item] in its chat and are not its
+     * own copies: the ones "Also use it for the others" reaches. A film needs the same year, a
+     * show the same name. Never a file that is an extra (a trailer, a sample).
+     */
+    fun sameTitleIn(item: MediaItem, pool: Collection<MediaItem>): List<MediaItem> {
+        val own = filesOf(item).mapTo(HashSet()) { it.id }
+        val wanted = item.parsedName
+        if (wanted.titleKey.isEmpty() || wanted.extra != null) return emptyList()
+        return pool.asSequence()
+            .flatMap { filesOf(it).asSequence() }
+            .filter { it.chatId == item.chatId && it.id !in own && it.extra == null }
+            .filter { other ->
+                val read = other.parsedName
+                read.extra == null && read.titleKey == wanted.titleKey && read.isSeries == wanted.isSeries &&
+                    (wanted.isSeries || read.year == wanted.year)
+            }
+            .distinctBy { it.id }
+            .toList()
+    }
 
     /** The longest title a rename keeps. */
     const val TITLE_MAX = 120

@@ -1,7 +1,7 @@
 [
   {
     "path": "/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-10",
     "changefreq": "weekly",
     "priority": "1.0",
     "images": [
@@ -69,7 +69,7 @@
   },
   {
     "path": "/features/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-10",
     "changefreq": "monthly",
     "priority": "0.9",
     "images": [
@@ -181,13 +181,13 @@
   },
   {
     "path": "/download/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-07",
     "changefreq": "weekly",
     "priority": "0.9"
   },
   {
     "path": "/install/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-10",
     "changefreq": "monthly",
     "priority": "0.8",
     "images": [
@@ -199,7 +199,7 @@
   },
   {
     "path": "/android-tv/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-07",
     "changefreq": "monthly",
     "priority": "0.8",
     "images": [
@@ -243,7 +243,7 @@
   },
   {
     "path": "/android/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-07",
     "changefreq": "monthly",
     "priority": "0.8",
     "images": [
@@ -275,7 +275,7 @@
   },
   {
     "path": "/desktop/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-07",
     "changefreq": "monthly",
     "priority": "0.8",
     "images": [
@@ -295,19 +295,25 @@
   },
   {
     "path": "/faq/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-07",
     "changefreq": "monthly",
     "priority": "0.7"
   },
   {
     "path": "/privacy/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-14",
     "changefreq": "monthly",
     "priority": "0.5"
   },
   {
     "path": "/legal/",
-    "lastmod": "2026-10-18",
+    "lastmod": "2026-12-11",
+    "changefreq": "monthly",
+    "priority": "0.5"
+  },
+  {
+    "path": "/install-warnings/",
+    "lastmod": "2026-11-25",
     "changefreq": "monthly",
     "priority": "0.5"
   },
@@ -319,9 +325,57 @@
   },
   {
     "path": "/support/",
-    "lastmod": "2026-10-18",
+    "lastmod": "2026-12-07",
     "changefreq": "monthly",
     "priority": "0.5"
+  },
+  {
+    "path": "/troubleshooting/",
+    "lastmod": "2026-12-07",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/troubleshooting/video-will-not-start/",
+    "lastmod": "2026-11-16",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/troubleshooting/telegram-blocked-on-this-network/",
+    "lastmod": "2026-11-16",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/troubleshooting/phone-storage-full/",
+    "lastmod": "2026-11-16",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/troubleshooting/video-stutters/",
+    "lastmod": "2026-11-16",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/troubleshooting/sound-without-picture/",
+    "lastmod": "2026-11-16",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/troubleshooting/nothing-in-home/",
+    "lastmod": "2026-11-16",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/troubleshooting/telegram-sign-in-problems/",
+    "lastmod": "2026-11-16",
+    "changefreq": "monthly",
+    "priority": "0.6"
   },
   {
     "path": "/changelog/",
@@ -331,55 +385,139 @@
   },
   {
     "path": "/fire-tv/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-07",
     "changefreq": "monthly",
     "priority": "0.8"
   },
   {
     "path": "/formats/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/formats/mkv/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/formats/hevc/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/formats/dolby-dts-sound/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/formats/audio-tracks/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/formats/subtitles/",
+    "lastmod": "2026-12-10",
     "changefreq": "monthly",
     "priority": "0.6"
   },
   {
     "path": "/web/",
-    "lastmod": "2026-10-30",
+    "lastmod": "2026-12-16",
     "changefreq": "monthly",
     "priority": "0.8"
   },
   {
     "path": "/security/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-10",
     "changefreq": "monthly",
     "priority": "0.6"
+  },
+  {
+    "path": "/about/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.5"
   },
   {
     "path": "/guides/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-16",
     "changefreq": "monthly",
     "priority": "0.6"
   },
   {
+    "path": "/guides/telegram-video-not-playing/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
+    "path": "/guides/telegram-web-video-cannot-be-played/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
+    "path": "/guides/watch-telegram-videos-without-downloading/",
+    "lastmod": "2026-12-16",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
+    "path": "/guides/telegram-download-speed/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
+    "path": "/guides/save-telegram-videos/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
+    "path": "/guides/keep-videos-in-telegram/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
+    "path": "/guides/use-cases/",
+    "lastmod": "2026-12-16",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
+    "path": "/guides/telegram-course-lectures/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.7"
+  },
+  {
     "path": "/guides/telegram-videos-on-android-tv/",
-    "lastmod": "2026-10-24",
+    "lastmod": "2026-11-11",
     "changefreq": "monthly",
     "priority": "0.7"
   },
   {
     "path": "/guides/telegram-videos-on-fire-tv/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-11-19",
     "changefreq": "monthly",
     "priority": "0.7"
   },
   {
     "path": "/guides/telegram-on-tv-without-casting/",
-    "lastmod": "2026-10-24",
+    "lastmod": "2026-11-11",
     "changefreq": "monthly",
     "priority": "0.7"
   },
   {
     "path": "/guides/telegram-on-samsung-or-lg-tv/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-11-11",
     "changefreq": "monthly",
     "priority": "0.7",
     "images": [
@@ -395,7 +533,7 @@
   },
   {
     "path": "/guides/external-player-for-telegram/",
-    "lastmod": "2026-10-20",
+    "lastmod": "2026-11-19",
     "changefreq": "monthly",
     "priority": "0.6",
     "images": [
@@ -411,7 +549,7 @@
   },
   {
     "path": "/guides/cast-telegram-videos-to-chromecast/",
-    "lastmod": "2026-10-24",
+    "lastmod": "2026-11-11",
     "changefreq": "monthly",
     "priority": "0.7",
     "images": [
@@ -431,7 +569,7 @@
   },
   {
     "path": "/alternatives/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-10",
     "changefreq": "monthly",
     "priority": "0.7",
     "images": [
@@ -471,7 +609,7 @@
   },
   {
     "path": "/alternatives/tmp-telegram-media-player/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-05",
     "changefreq": "monthly",
     "priority": "0.6",
     "images": [
@@ -483,7 +621,7 @@
   },
   {
     "path": "/alternatives/tvgramplayer/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-05",
     "changefreq": "monthly",
     "priority": "0.6",
     "images": [
@@ -499,7 +637,7 @@
   },
   {
     "path": "/alternatives/telegram-app/",
-    "lastmod": "2026-10-29",
+    "lastmod": "2026-12-05",
     "changefreq": "monthly",
     "priority": "0.6",
     "images": [
@@ -514,8 +652,32 @@
     ]
   },
   {
+    "path": "/alternatives/telegram-web/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/alternatives/telegram-desktop/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/alternatives/vlc/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
+    "path": "/alternatives/stream-bots/",
+    "lastmod": "2026-12-10",
+    "changefreq": "monthly",
+    "priority": "0.6"
+  },
+  {
     "path": "/translate/",
-    "lastmod": "2026-10-20",
+    "lastmod": "2026-11-11",
     "changefreq": "monthly",
     "priority": "0.5"
   }

@@ -28,6 +28,16 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.tmplayer.demo.shell.DemoChat
+import com.tmplayer.demo.shell.DemoHomeData
+import com.tmplayer.demo.shell.DemoPhoneChatScreen
+import com.tmplayer.demo.shell.DemoTvBar
+import com.tmplayer.demo.shell.DemoTvChatScreen
+import com.tmplayer.demo.shell.demoChats
+import com.tmplayer.demo.shell.demoHome
+import com.tmplayer.demo.shell.demoTvNav
+import com.tmplayer.demo.shell.demoVideoSearch
+import com.tmplayer.demo.shell.demoWatch
 import com.tmplayer.i18n.L
 import com.tmplayer.promo.PromoCatalog
 import com.tmplayer.ui.browse.shelfGrid
@@ -75,9 +85,6 @@ import com.tmplayer.ui.browse.STILL_MORE_TO_SEARCH
 import com.tmplayer.ui.browse.FIRST_LOAD_TIP
 import com.tmplayer.data.SizeFilter
 import androidx.compose.foundation.layout.padding
-import com.tmplayer.ui.onboarding.SetupScreen
-import com.tmplayer.ui.onboarding.SetupState
-import com.tmplayer.ui.onboarding.SetupStep
 import com.tmplayer.ui.settings.AboutScreen
 import com.tmplayer.ui.settings.SettingsPage
 import com.tmplayer.ui.settings.SettingsScreen
@@ -88,6 +95,9 @@ import com.tmplayer.ui.settings.LanguageNoticeCard
 import com.tmplayer.ui.settings.WhatsNewDialog
 import com.tmplayer.ui.settings.FeedbackDialog
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.ui.Alignment
@@ -135,6 +145,8 @@ class PromoCaptureActivity : ComponentActivity() {
         val tv = intent.getBooleanExtra("tv", false)
         // Before setContent, because the whole tree branches on it during the first composition.
         FormFactor.override(tv)
+        // The demo pictures are full size, not Telegram's 40 px previews: no blur over them.
+        com.tmplayer.data.Thumbnails.softenMini = false
         // `--es fire tv|tablet` answers the Fire OS question as that device would, so the Fire
         // differences (no Watch Next switch, the keyboard's dictation hint) can be seen without one.
         promoFireOs(intent.getStringExtra("fire"))
@@ -258,6 +270,8 @@ class PromoCaptureActivity : ComponentActivity() {
         // can be captured with something in it. See [promoDownloads].
         if (intent.getBooleanExtra("downloads_demo", false)) promoDownloads()
         PromoShowOverride.key = intent.getStringExtra("show")?.lowercase() ?: "harbour lines"
+        // The store pictures carry no "New" wording (design/play-store/README.md).
+        PromoNewBadge.off = intent.getBooleanExtra("no_new", false)
         // `--es variant search` with `--es query "..."`: what the chat's search found for it.
         PromoSearch.query = intent.getStringExtra("query") ?: PromoSearch.query
         val start = intent.getStringExtra("screen") ?: "chats"
@@ -310,7 +324,16 @@ class PromoCaptureActivity : ComponentActivity() {
                             if (tv) {
                                 TvMediaScreen(variant)
                             } else {
-                                PhoneMediaScreen(variant, onBack = { screen = "chats" })
+                                // With the bars hidden the cutout's inset stays: the floating title
+                                // clears it but the grid only clears the (gone) status bar, so the
+                                // first row slid under the title. The app never hides the bars here;
+                                // clearing the cutout draws the grid as a phone with its bar does.
+                                val cutout = if (barsHidden) {
+                                    Modifier.windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Top))
+                                } else {
+                                    Modifier
+                                }
+                                Box(cutout) { PhoneMediaScreen(variant, onBack = { screen = "chats" }) }
                             }
                         }
                         "chats-first" -> PromoChatsScreen(
@@ -332,40 +355,6 @@ class PromoCaptureActivity : ComponentActivity() {
                             onSubmitPassword = {},
                             submitError = null,
                         )
-                        // The setup after sign in (CP67), which the fixture reaches without a sign in:
-                        // every step, as an account with folders gets them, opening on `--es step
-                        // library|posters|storage`. Finishing or Skip all goes to the chat list.
-                        // With `--ez lowend true` the Device step (CP68) takes Storage's place, as on a
-                        // low-end device: `--es step device` opens on it.
-                        "setup" -> {
-                            val store = remember { SettingsStore(applicationContext) }
-                            val fit = com.tmplayer.ui.onboarding.rememberDeviceFit()
-                            val recommendations = com.tmplayer.ui.onboarding.rememberRecommendations(store, fit)
-                            val lowEnd = com.tmplayer.data.DeviceFitOverride.forced != null
-                            val steps = remember(lowEnd) {
-                                SetupStep.entries.filter { if (lowEnd) it != SetupStep.Storage else it != SetupStep.Device }
-                            }
-                            val setup = remember(steps) {
-                                SetupState(
-                                    steps,
-                                    start = steps.indexOfFirst { it.name.equals(intent.getStringExtra("step"), ignoreCase = true) }.coerceAtLeast(0),
-                                )
-                            }
-                            // Held once shown, as the app holds them, so applying does not empty the list.
-                            val shown = remember(recommendations.isNotEmpty()) { recommendations }
-                            SetupScreen(store, setup, onDone = { screen = "chats" }, fit = fit, recommendations = shown)
-                        }
-                        // A fresh sign in's whole walk (CP69): Appearance, then the setup's choices on one count.
-                        "setuptour" -> {
-                            val store = remember { SettingsStore(applicationContext) }
-                            val phone = com.tmplayer.ui.components.deviceForm() == com.tmplayer.data.DeviceForm.Phone
-                            val steps = remember(phone) {
-                                SetupStep.entries.filter {
-                                    it != SetupStep.Device && (phone || it != SetupStep.MobileData)
-                                }
-                            }
-                            com.tmplayer.ui.onboarding.SetupAndTour(store, steps, onDone = { screen = "chats" })
-                        }
                         // The quick tour (CP69), from `--es page videos|home|player|controls|downloads|
                         // tvhome|settings`. Finishing or Skip all goes to the chat list.
                         "tour" -> {
@@ -411,7 +400,6 @@ class PromoCaptureActivity : ComponentActivity() {
                             onOpenChat = { screen = "media" },
                             onOpenSettings = { screen = "settings" },
                             onOpenDownloads = { screen = "downloads" },
-                            folders = if (intent.getBooleanExtra("folders", false) || groupsDemo) PROMO_FOLDERS else emptyList(),
                             home = intent.getStringExtra("variant") ?: "rows",
                             section = intent.getStringExtra("section"),
                         )
@@ -419,9 +407,6 @@ class PromoCaptureActivity : ComponentActivity() {
                             onOpenChat = { screen = "media" },
                             onOpenSettings = { screen = "settings" },
                             onOpenDownloads = { screen = "downloads" },
-                            // `--ez folders true` adds two Telegram folders, so the sidebar shows
-                            // its Folders group; `--es update 9.9.9` adds the amber Update row.
-                            folders = if (intent.getBooleanExtra("folders", false) || groupsDemo) PROMO_FOLDERS else emptyList(),
                             updateVersion = intent.getStringExtra("update"),
                             // `--es section saved|favorites|history` opens on that sidebar entry.
                             section = intent.getStringExtra("section"),
@@ -435,7 +420,7 @@ class PromoCaptureActivity : ComponentActivity() {
                             onNever = { supportRung = 0 },
                         )
                     }
-                    if (supporting) SupportDialog(from = "card1", onClose = { supporting = false })
+                    if (supporting) SupportDialog(onClose = { supporting = false })
                     // `--ez update_dialog true` opens the update popup over the screen, offering
                     // whatever the site's live feed names (this build calls itself x.y.z-promo).
                     if (updateDialog) {
@@ -540,11 +525,11 @@ private object PromoSearch {
     @Volatile
     var query = "harbor lines"
 
-    /** Cinema Lounge's videos matched as the chat's search would, every file on its own. */
+    /** Family Trips' videos matched as the chat's search would, every file on its own. */
     fun results(): List<MediaItem> = Fuzzy.rank(promoMedia(), query) { it.searchText }
 }
 
-private val PROMO_FOLDERS = listOf(ChatFolderSummary(1, "Films"), ChatFolderSummary(2, "Family"))
+private val PROMO_FOLDERS = listOf(ChatFolderSummary(1, "Shows"), ChatFolderSummary(2, "Family"))
 
 /** `--ez groups_demo true`: the demo chats placed in the demo folders (see [promoChats]). */
 private object PromoGroups {
@@ -554,8 +539,8 @@ private object PromoGroups {
 
 @Composable
 private fun promoChats(): List<ChatSummary> {
-    // With the groups demo, Films holds Cinema Lounge and Anime Vault and Family the two personal
-    // groups; Study Hub and Nature Docs are in no folder, so starring them gives the "Only my
+    // With the groups demo, Trips holds Family Trips and Glider Club and Family the two personal
+    // groups; Study Hub and Nature Videos are in no folder, so starring them gives the "Only my
     // folders" prompt two favourites to count.
     val inFolder: (Long) -> List<Int> = { id ->
         val folder = when (id) {
@@ -565,11 +550,7 @@ private fun promoChats(): List<ChatSummary> {
         }
         if (PromoGroups.demo && folder != null) listOf(folder) else emptyList()
     }
-    return remember {
-        PromoCatalog.chats.map { chat ->
-            ChatSummary(chat.id, chat.title, chat.avatar?.let(PromoMeta.pictures::bytes), 0, chat.kind, folderIds = inFolder(chat.id))
-        }
-    }
+    return demoChats(PromoCatalog.chats, PromoMeta.pictures, inFolder)
 }
 
 @Composable
@@ -578,7 +559,6 @@ private fun PromoChatsScreen(
     onOpenSettings: () -> Unit = {},
     onOpenDownloads: () -> Unit = {},
     state: UiState<BrowseData>? = null,
-    folders: List<ChatFolderSummary> = emptyList(),
     updateVersion: String? = null,
     /** Null for the chat list; otherwise Home, in the named variant (see the "home" screen). */
     home: String? = null,
@@ -640,155 +620,64 @@ private fun PromoChatsScreen(
         onToggleFavorite = {},
         picked = picked,
         onPickTab = { picked = it },
-        folders = folders,
         updateVersion = updateVersion,
         videoSearch = promoVideoSearch(),
     )
 }
 
 /**
- * Telegram's `searchMessages` across every chat, faked over the demo videos: the shows and the
- * clips spread over the demo chats, matched forgivingly against the file name, eight to a page
- * after a short wait, so "Searching every chat", the results and paging can all be captured.
+ * Telegram's `searchMessages` across every chat, faked over the demo videos: the clips spread over
+ * the demo chats, matched forgivingly against the file name, eight to a page after a short wait, so
+ * "Searching every chat", the results and paging can all be captured.
  *
- * Two made-up reposts of Quiet Orbit (2024) in other demo chats, at 1080p and 720p, give the
- * search a card with copies across chats to show. The chat type filter is honoured, and each page
- * names its chats, as Telegram's does.
+ * Two made-up reposts of Trip to the coast in other demo chats give the search a card with copies
+ * across chats to show. The chat type filter is honoured, and each page names its chats, as
+ * Telegram's does.
  */
 @Composable
 private fun promoVideoSearch(): VideoSearchSource {
-    return remember {
+    val pool = remember {
         val orbit = PromoMeta.library.quietOrbit
         val reposts = listOf(
-            orbit.copy(chatId = PromoCatalog.FAMILY, messageId = 7_001, fileId = 7_001, fileName = "Quiet.Orbit.2024.1080p.WEB-DL.mkv", sizeBytes = orbit.sizeBytes / 3, date = orbit.date - 400, onDevice = false),
-            orbit.copy(chatId = PromoCatalog.CLIPS, messageId = 7_002, fileId = 7_002, fileName = "Quiet.Orbit.2024.720p.mkv", sizeBytes = orbit.sizeBytes / 6, date = orbit.date - 900, onDevice = false),
+            orbit.copy(chatId = PromoCatalog.FAMILY, messageId = 7_001, fileId = 7_001, fileName = "Trip to the coast, short cut.mp4", sizeBytes = orbit.sizeBytes / 3, date = orbit.date - 400, onDevice = false),
+            orbit.copy(chatId = PromoCatalog.CLIPS, messageId = 7_002, fileId = 7_002, fileName = "Trip to the coast, phone copy.mp4", sizeBytes = orbit.sizeBytes / 6, date = orbit.date - 900, onDevice = false),
         ).map { it.copy(title = it.fileName) }
-        val pool = PromoMeta.library.all + reposts
-        val chats = PromoCatalog.chats.associateBy { it.id }
-        VideoSearchSource { query, cursor, filters ->
-            delay(PROMO_SEARCH_WAIT_MS)
-            val kinds = when (filters.chatType) {
-                com.tmplayer.data.SearchChatType.All -> null
-                com.tmplayer.data.SearchChatType.Channels -> setOf(com.tmplayer.data.ChatKind.Channel)
-                com.tmplayer.data.SearchChatType.Groups -> setOf(com.tmplayer.data.ChatKind.Group)
-                com.tmplayer.data.SearchChatType.People -> setOf(com.tmplayer.data.ChatKind.Direct, com.tmplayer.data.ChatKind.Saved)
-            }
-            val hits = Fuzzy.rank(pool.filter { kinds == null || chats[it.chatId]?.kind in kinds }, query) { it.searchText }
-            val start = cursor.videoOffset.toIntOrNull() ?: 0
-            val page = hits.drop(start).take(PROMO_SEARCH_PAGE)
-            val next = start + page.size
-            AllChatsPage(
-                items = page,
-                cursor = AllChatsCursor(videoOffset = next.toString(), videoDone = next >= hits.size, documentDone = true),
-                chats = page.map { it.chatId }.distinct().mapNotNull { id ->
-                    chats[id]?.let { com.tmplayer.data.ChatBrief(it.id, it.title, it.kind, 0, it.avatar?.let(PromoMeta.pictures::bytes)) }
-                },
-            )
-        }
+        PromoMeta.library.all + reposts
     }
+    return demoVideoSearch(pool, PromoCatalog.chats, PromoMeta.pictures)
 }
 
-private const val PROMO_SEARCH_WAIT_MS = 600L
-private const val PROMO_SEARCH_PAGE = 8
-
-/** Everything Home is built from, as the view model would have it once every row has answered. */
-private class PromoHome(
-    val favourites: Set<Long>,
-    val continueWatching: List<ResumeRecord>,
-    val loaded: Map<Long, List<MediaItem>>,
-    val recent: List<MediaItem>?,
-    val art: Map<String, MediaItem>,
-    val watchLater: List<com.tmplayer.data.WatchLaterRecord> = emptyList(),
-    val fresh: List<com.tmplayer.data.NewEpisode> = emptyList(),
-)
-
-/**
- * Home over the demo library ([PromoCatalog.Library]): Continue watching with a film first, Watch later, New episodes, a row for each starred chat and
- * Recently added in them.
- */
-private fun promoHome(variant: String?): PromoHome? {
+/** Home over the demo library, in the variant `--es variant` names. */
+private fun promoHome(variant: String?): DemoHomeData? {
     variant ?: return null
-    if (variant == "empty") return PromoHome(emptySet(), emptyList(), emptyMap(), emptyList(), emptyMap())
-    val library = PromoMeta.library
-    val loading = variant == "loading"
-    val starred = library.byChat.filterKeys { it in library.favourites }
-    return PromoHome(
-        favourites = library.favourites,
-        continueWatching = library.continueWatching,
-        // Every chat answered, as Home fills itself from the ones with videos, not only the starred.
-        loaded = if (loading) starred.filterKeys { it == PromoCatalog.CINEMA } else library.byChat,
-        recent = if (loading) null else library.all,
-        art = library.art,
-        watchLater = library.watchLater,
-        fresh = library.newEpisodes,
-    )
+    return demoHome(PromoMeta.library, PromoCatalog.CINEMA, loading = variant == "loading", empty = variant == "empty")
 }
 
-/**
- * The phone's chat listing: the app bar, then the chat's grid as [PromoShelfGrid] draws it.
- *
- * This is the real scaffold, arrangement and cards, not a drawing of them, so a shot taken here
- * cannot quietly disagree with what the app does.
- */
+/** The phone's chat listing over the demo's Family Trips chat, in the variant `--es variant` names. */
 @Composable
 private fun PhoneMediaScreen(variant: String, onBack: () -> Unit = {}) {
     val media = promoMedia()
     val series = promoSeries(variant)
-    var held by remember { mutableStateOf(detailVariant(variant, media)) }
-    TouchMediaScaffold(
-        chatTitle = PromoCatalog.chatTitle(PromoCatalog.CINEMA),
-        chatPhotoFileId = 0,
-        chatMiniThumbnail = cinemaAvatar(),
-        isFavorite = true,
-        query = "",
-        onQuery = {},
-        onSubmit = {},
+    DemoPhoneChatScreen(
+        chat = promoChat(series?.files ?: media),
         onBack = onBack,
-        onToggleFavorite = {},
-        onRefresh = {},
-        recentSearches = PROMO_RECENT,
+        state = promoState(variant),
+        initialHeld = detailVariant(variant, media),
         startSearching = variant == "recent",
-    ) {
-        val state = promoState(variant)
-        if (state != null) {
-            StateScaffold(
-                state,
-                onRetry = {},
-                loading = { MediaGridSkeleton() },
-                onAction = {},
-            ) {}
-            return@TouchMediaScaffold
-        }
-        PromoShelfGrid(series?.files ?: media, onHold = { held = it })
-        series?.Opened()
-        held?.let { PromoDetail(it) { held = null } }
-    }
-}
-
-/**
- * The detail panel a long press, a held OK or the info key opens, in the grid's own context (it
- * offers Select videos). `--es variant menu` opens it on the first video as a fresh one is,
- * `resume` on one stopped at 34:10, and `protected` on one from a chat that restricts saving.
- */
-@Composable
-private fun PromoDetail(item: MediaItem, onDismiss: () -> Unit) {
-    PromoDetail(item, PROMO_WATCH.point(item), PROMO_WATCH.finished(item), onDismiss)
-}
-
-@Composable
-private fun PromoDetail(item: MediaItem, watched: WatchPoint?, finished: Boolean, onDismiss: () -> Unit) {
-    MediaDetailOpened(
-        item = item,
-        chatTitle = PromoCatalog.chatTitle(item.chatId),
-        watched = watched,
-        finished = finished,
-        onPlay = {},
-        onSetWatched = {},
-        onDownload = {},
-        onSelectVideos = {},
-        onDismiss = onDismiss,
+        opened = { series?.Opened() },
     )
 }
+
+/** The Family Trips chat over [items], as the shared chat screens take it. */
+private fun promoChat(items: List<MediaItem>) = DemoChat(
+    title = PromoCatalog.chatTitle(PromoCatalog.CINEMA),
+    miniThumbnail = cinemaAvatar(),
+    items = items,
+    watch = PROMO_WATCH,
+    isFresh = { show -> !PromoNewBadge.off && (PROMO_WATCH.newEpisodes(show) > 0 || show.key in PROMO_FRESH_SHOWS) },
+    chatTitleOf = PromoCatalog::chatTitle,
+    recentSearches = PROMO_RECENT,
+)
 
 /** The variant's video for the panel: the first, stopped part way, or in a protected chat. */
 private fun detailVariant(variant: String, media: List<MediaItem>): MediaItem? = when (variant) {
@@ -805,45 +694,18 @@ private fun TvMediaScreen(variant: String) {
     val searching = variant == "search"
     val media = if (searching) remember { PromoSearch.results() } else promoMedia()
     val series = promoSeries(variant)
-    var held by remember { mutableStateOf(detailVariant(variant, media)) }
-    val first = remember { FocusRequester() }
-    val state = promoState(variant)
-    LaunchedEffect(Unit) { if (state == null) runCatching { first.requestFocus() } }
-    Column(Modifier.fillMaxSize()) {
-        Header(
-            chatTitle = PromoCatalog.chatTitle(PromoCatalog.CINEMA),
-            chatPhotoFileId = 0,
-            chatMiniThumbnail = cinemaAvatar(),
-            isFavorite = true,
-            query = if (searching) PromoSearch.query else "",
-            onQuery = {},
-            onSubmit = {},
-            onToggleFavorite = {},
-            // Screenshots are taken on a TV, so the heading starts inside the overscan.
-            edge = Tv.SafeH,
-            onRefresh = {},
-            // The fixture has nowhere to go back to. The pill is drawn, which is the point,
-            // since the screenshots have to show the same header the app shows.
-            onBack = {},
-            recentSearches = PROMO_RECENT,
-            alwaysShowRecent = variant == "recent",
-        )
-        if (state != null) {
-            StateScaffold(
-                state,
-                onRetry = {},
-                loading = { MediaGridSkeleton() },
-                onAction = {},
-            ) {}
-            return@Column
-        }
-        PromoShelfGrid(series?.files ?: media, onHold = { held = it }, first = first, grouping = !searching)
-    }
-    series?.Opened()
-    held?.let { PromoDetail(it) { held = null } }
+    DemoTvChatScreen(
+        chat = promoChat(series?.files ?: media),
+        state = promoState(variant),
+        initialHeld = detailVariant(variant, media),
+        query = if (searching) PromoSearch.query else "",
+        alwaysShowRecent = variant == "recent",
+        grouping = !searching,
+        opened = { series?.Opened() },
+    )
 }
 
-/** The Cinema Lounge chat: the films, each copy on its own, then Harbour Lines' episodes. */
+/** The Family Trips chat: the personal trip clips and Harbour Walks recordings. */
 private fun promoMedia(): List<MediaItem> = PromoMeta.library.cinema
 
 /**
@@ -877,102 +739,31 @@ private fun promoSeries(variant: String): PromoSeries? {
     )
 }
 
-/**
- * A chat's grid over [items], drawn the way [com.tmplayer.ui.browse.MediaGridScreen] draws it: the
- * same arrangement ([arrangeShelf]: a show as one tile, copies of a film as one poster, posters
- * first), the same column counts ([TileGrid]), the same sections and spans ([shelfGrid]) and the
- * same cards, with the demo viewer's watch state on them. Only the view model is left out.
- */
-@Composable
-private fun PromoShelfGrid(
-    items: List<MediaItem>,
-    onHold: (MediaItem) -> Unit,
-    first: FocusRequester? = null,
-    // Off while a search is showing, as the real grid lists every file a search finds on its own.
-    grouping: Boolean = true,
-) {
-    val s = com.tmplayer.ui.i18n.LocalStrings.current
-    val touch = !FormFactor.isTv(androidx.compose.ui.platform.LocalContext.current)
-    val edge = if (touch) com.tmplayer.ui.browse.TOUCH_EDGE else Tv.SafeH
-    val watch = PROMO_WATCH
-    val progress = remember(items) {
-        items.mapNotNull { item -> watch.point(item)?.let { SettingsStore.progressKey(item.chatId, item.messageId) to it } }.toMap()
-    }
-    val shelved = remember(items) { com.tmplayer.ui.browse.arrangeShelf(items, progress, grouping = grouping) }
-    val feed = remember(shelved) { shelved.shelf.map { com.tmplayer.data.MediaFeedEntry.Media(it) } }
-    var openSeries by remember { mutableStateOf<Series?>(null) }
-    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
-        val landscape = maxWidth > maxHeight
-        val posterColumns = com.tmplayer.ui.components.TileGrid.posterColumns(maxWidth - edge * 2, touch, landscape)
-        val wideColumns = com.tmplayer.ui.components.TileGrid.wideColumns(maxWidth - edge * 2, touch, landscape)
-        val columns = com.tmplayer.ui.components.TileGrid.columns(posterColumns, wideColumns)
-        val gap = if (touch) com.tmplayer.ui.components.TileGrid.TouchGap else com.tmplayer.ui.components.TileGrid.TvGap
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(columns),
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = edge,
-                end = edge,
-                top = if (touch) 0.dp else Tv.FocusClearance,
-                bottom = if (touch) 32.dp else Tv.SafeV + 16.dp,
-            ),
-            horizontalArrangement = Arrangement.spacedBy(gap),
-            verticalArrangement = Arrangement.spacedBy(gap),
-        ) {
-                shelfGrid(feed, shelved.posterKeys, columns, posterColumns, wideColumns) { entry ->
-                    val shelf = (entry as com.tmplayer.data.MediaFeedEntry.Media<ShelfEntry>).item
-                    val focus = if (first != null && shelf.key == shelved.shelf.firstOrNull()?.key) Modifier.focusRequester(first) else Modifier
-                    if (shelf is ShelfEntry.Show) {
-                        com.tmplayer.ui.browse.SeriesCard(
-                            series = shelf.series,
-                            progress = remember(shelf.series) { watch.progress(shelf.series) },
-                            fresh = remember(shelf.series) { watch.newEpisodes(shelf.series) > 0 || shelf.series.key in PROMO_FRESH_SHOWS },
-                            onClick = { openSeries = shelf.series },
-                            dense = touch,
-                            poster = true,
-                            modifier = focus,
-                        )
-                    } else {
-                        val item = (shelf as ShelfEntry.File).item
-                        MediaCard(
-                            item = item,
-                            watched = watch.point(item),
-                            finished = watch.finished(item),
-                            dense = touch,
-                            poster = shelf.key in shelved.posterKeys,
-                            onClick = { onHold(item) },
-                            onLongClick = { onHold(item) },
-                            onFocused = {},
-                            modifier = focus,
-                        )
-                    }
-                }
-        }
-    }
-    openSeries?.let { SeriesOpened(series = it, watch = watch, onPlay = {}, onDismiss = { openSeries = null }) }
+/** The clip sets with unseen items, for the "New" badge (see [PromoCatalog.Library.newEpisodes]). */
+private val PROMO_FRESH_SHOWS = setOf("harbour walk", "glider club")
+
+/** `--ez no_new true`: no "New" badge on any tile, for the store pictures. */
+private object PromoNewBadge {
+    @Volatile
+    var off = false
 }
 
-/** The shows with episodes the demo viewer has not seen yet, for the "New" badge (see [PromoCatalog.Library.newEpisodes]). */
-private val PROMO_FRESH_SHOWS = setOf("harbour lines", "skybound academy")
-
 /**
- * The demo's three shows together, named the ways real uploads are: a scene release (Harbour
- * Lines), the fansub dash form (Skybound Academy) and a documentary posted in 4K (Wild Coasts),
- * with the films after them.
+ * The demo's clip sets together, with the personal trip clips after them.
  */
 private fun promoSeriesMedia(): List<MediaItem> = PromoMeta.library.let { it.anime + it.nature + it.cinema }
 
-/** The show `--es variant series-open` opens, by its key; `--es show` sets it. */
+/** The clip set `--es variant series-open` opens, by its key; `--es show` sets it. */
 private object PromoShowOverride {
-    var key = "harbour lines"
+    var key = "harbour walk"
 }
 
 /** Where the demo viewer is: see [PromoCatalog.Library]. */
 private val PROMO_WATCH: SeriesWatch
-    get() = PromoMeta.library.let { library -> SeriesWatch(point = library::point, finished = library::isFinished) }
+    get() = demoWatch(PromoMeta.library)
 
 /** What the fixture's recent-search chips say: the kind of thing somebody types into a chat. */
-private val PROMO_RECENT = listOf("quiet orbit", "harbour lines", "lesson 03", "skybound")
+private val PROMO_RECENT = listOf("coast", "harbour", "lesson 03", "glider")
 
 /**
  * The media screen's states, as the view model would publish them, for `--es variant`. Null for
@@ -980,7 +771,8 @@ private val PROMO_RECENT = listOf("quiet orbit", "harbour lines", "lesson 03", "
  */
 private fun promoState(variant: String): UiState<Unit>? = when (variant) {
     "empty-hidden" -> UiState.Empty(
-        "${noVideosWithin(SizeFilter.DEFAULT_MIN, SizeFilter.DEFAULT_MAX)}\n\n${L.browseHiddenBySize(12)} ${L.browseSizeLimitsInSettings}",
+        L.gridSmallHiddenAll(12),
+        StateAction.ShowSmall,
         icon = com.tmplayer.ui.icons.TmIcons.FilterHorizontal,
     )
     "empty-more" -> UiState.Empty(STILL_MORE_TO_SEARCH, StateAction.KeepLooking)
@@ -993,8 +785,8 @@ private fun ComponentActivity.promoWatchNext() {
     val context = applicationContext
     val supported = com.tmplayer.data.DeviceQuirks.remote(context).watchNextSupported
     fun episode(n: Int) = com.tmplayer.data.WatchNext.Video(
-        chatId = 1, messageId = n.toLong(), fileId = n, title = "The Coast S01E0$n",
-        chatTitle = "Nature Channel", sizeBytes = 1_400_000_000, durationSec = 2_634,
+        chatId = 1, messageId = n.toLong(), fileId = n, title = "Coastal walk, part $n",
+        chatTitle = "Outdoor Walks", sizeBytes = 140_000_000, durationSec = 2_634,
     )
     Thread {
         val enabled = runBlocking { SettingsStore(context).watchNextNow() }
@@ -1027,10 +819,10 @@ private fun ComponentActivity.promoDownloads() {
 }
 
 /**
- * The demo videos [promoDownloads] keeps, by a part of each file name: two anime episodes and two
+ * The demo videos [promoDownloads] keeps, by a part of each file name: two club clips and two
  * lessons, small enough together to sit inside the emulator's free space as the panel draws it.
  */
-private val PROMO_DOWNLOADS = listOf("Skybound Academy - 04", "Skybound Academy - 03", "Lesson 04", "Lesson 03")
+private val PROMO_DOWNLOADS = listOf("Sunset ridge", "Club workshop", "Lesson 04", "Lesson 03")
 private const val PROMO_DOWNLOAD_IDS = 900_000
 
 /** See `--ez channels true` above. Honours the setting, so it writes nothing while that is off. */
@@ -1086,9 +878,9 @@ private fun ComponentActivity.promoChannels() {
 /** A demo frame for a video the library keeps without a picture, for its home screen card. */
 private fun promoChannelFrame(item: MediaItem): String = when {
     item.chatId == PromoCatalog.STUDY -> "demo_tutorial"
-    "Kestrel" in item.fileName -> "demo_coast"
-    "Tiffin" in item.fileName -> "demo_kitchen"
-    "ladakh" in item.fileName -> "demo_forest"
+    "Harbour walk" in item.fileName -> "promo_harbour_lines_backdrop"
+    "Street food" in item.fileName -> "demo_kitchen"
+    "Mountain ride" in item.fileName -> "demo_forest"
     else -> "demo_workshop"
 }
 
@@ -1102,13 +894,15 @@ internal fun promoFireOs(asked: String?) {
 
 /** Saves [tag] as the UI language and switches to it now, ahead of the first composition. */
 internal fun ComponentActivity.promoLanguage(asked: String?) {
+    // Whatever language is asked for, English gets the promo wording: see [PromoWording].
+    PromoWording.install(this)
     // `--es lang system` follows the system again: adb cannot pass an empty string.
     val tag = if (asked == "system") "" else asked ?: return
     runBlocking { SettingsStore(applicationContext).setLanguage(tag) }
     Translator.select(tag, com.tmplayer.data.AppLocales.system(applicationContext))
 }
 
-/** The Cinema Lounge chat's picture, for the listing's header as the chat list shows it. */
+/** The Family Trips chat's picture, for the listing's header as the chat list shows it. */
 private fun cinemaAvatar(): ByteArray? =
     PromoCatalog.chats.first { it.id == PromoCatalog.CINEMA }.avatar?.let(PromoMeta.pictures::bytes)
 
@@ -1121,20 +915,7 @@ internal fun promoTvNav(
     onDownloads: () -> Unit = {},
     onFavourites: () -> Unit = {},
     onHistory: () -> Unit = {},
-) = com.tmplayer.ui.browse.TouchNav(
-    account = account,
-    favoriteCount = PromoMeta.library.favourites.size,
-    downloadCount = 0,
-    updateVersion = null,
-    onHome = onHome,
-    onChats = onChats,
-    onSearch = {},
-    onSettings = onSettings,
-    onFavourites = onFavourites,
-    onDownloads = onDownloads,
-    onHistory = { onHistory() },
-    onUpdate = {},
-)
+) = demoTvNav(account, PromoMeta.library.favourites.size, onHome, onChats, onSettings, onDownloads, onFavourites, onHistory)
 
 /**
  * Downloads under the television's top bar, as MainActivity puts it; a tab picked on it, or a
@@ -1147,38 +928,12 @@ private fun PromoTvBar(
     inProfile: Boolean,
     go: (String) -> Unit,
     content: @Composable () -> Unit,
-) {
-    if (!FormFactor.isTv(androidx.compose.ui.platform.LocalContext.current)) {
-        content()
-        return
-    }
-    val barFocus = remember { FocusRequester() }
-    val pageFocus = remember { FocusRequester() }
-    val nav = promoTvNav(
-        onHome = { go("home") },
-        onChats = { go("chats") },
-        onSettings = { go("settings") },
-        onDownloads = { go("downloads") },
-    )
-    com.tmplayer.ui.browse.TvBarFrame(
-        shown = shown,
-        barFocus = barFocus,
-        contentFocus = pageFocus,
-        bar = {
-            com.tmplayer.ui.browse.TvTopBar(
-                nav = nav,
-                current = current,
-                inProfile = inProfile,
-                searchOpen = false,
-                onHome = nav.onHome,
-                onChats = nav.onChats,
-                onSearch = { go("chats") },
-                onRefresh = null,
-                currentFocus = barFocus,
-                contentFocus = pageFocus,
-                overArt = false,
-            )
-        },
-        content = content,
-    )
-}
+) = DemoTvBar(
+    shown = shown,
+    current = current,
+    inProfile = inProfile,
+    account = Account("Demo", "demo", null, 0),
+    favoriteCount = PromoMeta.library.favourites.size,
+    go = go,
+    content = content,
+)

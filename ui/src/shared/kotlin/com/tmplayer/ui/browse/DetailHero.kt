@@ -2,26 +2,35 @@ package com.tmplayer.ui.browse
 
 import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
@@ -31,18 +40,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -54,20 +70,36 @@ import androidx.compose.ui.unit.dp
 import com.tmplayer.data.DetailAction
 import com.tmplayer.data.WatchPoint
 import com.tmplayer.i18n.Messages
+import com.tmplayer.online.MetaProvider
+import com.tmplayer.online.MetaScore
+import com.tmplayer.online.ScoreSource
+import com.tmplayer.online.withProviderScore
 import com.tmplayer.ui.components.ArtBackdrop
 import com.tmplayer.ui.components.BackdropSource
+import com.tmplayer.ui.components.LocalSheetHost
 import com.tmplayer.ui.components.Micro
+import com.tmplayer.ui.components.SkeletonBox
 import com.tmplayer.ui.components.SwapIcon
+import com.tmplayer.ui.components.Haptic
 import com.tmplayer.ui.components.isTouch
+import com.tmplayer.ui.components.rememberHaptics
+import com.tmplayer.ui.components.rememberShimmer
 import com.tmplayer.ui.components.pressScale
 import com.tmplayer.ui.components.rememberToggleTick
 import com.tmplayer.ui.i18n.LocalStrings
+import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
 import com.tmplayer.ui.theme.Danger
+import com.tmplayer.ui.theme.Floating
+import com.tmplayer.ui.theme.FloatingTone
 import com.tmplayer.ui.theme.Motion
 import com.tmplayer.ui.theme.Scrims
 import com.tmplayer.ui.theme.Tone
+import com.tmplayer.ui.theme.floatingBorder
+import com.tmplayer.ui.theme.focusFillOver
 import com.tmplayer.ui.theme.focusRing
+import com.tmplayer.ui.theme.focusRingOnSameFill
+import kotlin.math.roundToInt
 
 /*
  * The pieces a title page is built from, shared by a video's detail page and a show's page on
@@ -89,13 +121,20 @@ internal data class Fact(val text: String, val chip: Boolean = false, val accent
  * two copies of a film apart.
  */
 @Composable
-internal fun FactLine(facts: List<Fact>, modifier: Modifier = Modifier, style: TextStyle = MaterialTheme.typography.labelLarge) {
-    if (facts.isEmpty()) return
+internal fun FactLine(
+    facts: List<Fact>,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.labelLarge,
+    centered: Boolean = false,
+    maxLines: Int = Int.MAX_VALUE,
+) {
+    val cleanFacts = remember(facts) { facts.filter { it.text.isNotBlank() } }
+    if (cleanFacts.isEmpty() || maxLines <= 0) return
     val dot = Tone.muted
     Layout(
-        modifier = modifier,
+        modifier = modifier.then(if (centered) Modifier.fillMaxWidth() else Modifier),
         content = {
-            facts.forEach { fact ->
+            cleanFacts.forEach { fact ->
                 Box(Modifier.size(4.dp).clip(CircleShape).background(dot))
                 if (fact.chip) {
                     Text(
@@ -103,6 +142,7 @@ internal fun FactLine(facts: List<Fact>, modifier: Modifier = Modifier, style: T
                         style = style,
                         color = Tone.text,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
                             .border(1.dp, Tone.muted.copy(alpha = 0.6f), RoundedCornerShape(Corner.ExtraSmall))
                             .padding(horizontal = 6.dp, vertical = 1.dp),
@@ -130,9 +170,11 @@ internal fun FactLine(facts: List<Fact>, modifier: Modifier = Modifier, style: T
         val xs = IntArray(texts.size)
         val dotted = BooleanArray(texts.size)
         var x = 0
-        texts.forEachIndexed { at, text ->
+        for (at in texts.indices) {
+            val text = texts[at]
             val lead = gap + dots[at].width + gap
             if (x > 0 && x + lead + text.width > max) {
+                if (lines.size >= maxLines) break
                 lines.add(mutableListOf())
                 x = 0
             }
@@ -142,18 +184,22 @@ internal fun FactLine(facts: List<Fact>, modifier: Modifier = Modifier, style: T
             lines.last().add(at)
         }
         val heights = lines.map { line -> line.maxOf { texts[it].height } }
-        val width = lines.maxOf { line -> line.maxOf { xs[it] + texts[it].width } }.coerceAtMost(max)
+        val rowWidths = lines.map { line -> line.maxOf { xs[it] + texts[it].width }.coerceAtMost(max) }
+        val contentWidth = rowWidths.maxOrNull() ?: 0
+        val width = if (centered && constraints.hasBoundedWidth) max else contentWidth.coerceAtMost(max)
         val height = heights.sum() + lineGap * (lines.size - 1)
         layout(width, height) {
             var y = 0
             lines.forEachIndexed { row, line ->
                 val h = heights[row]
+                val rowStart = if (centered) ((width - rowWidths[row]) / 2).coerceAtLeast(0) else 0
                 line.forEach { at ->
                     val text = texts[at]
-                    text.placeRelative(xs[at], y + (h - text.height) / 2)
+                    val px = rowStart + xs[at]
+                    text.placeRelative(px, y + (h - text.height) / 2)
                     if (dotted[at]) {
                         val d = dots[at]
-                        d.placeRelative(xs[at] - gap - d.width, y + (h - d.height) / 2)
+                        d.placeRelative(px - gap - d.width, y + (h - d.height) / 2)
                     }
                 }
                 y += h + lineGap
@@ -163,56 +209,29 @@ internal fun FactLine(facts: List<Fact>, modifier: Modifier = Modifier, style: T
 }
 
 /**
- * The one bright action on a title page: Play, Resume, "Resume S2 E4". A near-white pill on the
- * dark theme and a near-black one in daylight ([Tone.hero]), 52 dp tall (48 on a television), at
- * most [HeroPillMax] wide. Under the remote, focus swaps the fill to [Tone.focusFill]: no scale
- * and no ring, the same plain fill swap as the Home carousel's own pills (user, 2026-11-01, a
- * scale and a ring on top of an already-swapped fill read as repetitive).
+ * Detail and series page primary action overload forwarding to the unified [HeroPill] in
+ * `HeroPill.kt` ([Tone.primaryAction] / [Tone.onPrimaryAction], [PLAY_PILL_TAG] preserved).
  */
 @Composable
-internal fun HeroPill(
+fun HeroPill(
     label: String,
     icon: ImageVector,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     focusRequester: FocusRequester? = null,
-    /** A large window's title page: a size up, with a wider stance, as the one thing to press. */
     large: Boolean = false,
+    compact: Boolean = false,
 ) {
-    val tv = !isTouch()
-    val interactions = remember { MutableInteractionSource() }
-    val focused by interactions.collectIsFocusVisibleAsState()
-    val ink = if (focused) Tone.onFocusFill else Tone.onHero
-    Row(
-        modifier
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .testTag(PLAY_PILL_TAG)
-            .widthIn(max = HeroPillMax)
-            .heightIn(min = if (tv) 48.dp else if (large) 56.dp else 52.dp)
-            .then(if (large) Modifier.widthIn(min = 176.dp) else Modifier)
-            // Under a finger the pill gives a little and springs back, as every button here does.
-            .then(if (tv) Modifier else Modifier.pressScale(interactions, Micro.PillPressScale))
-            .clip(CircleShape)
-            .background(if (focused) Tone.focusFill else Tone.hero)
-            .clickable(interactionSource = interactions, indication = if (tv) null else LocalIndication.current, onClick = onClick)
-            .padding(start = if (large) 24.dp else 20.dp, end = if (large) 30.dp else 24.dp, top = 6.dp, bottom = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-    ) {
-        // A press of Play on its way to the player turns the triangle into a spinner, so the
-        // press answers at once even while the file is still being looked up (PlayPress).
-        androidx.compose.animation.Crossfade(com.tmplayer.ui.components.PlayPress.starting, label = "heroPillBusy") { busy ->
-            if (busy) {
-                Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                    androidx.compose.material3.CircularProgressIndicator(color = ink, strokeWidth = 2.5.dp, modifier = Modifier.size(20.dp))
-                }
-            } else {
-                Icon(icon, contentDescription = null, tint = ink, modifier = Modifier.size(24.dp))
-            }
-        }
-        // A long label in a long language wraps rather than losing its end.
-        Text(label, style = if (large) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = ink, maxLines = 2)
-    }
+    HeroPill(
+        label = label,
+        onClick = onClick,
+        modifier = modifier.testTag(PLAY_PILL_TAG),
+        focus = focusRequester,
+        icon = icon,
+        compact = compact,
+        large = large,
+        showBusy = true,
+    )
 }
 
 /**
@@ -223,7 +242,7 @@ internal fun HeroPill(
  * for it.
  */
 @Composable
-internal fun RoundAction(
+fun RoundAction(
     label: String,
     icon: ImageVector,
     onClick: () -> Unit,
@@ -240,6 +259,11 @@ internal fun RoundAction(
     toggles: Boolean? = null,
     /** A download under way, 0 to 1: a ring round the button fills as it goes. */
     progress: Float? = null,
+    /**
+     * A switch that is ON (Watched, Watch later): the round button is drawn filled in the accent
+     * with its check or clock, and read out as pressed, so it looks like a button that is held in.
+     */
+    on: Boolean = false,
     /**
      * Its place held for a button that may still come (the trailer, while the title's extras are on
      * their way): laid out, not drawn, not reachable. It fades in where it stood once it is real.
@@ -268,6 +292,7 @@ internal fun RoundAction(
     val tv = !isTouch()
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusVisibleAsState()
+    val hovered by interactions.collectIsHoveredAsState()
     val shown by animateFloatAsState(if (ghost) 0f else 1f, Motion.standard(), label = "roundActionShown")
     val modifier = modifier
         .graphicsLayer { alpha = shown }
@@ -294,7 +319,7 @@ internal fun RoundAction(
                         else -> Tone.surfaceHigh
                     },
                 )
-                .clickable(interactionSource = interactions, indication = null, enabled = !ghost, onClick = press)
+                .clickable(interactionSource = interactions, indication = null, enabled = !ghost, role = Role.Button, onClick = press)
                 .then(off)
                 .padding(start = 16.dp, end = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -311,18 +336,39 @@ internal fun RoundAction(
         else -> Tone.text
     }
     val tick = rememberToggleTick()
+    // Switched on it rests in the accent, which is also the focus fill in the dark theme: it keeps the
+    // fill and the ring shows focus (focusFillOver, focusRingOnSameFill).
+    val rest = if (on) Tone.selectedFill else Tone.surfaceHigh
+    val fill by androidx.compose.animation.animateColorAsState(
+        when {
+            focused -> focusFillOver(rest)
+            hovered && enabled -> Tone.hoverOverlay.compositeOver(rest)
+            else -> rest
+        },
+        Motion.standard(Motion.Fast),
+        label = "roundActionFill",
+    )
     Column(
         modifier
             .then(requester)
             .width(RoundActionWidth)
             .clip(RoundedCornerShape(Corner.Medium))
-            .clickable(interactionSource = interactions, indication = if (enabled) LocalIndication.current else null, enabled = !ghost) {
+            .clickable(interactionSource = interactions, indication = if (enabled) LocalIndication.current else null, enabled = !ghost, role = Role.Button) {
                 if (enabled) {
                     toggles?.let(tick)
                     onClick()
                 }
             }
-            .then(if (ghost) Modifier else Modifier.semantics { contentDescription = listOfNotNull(label, detail).joinToString(". ") })
+            .then(
+                if (ghost) {
+                    Modifier
+                } else {
+                    Modifier.semantics {
+                        contentDescription = listOfNotNull(label, detail).joinToString(". ")
+                        if (on) selected = true
+                    }
+                },
+            )
             .then(off)
             .padding(vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -334,26 +380,42 @@ internal fun RoundAction(
                 .pressScale(interactions)
                 .downloadRing(progress)
                 .clip(CircleShape)
-                .background(if (focused) Tone.focusFill else Tone.surfaceHigh)
-                .border(1.dp, if (focused) Color.Transparent else Tone.outline, CircleShape),
+                .background(fill)
+                .focusRingOnSameFill(focused, CircleShape, rest)
+                .border(1.dp, if (focused || on) Color.Transparent else Tone.outline, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            // A switch's icon turns into its other one (the check into the cross, the clock into
-            // the cross) rather than blinking, so the press visibly did something.
-            SwapIcon(icon, if (focused) Tone.onFocusFill else ink, size = 22.dp)
+            // A switch's icon turns into its other one rather than blinking, so the press visibly
+            // did something; on, it is filled in the accent, with the icon in its ink.
+            SwapIcon(icon, if (focused) Tone.onFocusFill else if (on) Tone.onSelected else ink, size = 22.dp)
         }
         // Up to three lines, in type small enough for the longest word to fit the button's width:
         // in Malayalam "Mark as watched" ran past two lines, and German and French broke
         // "Herunterladen" and "Recommencer" in the middle of the word.
-        Text(
-            short,
-            style = fitLongestWord(short, MaterialTheme.typography.labelSmall, RoundActionWidth),
-            color = ink,
-            textAlign = TextAlign.Center,
-            maxLines = 3,
-            overflow = TextOverflow.Ellipsis,
-        )
+        CapFontScale(ROUND_CAPTION_MAX_SCALE) {
+            Text(
+                short,
+                style = fitLongestWord(short, MaterialTheme.typography.labelSmall, RoundActionWidth),
+                color = ink,
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
+}
+
+/** The most a round action's caption grows with the system font: its button is a fixed 72 dp, and "Download" broke at twice the font (phone audit, 2026-11-25). */
+internal const val ROUND_CAPTION_MAX_SCALE = 1.3f
+
+/** [content] with the system font scale held to at most [max]: for a caption under a control of a fixed size. */
+@Composable
+internal fun CapFontScale(max: Float, content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    androidx.compose.runtime.CompositionLocalProvider(
+        LocalDensity provides androidx.compose.ui.unit.Density(density.density, density.fontScale.coerceAtMost(max)),
+        content = content,
+    )
 }
 
 /**
@@ -389,7 +451,7 @@ internal fun Modifier.downloadRing(progress: Float?): Modifier {
  * overview arriving in place of a caption (or a short one) moves nothing under it ([SynopsisSlot]).
  */
 @Composable
-internal fun Synopsis(
+fun Synopsis(
     text: String,
     modifier: Modifier = Modifier,
     style: TextStyle = MaterialTheme.typography.bodyMedium,
@@ -411,10 +473,10 @@ internal fun Synopsis(
         modifier = modifier
             .clip(shape)
             .background(if (focused) Tone.surfaceHigh else Color.Transparent)
-            .focusRing(focused, shape)
+            .focusRing(focused, shape, filled = false)
             .then(
                 if (pressable) {
-                    Modifier.clickable(interactionSource = interactions, indication = if (tv) null else LocalIndication.current) { open = !open }
+                    Modifier.clickable(interactionSource = interactions, indication = if (tv) null else LocalIndication.current, role = Role.Button) { open = !open }
                 } else {
                     Modifier
                 },
@@ -469,23 +531,681 @@ internal fun Synopsis(
 }
 
 /**
- * Where the viewer stopped, at rest on the page: a short line of the share watched and "24 min
- * left" beside it. Nothing for a video never started or already finished (the facts line says
- * Watched for that).
+ * Where the viewer stopped, under Play (T3.33): a thin progress line, "31 min left", and an
+ * optional "Start over" text button. Nothing for a video never started, already finished, or
+ * lacking both a known duration and a restart action.
  */
 @Composable
-internal fun ResumeLine(watched: WatchPoint?, finished: Boolean, durationSec: Int, modifier: Modifier = Modifier) {
-    if (finished || watched == null || watched.fraction <= 0f) return
+internal fun ResumeLine(
+    watched: WatchPoint?,
+    finished: Boolean,
+    durationSec: Int,
+    modifier: Modifier = Modifier,
+    onStartOver: (() -> Unit)? = null,
+    centered: Boolean = false,
+) {
+    if (finished || watched == null || watched.positionMs <= 0L) return
     val s = LocalStrings.current
-    val leftSec = when {
-        watched.durationMs > 0 -> (watched.durationMs - watched.positionMs) / 1000
-        durationSec > 0 -> durationSec - watched.positionMs / 1000
+    val totalSec = when {
+        watched.durationMs > 0 -> watched.durationMs / 1000L
+        durationSec > 0 -> durationSec.toLong()
         else -> 0L
     }
-    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        ProgressLine(watched.fraction, Modifier.width(RESUME_LINE))
-        if (leftSec > 0) {
-            Text(s.browseTimeLeft(s.formatter.duration(leftSec)), style = MaterialTheme.typography.labelLarge, color = Tone.muted, maxLines = 1)
+    val leftSec = if (totalSec > 0L) (totalSec - watched.positionMs / 1000L).coerceAtLeast(1L) else 0L
+    val fraction = when {
+        watched.durationMs > 0 -> (watched.positionMs.toFloat() / watched.durationMs.toFloat()).coerceIn(0f, 1f)
+        durationSec > 0 -> (watched.positionMs.toFloat() / (durationSec * 1000f)).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    if (totalSec <= 0L && onStartOver == null) return
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
+    val hovered by interactions.collectIsHoveredAsState()
+    if (centered) {
+        Column(
+            modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (totalSec > 0L && fraction > 0f) {
+                ProgressLine(fraction, Modifier.width(RESUME_LINE))
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            ) {
+                if (leftSec > 0L) {
+                    Text(
+                        s.browseTimeLeft(s.formatter.duration(leftSec)),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Tone.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onStartOver != null) {
+                    if (leftSec > 0L) {
+                        Box(Modifier.size(4.dp).clip(CircleShape).background(Tone.muted))
+                    }
+                    Text(
+                        s.detailStartOver,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (focused) Tone.onFocusFill else Tone.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    focused -> Tone.focusFill
+                                    hovered -> Tone.hoverOverlay
+                                    else -> Color.Transparent
+                                },
+                            )
+                            .focusRing(focused, CircleShape)
+                            .clickable(interactionSource = interactions, role = Role.Button, onClick = onStartOver)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+    } else {
+        Row(
+            modifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (totalSec > 0L && fraction > 0f) {
+                ProgressLine(fraction, Modifier.width(RESUME_LINE))
+            }
+            if (leftSec > 0L) {
+                Text(
+                    s.browseTimeLeft(s.formatter.duration(leftSec)),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Tone.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            if (onStartOver != null) {
+                Text(
+                    s.detailStartOver,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (focused) Tone.onFocusFill else Tone.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                focused -> Tone.focusFill
+                                hovered -> Tone.hoverOverlay
+                                else -> Color.Transparent
+                            },
+                        )
+                        .focusRing(focused, CircleShape)
+                        .clickable(interactionSource = interactions, role = Role.Button, onClick = onStartOver)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Primary label for the detail Play pill (T3.33): "Resume" (never carrying a clock inside),
+ * "Play again" for a finished video, or "Play".
+ */
+internal fun detailPrimaryLabel(
+    row: DetailRow,
+    watched: WatchPoint?,
+    finished: Boolean,
+    s: Messages,
+): String = when {
+    !row.enabled || row.action == DetailAction.PlayInTmPlayer -> row.label
+    !finished && (row.action == DetailAction.Resume || (watched != null && watched.positionMs > 0L)) -> s.commonResume
+    finished && row.action == DetailAction.Play -> s.browsePlayAgain
+    row.action == DetailAction.Play || row.action == DetailAction.Resume -> s.commonPlay
+    else -> row.label
+}
+
+/** Picks the one primary rating score for a compact detail badge row, or null when unscored. */
+internal fun primaryScoreOf(
+    extras: com.tmplayer.online.MetaExtras?,
+    provider: MetaProvider = MetaProvider.Tmdb,
+): MetaScore? {
+    extras ?: return null
+    val all = extras.withProviderScore(provider).scores
+    return all.firstOrNull { it.source == ScoreSource.Imdb }
+        ?: all.firstOrNull { it.source == ScoreSource.Tmdb }
+        ?: all.firstOrNull()
+}
+
+/**
+ * Single clean badge row for portrait phone detail: primary rating chip (e.g. `8.6`) + quality chip
+ * (e.g. `1080p`), holding a fixed 26 dp height while [hold] is active so late score arrival never
+ * shifts Play, and collapsing completely on lean unmatched videos.
+ */
+@Composable
+internal fun HeroBadgeRow(
+    score: MetaScore?,
+    quality: String?,
+    hold: Boolean,
+    waiting: Boolean,
+    modifier: Modifier = Modifier,
+    centered: Boolean = true,
+) {
+    if (score == null && quality == null && !hold) return
+    val s = LocalStrings.current
+    Row(
+        modifier
+            .then(if (centered) Modifier.fillMaxWidth() else Modifier)
+            .heightIn(min = 28.dp),
+        horizontalArrangement = Arrangement.spacedBy(
+            8.dp,
+            if (centered) Alignment.CenterHorizontally else Alignment.Start,
+        ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (score != null) {
+            val whole = score.value.roundToInt()
+            val percent = score.source == ScoreSource.RottenTomatoes || score.source == ScoreSource.AniList
+            val text = when {
+                percent -> s.formatter.percent((whole + 0.5) / 100.0)
+                score.outOfHundred -> s.formatter.number(whole)
+                else -> s.formatter.decimal(score.value, 1)
+            }
+            val site = when (score.source) {
+                ScoreSource.Imdb -> "IMDb"
+                ScoreSource.RottenTomatoes -> "Rotten Tomatoes"
+                ScoreSource.Metacritic -> "Metacritic"
+                ScoreSource.Tmdb -> "TMDB"
+                ScoreSource.AniList -> "AniList"
+                ScoreSource.TvMaze -> "TVmaze"
+            }
+            val spoken = when {
+                percent -> s.metadataScorePerCent(site = site, score = s.formatter.number(whole))
+                score.outOfHundred -> s.metadataScoreOutOfHundred(site = site, score = text)
+                else -> s.metadataScoreOutOfTen(site = site, score = text)
+            }
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(RATING_BADGE_GREEN)
+                    .semantics(mergeDescendants = true) { contentDescription = spoken }
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                )
+            }
+        } else if (hold && waiting && quality == null) {
+            SkeletonBox(
+                rememberShimmer(),
+                Modifier.width(96.dp).height(22.dp),
+                RoundedCornerShape(6.dp),
+            )
+        }
+        if (quality != null) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Tone.surfaceHigh)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    quality,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Tone.text,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+private val RATING_BADGE_GREEN = Color(0xFF1F8A3B)
+
+/**
+ * Round secondary icon button placed right beside [HeroPill] on compact touch detail (Download /
+ * Cancel / Downloaded), wearing the live download progress ring.
+ */
+@Composable
+internal fun SecondaryRoundIconButton(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    detail: String? = null,
+    progress: Float? = null,
+    enabled: Boolean = true,
+    on: Boolean = false,
+    caption: String? = null,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
+    val hovered by interactions.collectIsHoveredAsState()
+    val playHaptics = rememberHaptics()
+    val rest = if (on) Tone.selectedFill else Tone.surfaceHigh
+    val fill by androidx.compose.animation.animateColorAsState(
+        when {
+            focused -> focusFillOver(rest)
+            hovered && enabled -> Tone.hoverOverlay.compositeOver(rest)
+            else -> rest
+        },
+        Motion.standard(Motion.Fast),
+        label = "secondaryRoundFill",
+    )
+    val ink = when {
+        focused -> Tone.onFocusFill
+        on -> Tone.onSelected
+        !enabled -> Tone.muted
+        else -> Tone.text
+    }
+    // With a caption the button is a stadium that wears its words (the phone Series page's
+    // "Download season" was a bare icon); it grows in height for a long translation, so it wraps.
+    val shape = if (caption == null) CircleShape else RoundedCornerShape(HERO_COMPACT_HEIGHT / 2)
+    Box(
+        modifier
+            .then(if (caption == null) Modifier.size(HERO_COMPACT_HEIGHT) else Modifier.heightIn(min = HERO_COMPACT_HEIGHT))
+            .pressScale(interactions)
+            .downloadRing(progress)
+            .clip(shape)
+            .background(fill)
+            .focusRingOnSameFill(focused, shape, rest)
+            .border(1.dp, if (focused || on) Color.Transparent else Tone.outline, shape)
+            .clickable(
+                interactionSource = interactions,
+                indication = if (enabled) LocalIndication.current else null,
+                role = Role.Button,
+                onClick = {
+                    if (enabled) {
+                        playHaptics(Haptic.Tap)
+                        onClick()
+                    }
+                },
+            )
+            .semantics {
+                contentDescription = listOfNotNull(label, detail).joinToString(". ")
+                if (on) selected = true
+                if (!enabled) disabled()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (caption == null) {
+            SwapIcon(icon, ink, size = 22.dp)
+        } else {
+            Row(
+                Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SwapIcon(icon, ink, size = 22.dp)
+                CapFontScale(ROUND_CAPTION_MAX_SCALE) {
+                    Text(
+                        caption,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ink,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Test tag of each action of the bar below Play: this and the action's key ("more-overflow" for More). */
+const val PRIORITY_ACTION_TAG_PREFIX = "detail-action-"
+
+/** The most actions the bar below Play shows, More included: the rest live in the More sheet. */
+internal const val MAX_PRIORITY_ACTIONS = 4
+
+/** One item in [FlatPriorityActionRow]. */
+internal data class PriorityActionItem(
+    val key: Any,
+    val label: String,
+    val short: String,
+    val icon: ImageVector,
+    val onClick: () -> Unit,
+    val detail: String? = null,
+    val toggles: Boolean? = null,
+    val on: Boolean = false,
+    val enabled: Boolean = true,
+    val ghost: Boolean = false,
+    val waiting: Boolean = false,
+    /** Put on the action so focus can be handed back to it (More, once its sheet closes). */
+    val focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
+)
+
+/**
+ * Single clean flat row of at most 4 top-priority actions right below Play (Requirement 2, T3.33):
+ * each action draws its icon above a single-line short label with equal weight or balanced spacing,
+ * staying on one horizontal line even at 1.3x font scale.
+ */
+@Composable
+internal fun FlatPriorityActionRow(
+    items: List<PriorityActionItem>,
+    modifier: Modifier = Modifier,
+    align: Alignment.Horizontal = Alignment.CenterHorizontally,
+) {
+    if (items.isEmpty()) return
+    val shown = remember(items) { items.take(MAX_PRIORITY_ACTIONS) }
+    Row(
+        modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, align),
+        verticalAlignment = Alignment.Top,
+    ) {
+        shown.forEach { item ->
+            androidx.compose.runtime.key(item.key) {
+                FlatPriorityAction(
+                    item = item,
+                    modifier = Modifier.weight(1f, fill = false).widthIn(min = 68.dp, max = 92.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FlatPriorityAction(
+    item: PriorityActionItem,
+    modifier: Modifier = Modifier,
+) {
+    if (item.ghost && item.waiting) {
+        Column(
+            modifier.padding(vertical = 6.dp).clearAndSetSemantics {},
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            SkeletonBox(rememberShimmer(), Modifier.size(24.dp), CircleShape)
+            SkeletonBox(rememberShimmer(), Modifier.width(44.dp).height(10.dp), RoundedCornerShape(4.dp))
+        }
+        return
+    }
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
+    val hovered by interactions.collectIsHoveredAsState()
+    val tick = rememberToggleTick()
+    val shownAlpha by animateFloatAsState(if (item.ghost) 0f else 1f, Motion.standard(), label = "flatActionShown")
+    val ink = when {
+        focused -> Tone.onFocusFill
+        !item.enabled -> Tone.muted
+        else -> Tone.text
+    }
+    Column(
+        modifier
+            .graphicsLayer { alpha = shownAlpha }
+            .then(if (item.ghost) Modifier.clearAndSetSemantics {} else Modifier)
+            .then(item.focusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+            .testTag(PRIORITY_ACTION_TAG_PREFIX + item.key)
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(Corner.Medium))
+            .background(
+                when {
+                    focused -> Tone.focusFill
+                    hovered && item.enabled && !item.ghost -> Tone.hoverOverlay
+                    else -> Color.Transparent
+                },
+            )
+            .focusRing(focused, RoundedCornerShape(Corner.Medium))
+            .clickable(
+                interactionSource = interactions,
+                indication = if (item.enabled && !item.ghost) LocalIndication.current else null,
+                enabled = !item.ghost,
+                role = Role.Button,
+            ) {
+                if (item.enabled && !item.ghost) {
+                    item.toggles?.let(tick)
+                    item.onClick()
+                }
+            }
+            .then(
+                if (item.ghost) {
+                    Modifier
+                } else {
+                    Modifier.semantics {
+                        contentDescription = listOfNotNull(item.label, item.detail).joinToString(". ")
+                        if (item.on) selected = true
+                        if (!item.enabled) disabled()
+                    }
+                },
+            )
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            Modifier
+                .size(28.dp)
+                .pressScale(interactions)
+                .then(
+                    if (item.on && !focused) {
+                        Modifier.clip(CircleShape).background(Tone.selectedFill)
+                    } else {
+                        Modifier
+                    },
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            SwapIcon(
+                item.icon,
+                if (focused) Tone.onFocusFill else if (item.on) Tone.onSelected else ink,
+                size = if (item.on && !focused) 18.dp else 22.dp,
+            )
+        }
+        CapFontScale(ROUND_CAPTION_MAX_SCALE) {
+            Text(
+                item.short,
+                style = fitLongestWord(item.short, MaterialTheme.typography.labelMedium, 76.dp),
+                color = ink,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Overflow bottom sheet / dialog for Detail and Series secondary actions (`Add to list`,
+ * `Open in chat`, `Fix match`, `Not same`, `Open with`, `Only mine`, `Keep next`,
+ * `Download season`, `Report`, `File details`, etc.).
+ */
+@Composable
+internal fun DetailMoreSheet(
+    title: String,
+    rows: List<DetailRow>,
+    onDismiss: () -> Unit,
+    fileDetails: (@Composable () -> Unit)? = null,
+) {
+    val s = LocalStrings.current
+    val sheet = LocalSheetHost.current?.takeIf { isTouch() }
+    var showingDetails by remember { mutableStateOf(false) }
+    // A remote or a keyboard lands on the first line as the dialog opens; Back closes it ([onDismiss]).
+    val firstLine = remember { androidx.compose.ui.focus.FocusRequester() }
+    if (sheet == null) {
+        LaunchedEffect(showingDetails) { requestFocusWhenReady(firstLine) }
+    }
+
+    val content: @Composable () -> Unit = {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    if (showingDetails) s.detailHeading else title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Tone.text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (showingDetails) {
+                    Text(
+                        s.commonBack,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Tone.text,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button) { showingDetails = false }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+            if (showingDetails && fileDetails != null) {
+                Box(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    fileDetails()
+                }
+            } else {
+                rows.forEachIndexed { index, row ->
+                    DetailMoreLine(
+                        modifier = if (index == 0) Modifier.focusRequester(firstLine) else Modifier,
+                        label = row.label,
+                        icon = row.roundIcon,
+                        detail = row.detail,
+                        destructive = row.destructive,
+                        enabled = row.enabled,
+                        on = row.on,
+                        onClick = {
+                            onDismiss()
+                            row.onSelect()
+                        },
+                    )
+                }
+                if (fileDetails != null) {
+                    DetailMoreLine(
+                        modifier = if (rows.isEmpty()) Modifier.focusRequester(firstLine) else Modifier,
+                        label = s.detailHeading,
+                        icon = TmIcons.Info,
+                        detail = null,
+                        destructive = false,
+                        enabled = true,
+                        on = false,
+                        onClick = { showingDetails = true },
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+
+    if (sheet != null) {
+        sheet.Sheet(onDismiss = onDismiss, fullScreen = false) {
+            content()
+        }
+    } else {
+        val cardBody: @Composable () -> Unit = {
+            Column(
+                Modifier
+                    .widthIn(min = 280.dp, max = 440.dp)
+                    .heightIn(max = 560.dp)
+                    .clip(Floating.DialogShape)
+                    .background(FloatingTone.dialog)
+                    .border(floatingBorder(), Floating.DialogShape),
+            ) {
+                content()
+            }
+        }
+        if (LocalMenuCardInline.current) {
+            cardBody()
+        } else {
+            androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+                cardBody()
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailMoreLine(
+    modifier: Modifier = Modifier,
+    label: String,
+    icon: ImageVector,
+    detail: String?,
+    destructive: Boolean,
+    enabled: Boolean,
+    on: Boolean,
+    onClick: () -> Unit,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
+    val hovered by interactions.collectIsHoveredAsState()
+    val shape = RoundedCornerShape(Corner.Medium)
+    val ink = when {
+        focused -> Tone.onFocusFill
+        !enabled -> Tone.muted
+        destructive -> Tone.danger
+        else -> Tone.text
+    }
+    Row(
+        modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(shape)
+            .background(
+                when {
+                    focused && destructive -> Danger
+                    focused -> Tone.focusFill
+                    hovered && enabled -> Tone.hoverOverlay
+                    else -> Color.Transparent
+                },
+            )
+            .focusRing(focused, shape)
+            .clickable(
+                interactionSource = interactions,
+                indication = if (enabled) LocalIndication.current else null,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .semantics {
+                contentDescription = listOfNotNull(label, detail).joinToString(". ")
+                if (on) selected = true
+                if (!enabled) disabled()
+            }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = ink, modifier = Modifier.size(22.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, color = ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (!detail.isNullOrBlank()) {
+                Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (focused) ink.copy(alpha = 0.85f) else Tone.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (on) {
+            Icon(TmIcons.Check, contentDescription = null, tint = if (focused) ink else Tone.text, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -506,15 +1226,49 @@ internal fun PiecesMissingLine(item: com.tmplayer.data.MediaItem, modifier: Modi
  * A page's backdrop: the art ([ArtBackdrop], which falls back from the online picture to the
  * Telegram thumbnail's soft field to the generated cover) with the long fades text needs.
  * [fromStart] adds the start fade, for a wide page whose text sits on the start half; the foot
- * always runs [fade] down into the page.
+ * always runs [fade] down into the page. [art] moves the picture alone (the parallax): the fades
+ * stay on the frame, so a drifting picture never carries its fade out of the frame and leaves
+ * a hard edge above the rows.
  */
 @Composable
-internal fun PageBackdrop(source: BackdropSource, modifier: Modifier = Modifier, fromStart: Boolean = false, fade: Dp = BACKDROP_FADE) {
-    Box(modifier) {
-        ArtBackdrop(source, Modifier.fillMaxSize())
+internal fun PageBackdrop(
+    source: BackdropSource,
+    modifier: Modifier = Modifier,
+    fromStart: Boolean = false,
+    fade: Dp = BACKDROP_FADE,
+    art: Modifier = Modifier,
+) {
+    val slideUp = com.tmplayer.ui.components.LocalSlideUpScope.current
+    val motionAllowed = com.tmplayer.ui.theme.rememberMotionAllowed()
+    val tv = !isTouch() || com.tmplayer.ui.theme.LocalFocusStyle.current.tv || Motion.television
+    val allowStretchState = androidx.compose.runtime.rememberUpdatedState(motionAllowed && !tv)
+    val dragStretch = if (slideUp != null) {
+        Modifier.graphicsLayer {
+            val scale = detailArtDragScale(slideUp.dragFraction(), allowStretchState.value)
+            scaleX = scale
+            scaleY = scale
+            transformOrigin = TransformOrigin(0.5f, 0f)
+        }
+    } else {
+        Modifier
+    }
+    Box(modifier.clipToBounds()) {
+        ArtBackdrop(source, art.then(dragStretch).testTag(DETAIL_ART_LAYER_TAG).fillMaxSize())
         if (fromStart) Box(Modifier.fillMaxSize().background(Scrims.startLong()))
         Box(Modifier.fillMaxSize().background(Scrims.bottomLong(fade)))
     }
+}
+
+/** Tag for the backdrop's art layer inside [PageBackdrop], after its parallax and drag-stretch layers. */
+const val DETAIL_ART_LAYER_TAG = "detail-art-layer"
+
+/** Gentle over-stretch added to [PageBackdrop]'s art at full downward sheet pull. */
+internal const val ART_DRAG_OVERSTRETCH = 0.08f
+
+/** Art scale (`1f`..`1.08f`) while pulling a [com.tmplayer.ui.components.SlideUpPage] down; `1f` when motion is off or on TV. */
+internal fun detailArtDragScale(dragFraction: Float, motionAllowed: Boolean, tv: Boolean = false): Float {
+    if (!motionAllowed || tv || !dragFraction.isFinite()) return 1f
+    return 1f + dragFraction.coerceIn(0f, 1f) * ART_DRAG_OVERSTRETCH
 }
 
 /**
@@ -536,8 +1290,26 @@ internal fun tallBackdropHeight(width: Dp, height: Dp, online: Boolean): Dp {
  */
 internal const val BACKDROP_SHARE = 1f
 
-/** How fast a tall page's backdrop moves against the page's own scroll. */
-internal const val PARALLAX = 0.5f
+/**
+ * Vertical parallax offset in px for a detail or show backdrop scrolled by [scrollPx]:
+ * [Motion.Parallax] (`0.4f`) of upward scroll, clamped at `0f` on negative overscroll and at
+ * `[maxScrollPx] * [Motion.Parallax]` when [maxScrollPx] is bounded, and `0f` when motion is off
+ * or on a television.
+ */
+internal fun detailParallaxY(
+    scrollPx: Int,
+    motionAllowed: Boolean,
+    tv: Boolean = false,
+    maxScrollPx: Int = Int.MAX_VALUE,
+): Float {
+    if (!motionAllowed || tv || scrollPx <= 0) return 0f
+    val clamped = if (maxScrollPx in 0 until Int.MAX_VALUE) {
+        scrollPx.coerceIn(0, maxScrollPx)
+    } else {
+        scrollPx.coerceAtLeast(0)
+    }
+    return clamped * Motion.Parallax
+}
 
 /** The Play pill's tag, for the tests that check it stays where it was first drawn. */
 const val PLAY_PILL_TAG = "play-pill"
@@ -553,23 +1325,24 @@ internal val HeroPillMax = 420.dp
 internal fun roundLabel(row: DetailRow, s: Messages): String = when (row.action) {
     DetailAction.StartOver -> s.detailRoundRestart
     DetailAction.MarkWatched -> s.detailRoundWatched
-    DetailAction.MarkUnwatched -> s.detailRoundUnwatched
+    // One word whichever way it stands: the filled button says it is on (Raju 5.1).
+    DetailAction.MarkUnwatched -> s.detailRoundWatched
     DetailAction.AddWatchLater -> s.detailRoundWatchLater
-    DetailAction.RemoveWatchLater -> s.detailRoundRemove
+    DetailAction.RemoveWatchLater -> s.detailRoundWatchLater
+    DetailAction.AddToList -> s.detailRoundList
     DetailAction.Download -> s.detailRoundDownload
     DetailAction.SaveToDownloads -> s.detailRoundSave
     DetailAction.InDownloads -> s.detailRoundDownloaded
     DetailAction.RemoveDownload -> s.detailRoundDelete
-    DetailAction.CancelDownload -> s.detailRoundStop
+    // "Cancel" here and on the Downloads page: one word for one action (Raju 5.2).
+    DetailAction.CancelDownload -> s.commonCancel
     DetailAction.SelectVideos -> s.detailRoundSelect
     DetailAction.OpenElsewhere -> s.detailRoundOpenWith
     DetailAction.CopyLink -> s.detailRoundLink
     DetailAction.OpenChat -> s.detailRoundChat
     DetailAction.SplitCopy -> s.detailRoundSplit
     DetailAction.JoinCopies -> s.detailRoundJoin
-    DetailAction.WrongMatch -> s.detailRoundWrongMatch
-    DetailAction.UseMatch -> s.detailRoundUseMatch
-    DetailAction.Rename -> s.detailRoundRename
+    DetailAction.FixVideo -> s.fixRound
     // Play rows beside the pill are the extras, told apart by their wording.
     else -> roundLabel(row.label, s)
 }
@@ -578,7 +1351,6 @@ internal fun roundLabel(row: DetailRow, s: Messages): String = when (row.action)
 internal fun roundLabel(label: String, s: Messages): String = when (label) {
     s.metadataTrailer -> s.detailRoundTrailer
     s.detailStartOver -> s.detailRoundRestart
-    s.metadataTurnOn -> s.detailRoundShowInfo
     s.seriesDownloadSeason -> s.detailRoundSeason
     s.seriesDownloadUnwatched -> s.detailRoundUnseen
     else -> label
@@ -600,11 +1372,11 @@ internal fun fitLongestWord(text: String, style: TextStyle, width: Dp): TextStyl
         val widest = text.split(' ').filter { it.isNotEmpty() }.maxOfOrNull { word ->
             measurer.measure(word, style, maxLines = 1, softWrap = false).size.width
         } ?: 0
-        if (widest <= room) style else style.copy(fontSize = style.fontSize * (room / widest).coerceAtLeast(MIN_WORD_SCALE))
+        if (widest <= room) style else style.copy(fontSize = style.fontSize * (room / widest * 0.94f).coerceAtLeast(MIN_WORD_SCALE))
     }
 }
 
-private const val MIN_WORD_SCALE = 0.8f
+private const val MIN_WORD_SCALE = 0.5f
 
 /** The long fade at the foot of a page's backdrop. */
 internal val BACKDROP_FADE = 320.dp

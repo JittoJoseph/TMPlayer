@@ -50,7 +50,10 @@ import com.tmplayer.data.ProxyLinks
 import com.tmplayer.data.ProxySpec
 import com.tmplayer.data.Td
 import com.tmplayer.i18n.Messages
+import androidx.compose.ui.platform.testTag
 import com.tmplayer.ui.components.deviceForm
+import com.tmplayer.ui.components.dpadLeavesFieldOnTv
+import com.tmplayer.ui.components.liveMessage
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.nav.BackHandler
@@ -83,7 +86,27 @@ fun ProxyScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
     val proxyOn by Td.proxyOn.collectAsState()
     val linkFocus = remember { FocusRequester() }
 
+    // What the last Use, Remove or Stop answered when it failed, shown under the status line: a
+    // press that fails with nothing said looks like a dead button.
+    var notice by remember { mutableStateOf<String?>(null) }
+
     suspend fun reload() { entries = Td.proxies() }
+
+    // One proxy action: its failure, a returned error or a thrown one, becomes the notice; the list
+    // is read again either way so the screen shows what TDLib really holds.
+    fun act(block: suspend () -> String?) {
+        scope.launch {
+            notice = null
+            notice = try {
+                block()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                s.errorsNoAnswer
+            }
+            val _ = runCatching { reload() }
+        }
+    }
 
     suspend fun ping(entry: ProxyEntry) {
         pings = pings + (entry.id to s.proxyPinging)
@@ -96,21 +119,29 @@ fun ProxyScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
         if (busy) return
         busy = true
         scope.launch {
-            val error = Td.addProxy(spec, enable = true)
-            if (error == null) {
-                onAdded()
-                reload()
-                entries.firstOrNull { it.spec == spec }?.let { ping(it) }
-            } else {
-                linkError = error
+            // Busy always ends, whatever TDLib did: a stuck "Testing..." button cannot be pressed again.
+            try {
+                val error = Td.addProxy(spec, enable = true)
+                if (error == null) {
+                    onAdded()
+                    reload()
+                    entries.firstOrNull { it.spec == spec }?.let { ping(it) }
+                } else {
+                    linkError = error
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                linkError = s.errorsNoAnswer
+            } finally {
+                busy = false
             }
-            busy = false
         }
     }
 
     LaunchedEffect(Unit) {
         reload()
-        if (form == DeviceForm.Tv) runCatching { linkFocus.requestFocus() }
+        if (form == DeviceForm.Tv) { val _ = runCatching { linkFocus.requestFocus() } }
     }
 
     val outer = when (form) {
@@ -132,21 +163,19 @@ fun ProxyScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
                 color = if (proxyOn) Tone.accent else Tone.muted,
             )
 
+            notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Tone.danger, modifier = Modifier.liveMessage()) }
+
             val submitLink = {
                 val spec = ProxyLinks.parse(link)
                 if (spec == null) linkError = s.proxyLinkInvalid else add(spec) { link = "" }
             }
-            OutlinedTextField(
-                value = link,
-                onValueChange = { link = it; linkError = null },
-                label = { Text(s.proxyLinkLabel) },
-                placeholder = { Text("https://t.me/proxy?server=…") }, // i18n-ok: a link, the same in every language
-                singleLine = true,
-                isError = linkError != null,
-                supportingText = linkError?.let { { Text(it) } },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { submitLink() }),
-                modifier = Modifier.fillMaxWidth().focusRequester(linkFocus),
+            ProxyLinkField(
+                link = link,
+                onChange = { link = it; linkError = null },
+                error = linkError,
+                onSubmit = { submitLink() },
+                s = s,
+                modifier = Modifier.focusRequester(linkFocus),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 SetupButton(if (busy) s.proxyPinging else s.proxyAdd, primary = true, onClick = submitLink)
@@ -165,14 +194,14 @@ fun ProxyScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
                 ProxyRow(
                     entry = entry,
                     ping = pings[entry.id],
-                    onUse = { scope.launch { Td.enableProxy(entry.id); reload(); ping(entry) } },
-                    onTest = { scope.launch { ping(entry) } },
-                    onRemove = { scope.launch { Td.removeProxy(entry.id); reload() } },
+                    onUse = { act { Td.enableProxy(entry.id).also { if (it == null) ping(entry) } } },
+                    onTest = { scope.launch { val _ = runCatching { ping(entry) } } },
+                    onRemove = { act { Td.removeProxy(entry.id) } },
                     s = s,
                 )
             }
             if (proxyOn) {
-                QuietButton(s.proxyStop, onClick = { scope.launch { Td.disableProxy(); reload() } })
+                QuietButton(s.proxyStop, onClick = { act { Td.disableProxy() } })
             }
             Text(s.proxyTrust, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
             Spacer(Modifier.height(24.dp))
@@ -214,9 +243,33 @@ private fun ProxyRow(
     }
 }
 
+/** The box a proxy link is pasted into; a television's remote leaves it with the arrows. */
+@Composable
+fun ProxyLinkField(
+    link: String,
+    onChange: (String) -> Unit,
+    error: String?,
+    onSubmit: () -> Unit,
+    s: Messages,
+    modifier: Modifier = Modifier,
+) {
+    OutlinedTextField(
+        value = link,
+        onValueChange = onChange,
+        label = { Text(s.proxyLinkLabel) },
+        placeholder = { Text("https://t.me/proxy?server=…") }, // i18n-ok: a link, the same in every language
+        singleLine = true,
+        isError = error != null,
+        supportingText = error?.let { { Text(it) } },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onSubmit() }),
+        modifier = modifier.fillMaxWidth().dpadLeavesFieldOnTv().testTag(PROXY_LINK_TAG),
+    )
+}
+
 /** The fields of a proxy typed in by hand, with the kind picked first so only its fields show. */
 @Composable
-private fun ManualProxy(busy: Boolean, onAdd: (ProxySpec) -> Unit, s: Messages) {
+fun ManualProxy(busy: Boolean, onAdd: (ProxySpec) -> Unit, s: Messages) {
     var kind by remember { mutableStateOf(ProxyKind.Mtproto) }
     var server by remember { mutableStateOf("") }
     var port by remember { mutableStateOf("") }
@@ -230,26 +283,27 @@ private fun ManualProxy(busy: Boolean, onAdd: (ProxySpec) -> Unit, s: Messages) 
                 SetupButton(kindLabel(k, s), primary = k == kind, onClick = { kind = k; error = null })
             }
         }
-        val field: @Composable (String, String, KeyboardType, Boolean, (String) -> Unit) -> Unit = { label, value, type, masked, change ->
+        val field: @Composable (String, String, KeyboardType, Boolean, ImeAction, (String) -> Unit) -> Unit = { label, value, type, masked, ime, change ->
             OutlinedTextField(
                 value = value,
                 onValueChange = { change(it); error = null },
                 label = { Text(label) },
                 singleLine = true,
                 visualTransformation = if (masked) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
-                keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ImeAction.Next),
-                modifier = Modifier.fillMaxWidth(),
+                // Next between the fields and Done on the last; no autocorrect on an address or a secret.
+                keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ime, autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth().dpadLeavesFieldOnTv().testTag(PROXY_FIELD_TAG + label),
             )
         }
-        field(s.proxyServer, server, KeyboardType.Uri, false) { server = it.trim() }
-        field(s.proxyPort, port, KeyboardType.Number, false) { port = it.filter(Char::isDigit).take(5) }
+        field(s.proxyServer, server, KeyboardType.Uri, false, ImeAction.Next) { server = it.trim() }
+        field(s.proxyPort, port, KeyboardType.Number, false, ImeAction.Next) { port = it.filter(Char::isDigit).take(5) }
         if (kind == ProxyKind.Mtproto) {
-            field(s.proxySecret, secret, KeyboardType.Ascii, false) { secret = it.trim() }
+            field(s.proxySecret, secret, KeyboardType.Ascii, false, ImeAction.Done) { secret = it.trim() }
         } else {
-            field(s.proxyUsername, user, KeyboardType.Ascii, false) { user = it }
-            field(s.proxyPassword, pass, KeyboardType.Password, true) { pass = it }
+            field(s.proxyUsername, user, KeyboardType.Ascii, false, ImeAction.Next) { user = it }
+            field(s.proxyPassword, pass, KeyboardType.Password, true, ImeAction.Done) { pass = it }
         }
-        if (error != null) Text(error!!, style = MaterialTheme.typography.bodySmall, color = Tone.danger)
+        error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = Tone.danger, modifier = Modifier.liveMessage()) }
         SetupButton(if (busy) s.proxyPinging else s.proxyAdd, primary = true, onClick = {
             val spec = ProxySpec(kind, server, port.toIntOrNull() ?: 0, secret = secret, username = user, password = pass)
             if (spec.isComplete) onAdd(spec) else error = s.proxyFormInvalid
@@ -276,3 +330,7 @@ object ProxyScreenState {
 fun ProxyScreenHost(modifier: Modifier = Modifier) {
     if (ProxyScreenState.open) ProxyScreen(onClose = { ProxyScreenState.open = false }, modifier = modifier)
 }
+
+/** Test tag of the proxy link box, and the prefix of each manual field's tag (plus its label). */
+const val PROXY_LINK_TAG = "proxy-link"
+const val PROXY_FIELD_TAG = "proxy-field:"

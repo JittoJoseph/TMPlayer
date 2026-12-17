@@ -39,9 +39,9 @@ object PromoOnline {
         }
         val now = System.currentTimeMillis()
         when (state) {
-            "signed_in", "unavailable" -> store.update { it.copy(username = "filmfan", token = "promo", allowed = 20, remaining = 17) }
-            "quota" -> store.update { it.copy(username = "filmfan", token = "promo", allowed = 20, remaining = 0, resetAt = now + 5 * 3_600_000L) }
-            "expired" -> store.update { it.copy(username = "filmfan", expired = true, allowed = 20) }
+            "signed_in", "unavailable" -> store.update { it.copy(username = "videofan", token = "promo", allowed = 20, remaining = 17) }
+            "quota" -> store.update { it.copy(username = "videofan", token = "promo", allowed = 20, remaining = 0, resetAt = now + 5 * 3_600_000L) }
+            "expired" -> store.update { it.copy(username = "videofan", expired = true, allowed = 20) }
             "subdl" -> store.update { it.copy(subdlKey = "promo-subdl-key") }
         }
         val transport = HttpTransport { request ->
@@ -67,7 +67,7 @@ object PromoOnline {
             http = transport,
         )
         // The refused key, as Settings shows it after a search was turned away.
-        if (state == "unavailable") runBlocking { online.search(com.tmplayer.online.SubtitleTarget("The.Coast.S01E04.mkv", 0)) }
+        if (state == "unavailable") runBlocking { online.search(com.tmplayer.online.SubtitleTarget("Coastal walk - Night Ferry.mp4", 0)) }
         OnlineSubtitles.current = online
     }
 
@@ -78,16 +78,16 @@ object PromoOnline {
         "moviehash_match":$hash,"ai_translated":false,"machine_translated":false,"files":[{"file_id":$id,"file_name":"$release.srt"}]}}"""
 
     private val RESULTS = """{"total_count":6,"data":[
-        ${hit(1, "en", "The.Coast.S01E04.1080p.WEB.H264", 18_240, hash = true)},
-        ${hit(2, "en", "The.Coast.S01E04.720p.HDTV.x264", 9_812)},
-        ${hit(3, "en", "The.Coast.S01E04.1080p.WEB.H264.SDH", 4_310, hi = true)},
-        ${hit(4, "es", "The.Coast.S01E04.1080p.WEB.H264", 2_077)},
-        ${hit(5, "ml", "The.Coast.S01E04.WEB", 312)},
-        ${hit(6, "hi", "The.Coast.S01E04.WEBRip", 190)}
+        ${hit(1, "en", "Coastal walk - Night Ferry", 18_240, hash = true)},
+        ${hit(2, "en", "Coastal walk - Night Ferry (alt)", 9_812)},
+        ${hit(3, "en", "Coastal walk - Night Ferry SDH", 4_310, hi = true)},
+        ${hit(4, "es", "Coastal walk - Night Ferry ES", 2_077)},
+        ${hit(5, "ml", "Coastal walk - Night Ferry ML", 312)},
+        ${hit(6, "hi", "Coastal walk - Night Ferry HI", 190)}
     ]}"""
 
     private const val SUBDL = """{"status":true,"subtitles":[
-        {"release_name":"The.Coast.S01E04.WEB","name":"The.Coast.S01E04.zip","language":"ML","url":"/subtitle/1-1.zip"},
-        {"release_name":"The.Coast.S01.Complete.WEB","name":"The.Coast.S01.zip","language":"EN","url":"/subtitle/1-2.zip"}
+        {"release_name":"Coastal walk - Night Ferry ML","name":"Coastal-walk-ml.zip","language":"ML","url":"/subtitle/1-1.zip"},
+        {"release_name":"Coastal walk - Night Ferry EN","name":"Coastal-walk-en.zip","language":"EN","url":"/subtitle/1-2.zip"}
     ]}"""
 }

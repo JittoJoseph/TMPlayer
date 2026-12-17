@@ -57,20 +57,20 @@ fun LowStorageQuestionHost(state: ShellState) {
     val s = LocalStrings.current
     val scope = rememberCoroutineScope()
     ConfirmDialog(
-        title = s.settingsLowStorage,
+        title = s.settingsStreamSwitchTitle,
         message = if (shown.keep) {
-            s.mainLowStorageAskKeep(mode = s.settingsLowStorage)
+            s.mainStreamAskKeep
         } else {
-            s.mainLowStorageAskPlay(mode = s.settingsLowStorage)
+            s.mainStreamAskPlay
         },
-        detail = s.settingsLowStorageDetail,
+        detail = s.settingsStreamSaveDetail,
         confirmLabel = s.mainLowStorageSwitchPlay,
         cancelLabel = s.mainLowStorageNotNow,
         destructive = false,
         focusConfirm = true,
         onConfirm = {
             scope.launch {
-                runCatching { state.settings.setLowStorageMode(true) }
+                val _ = runCatching { state.settings.setLowStorageMode(true) }
                 LowStorageQuestion.answered(shown, true)
                 // A waiting player carries on by itself; a refused download is played here.
                 if (shown.answer == null) state.openPlayer(shown.item, startFromBeginning = false)

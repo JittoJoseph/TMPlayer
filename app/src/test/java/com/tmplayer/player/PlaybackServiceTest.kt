@@ -166,4 +166,26 @@ class PlaybackServiceTest {
             assertTrue(allNotifications.none { it.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == L.notifyPlaybackStopped })
         }
     }
+
+    /** The intent a notification's tap opens, after a handover. */
+    private fun tapAfterHandOver(): android.content.Intent {
+        val built = MediaSession.Builder(context, FakePlayer()).setId("tap-${System.nanoTime()}").build()
+        session = built
+        PlaybackService.start(context, built, playWhenReady = true, onStop = {}, onCannotContinue = {})
+        shadowOf(context as android.app.Application).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
+        PlaybackService.notifyStopped(context)
+        val stopped = manager.allNotifications.last { it.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() == L.notifyPlaybackStopped }
+        PlaybackService.clearStopped(context)
+        PlaybackService.stop(context)
+        session?.release()
+        session = null
+        return shadowOf(stopped.contentIntent).savedIntent
+    }
+
+    @Test
+    fun `a tap brings the app's task back as it was left`() {
+        val tap = tapAfterHandOver()
+        assertEquals(android.content.Intent.ACTION_MAIN, tap.action)
+    }
 }

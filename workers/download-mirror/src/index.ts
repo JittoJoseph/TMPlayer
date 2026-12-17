@@ -21,7 +21,10 @@ interface Env {
 // 2026-11-02). The KV key 'hits' is frozen: it holds the total up to that day, and /stats adds the
 // object's count on top.
 export class HitCounter {
-  constructor(private state: DurableObjectState) {}
+  private state: DurableObjectState
+  constructor(state: DurableObjectState) {
+    this.state = state
+  }
   async fetch(request: Request): Promise<Response> {
     const n = (await this.state.storage.get<number>('n')) ?? 0
     if (new URL(request.url).pathname === '/hit') {
@@ -37,9 +40,13 @@ function counter(env: Env): DurableObjectStub {
 }
 
 const REPO = 'dracu-lah/TMPlayer'
-const PATH =
-  /^\/download\/(v\d+\.\d+\.\d+(?:-beta\.\d+)?)\/(TMPlayer-[A-Za-z0-9._-]+\.(?:apk|msi|dmg|AppImage|tar\.xz|ipk|wgt))$/
+export const PATH =
+  /^\/download\/((?:apple-)?v\d+\.\d+(?:\.\d+)?(?:-\d+|-beta\.\d+)?)\/(TMPlayer-[A-Za-z0-9._-]+\.(?:apk|msi|dmg|ipa|AppImage|tar\.xz|ipk|wgt))$/
 const COUNTER_KEY = 'hits'
+// Part of the cache key of the subrequest to github.com. Bump it to abandon everything cached so
+// far (a cached bad answer cannot be purged from here). 2 on 2026-11-08: the 1.28.4 AppImage had
+// an error answer cached for a year by the old cacheTtl, which applied to every status.
+const CACHE_GEN = '2'
 
 async function bumpCounter(env: Env): Promise<void> {
   await counter(env).fetch('https://counter/hit')
@@ -53,9 +60,66 @@ async function stats(env: Env): Promise<Response> {
   })
 }
 
+// The home page's downloads figure, kept fresh without a site rebuild: GitHub's count over every
+// release's app files (the same files as APP_FILE in site/src/lib/stats.ts) plus this worker's own
+// hits. The page draws the build's figure first and raises it to this one when it arrives (never
+// lowers it). GitHub is asked at most once per TOTAL_TTL per edge location, so the 60 unauthenticated
+// calls an hour are not used up; when GitHub fails, the answer is a 503 and the page keeps what it has.
+const APP_FILE = /^tmplayer(?!.*-(?:source|dsyms)\.)(?:[-_.].*)?\.(apk|msi|dmg|ipa|appimage|deb|rpm|flatpak|zip|tar\.xz|tar\.gz)$/i
+const TOTAL_TTL = 900
+const PER_PAGE = 100
+const MAX_RELEASE_PAGES = 10
+
+export async function githubDownloads(fetcher: typeof fetch = fetch): Promise<number | null> {
+  try {
+    let total = 0
+    for (let page = 1; page <= MAX_RELEASE_PAGES; page++) {
+      const res = await fetcher(`https://api.github.com/repos/${REPO}/releases?per_page=${PER_PAGE}&page=${page}`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'tmplayer-download-mirror' },
+        signal: AbortSignal.timeout(8000),
+      })
+      if (!res.ok) return null
+      const list = (await res.json()) as { draft?: boolean; assets?: { name?: string; download_count?: number }[] }[]
+      if (!Array.isArray(list)) return null
+      for (const r of list) {
+        if (r.draft) continue
+        for (const a of r.assets ?? []) {
+          if (typeof a.name === 'string' && APP_FILE.test(a.name)) total += Number(a.download_count) || 0
+        }
+      }
+      if (list.length < PER_PAGE) break
+    }
+    return total
+  } catch {
+    return null
+  }
+}
+
+async function total(env: Env, request: Request, ctx: ExecutionContext): Promise<Response> {
+  const cache = caches.default
+  const key = new Request(new URL('/total', request.url).toString())
+  const cached = await cache.match(key)
+  if (cached) return cached
+  const github = await githubDownloads()
+  const headers = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' }
+  if (github === null) {
+    return new Response('{}', { status: 503, headers: { ...headers, 'Cache-Control': 'no-store' } })
+  }
+  const hits = (await (await stats(env)).json()) as { hits: number }
+  const res = new Response(JSON.stringify({ downloads: github + hits.hits }), {
+    headers: { ...headers, 'Cache-Control': `public, max-age=${TOTAL_TTL}` },
+  })
+  ctx.waitUntil(cache.put(key, res.clone()))
+  return res
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
+
+    if (request.method === 'GET' && url.pathname === '/total') {
+      return total(env, request, ctx)
+    }
 
     if (request.method === 'GET' && url.pathname === '/stats') {
       return stats(env)
@@ -69,7 +133,7 @@ export default {
       return new Response('Not found', { status: 404 })
     }
     const [, tag, name] = match
-    const origin = `https://github.com/${REPO}/releases/download/${tag}/${name}`
+    const origin = `https://github.com/${REPO}/releases/download/${tag}/${name}?gen=${CACHE_GEN}`
 
     // Range and If-Range carry through so a resumed download still works once the file is cached.
     const headers = new Headers()
@@ -78,23 +142,39 @@ export default {
     const ifRange = request.headers.get('If-Range')
     if (ifRange) headers.set('If-Range', ifRange)
 
-    const upstream = await fetch(origin, {
-      method: request.method,
-      headers,
-      redirect: 'follow',
-      // Tells Cloudflare's edge cache to keep this response a year: release files are named with
-      // their version (TMPlayer-1.28.3-universal.apk), so a given URL never changes under us.
-      // cacheEverything also applies to a cross-origin subrequest like this one, and the Response
-      // it returns carries Cloudflare's own cf-cache-status, which is how bumpCounter below knows
-      // this request never reached github.com.
-      cf: { cacheEverything: true, cacheTtl: 31536000 },
-    })
+    // Only a good answer is cached, and for a year: release files are named with their version
+    // (TMPlayer-1.28.3-universal.apk), so a given URL never changes under us. A plain cacheTtl
+    // caches every status, so one failed first fetch (a GitHub hiccup, a rate limit) became that
+    // file's answer for a year. -1 means do not store. cacheEverything also applies to a
+    // cross-origin subrequest like this one, and the Response it returns carries Cloudflare's own
+    // cf-cache-status, which is how bumpCounter below knows this request never reached github.com.
+    const fetchOrigin = () =>
+      fetch(origin, {
+        method: request.method,
+        headers,
+        redirect: 'follow',
+        cf: { cacheEverything: true, cacheTtlByStatus: { '200-299': 31536000, '300-599': -1 } },
+      })
 
-    if (upstream.status >= 400) {
-      return new Response('Upstream error', { status: upstream.status === 404 ? 404 : 502 })
+    // One retry for a passing GitHub error (5xx or 429) before the visitor sees a failure.
+    let upstream = await fetchOrigin()
+    if (upstream.status >= 500 || upstream.status === 429) {
+      await upstream.body?.cancel()
+      upstream = await fetchOrigin()
     }
 
-    if (request.method === 'GET' && upstream.headers.get('cf-cache-status') === 'HIT') {
+    if (upstream.status >= 400) {
+      console.log(`mirror: upstream ${upstream.status} for ${tag}/${name}`)
+      return new Response('Upstream error', {
+        status: upstream.status === 404 ? 404 : 502,
+        headers: { 'Cache-Control': 'no-store', 'X-Upstream-Status': String(upstream.status) },
+      })
+    }
+
+    // A resumed or split download sends several ranged GETs for one file; only the request that
+    // starts at the first byte (or has no Range at all) is one download, so the rest are not counted.
+    const startsAtZero = !range || /^bytes=0-/.test(range.trim())
+    if (request.method === 'GET' && startsAtZero && upstream.headers.get('cf-cache-status') === 'HIT') {
       ctx.waitUntil(bumpCounter(env))
     }
 

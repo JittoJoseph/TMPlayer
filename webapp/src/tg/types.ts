@@ -47,7 +47,22 @@ export interface Storyboard {
     map: FileRef
 }
 
+/**
+ * A video cut into raw byte pieces (Name.mkv.001, Name.part001) or kept in a ZIP split the same
+ * way (Name.1080p.zip.001): the pieces that play as one stream, in order, from the first up to the
+ * first one missing. `size` of the item is every piece present added up (what a card shows).
+ */
+export interface PieceSet {
+    files: FileRef[]
+    /** How many pieces the numbers say there are. */
+    total: number
+    /** The first piece missing, counted from 1; 0 when every piece is here. */
+    firstMissing: number
+}
+
 export interface VideoItem extends FileRef {
+    /** The Telegram datacenter (1 to 5) the file is kept in, for Playback details; absent in items kept before this existed. */
+    dc?: number
     chatId: number
     messageId: number
     duration: number
@@ -59,13 +74,52 @@ export interface VideoItem extends FileRef {
     date: number
     /** Key of the thumbnail, for `thumb`. */
     thumb: string | null
+    /**
+     * A hash of Telegram's inline preview of the cover (the apps' miniThumbnail), the same for the
+     * same picture: lets the page tell an uploader's advert, one cover on many videos, from a
+     * video's own. Null where Telegram sent none; absent in items kept before this existed.
+     */
+    cover?: string | null
+    /** The document's file name; absent in items kept before this existed. */
+    fileName?: string
+    /** A ZIP (one file, or a piece of a split one): the video inside it plays out of the archive when it is stored uncompressed. */
+    zip?: boolean
+    /** Set when the video is one cut into pieces (the lead piece's item stands for them all); see PieceSet. */
+    joined?: PieceSet
     /** Telegram's own lighter MP4 copies, best first, when the video was posted as a video. */
     copies: VideoCopy[]
     storyboard: Storyboard | null
     /** False under "restrict saving content" (the chat's or the message's): it streams, nothing is kept. */
     canBeSaved: boolean
+    /** Telegram marks the post or its chat 18+ (a "sensitive" restriction): its pictures are blurred until the viewer shows them. Absent in items kept before this existed. */
+    sensitive?: boolean
+    /**
+     * The one pill a poster tile wears ("720p", "1080p", "4K"...), from the size Telegram states
+     * else a resolution word in the name, as the apps' FormatFacts.tileTag says; absent for SD or
+     * when nothing says (no empty pill), and in items kept before this existed.
+     */
+    tile?: string
     /** What the poster lookup asks about this video (the apps' MetaQuery), or null when its name holds nothing to ask. */
     poster: PosterAsk | null
+}
+
+/** A subtitle file posted in the video's chat (EG-F48), best first in the list the worker answers. */
+export interface ChatSubtitle {
+    /** The worker's file key: `chunk` reads its bytes. */
+    key: string
+    /** The file's name as it was posted. */
+    name: string
+    size: number
+    /** How it belongs to the video: the same album, a reply, next to it, or by its name. */
+    relation: 'Album' | 'Reply' | 'Neighbour' | 'Name'
+    /** The two letter code its name gives, or null. */
+    language: string | null
+    forced: boolean
+    hearing: boolean
+    /** A zip, whose subtitle entry is read when it is chosen. */
+    archive: boolean
+    /** False under "restrict saving content": the file is used here and never offered for download. */
+    canBeSaved: boolean
 }
 
 export interface ChatItem {
@@ -89,7 +143,7 @@ export interface ChatsEvent {
 }
 
 /** Video sort orders, as the app's VideoSort names them. */
-export type Sort = 'Newest' | 'Oldest' | 'Name' | 'Year' | 'Size' | 'Longest' | 'Unwatched'
+export type Sort = 'Newest' | 'Oldest' | 'Name' | 'Year' | 'Size' | 'Longest' | 'LastPlayed' | 'Unwatched'
 
 /** How a chat's grid is asked for: the app's order, size limits and progress, and words to look for. */
 export interface ChatView {
@@ -100,6 +154,21 @@ export interface ChatView {
     watched: string[]
     started: string[]
     query: string
+    /**
+     * The chat's Show filter and the line of its other filters (ui/videoFilter.ts), as the worker's
+     * rules read them. Absent or "All" and "": every video shows.
+     */
+    filter?: string
+    facets?: string
+    /** For the Last played order: the version of the times the worker holds (sent once with `setTouches`); absent or unknown, the order has no times. */
+    touches?: number
+    /**
+     * After a video that is not an episode, the chat's own next one in this order (the app's
+     * ChatOrder): the watch page's Next and autoplay follow the grid's sort. Off or absent: it stops.
+     */
+    chatOrder?: boolean
+    /** A forum chat held to one topic (the `?topic=` of a "Chat > Topic" row in Search): only its videos are listed, read through the topic itself. */
+    topic?: number
 }
 
 /**
@@ -115,10 +184,21 @@ export interface Tile {
     episodes: number
     /** Other copies of the same video, parts it was cut into, and raw pieces that play as one. */
     copies: number
+    /** How many versions the card says (VideoCopies.versionCount: the same file posted twice counts once); 1 for a show or a single file. */
+    versions: number
     parts: number
     pieces: number
     /** "Trailer", "Sample"... for an extra. */
     extra: string | null
+    /** The card's mark from the app's rules (Archives.badge): "5 parts", "4 of 5 parts", "ZIP"; null for an ordinary video. */
+    badge?: string | null
+}
+
+/** A compressed file the chat posted: its name, the app's mark for it ("RAR") and why it is not played. */
+export interface ArchiveRow {
+    name: string
+    badge: string | null
+    reason: string
 }
 
 export interface ChatPage {
@@ -129,18 +209,57 @@ export interface ChatPage {
     tiles: Tile[]
     /** Videos the size limits left out of `tiles`. */
     hiddenBySize: number
+    /** Cards before the chat's filters, of the videos loaded so far; `hiddenByFilter` of them are screened out. */
+    total: number
+    hiddenByFilter: number
+    /** Cards kept after the matches because nothing states their length or picture size. */
+    unknown: number
+    /** The audio languages the loaded names state, most common first (the Language chips). */
+    languages: string[]
     /** Videos loaded so far, before the limits. */
     loaded: number
+    /** The videos inside the size limits, counted for the header's line: how many, their lengths added up in seconds, how many state none. */
+    lengths: { videos: number; seconds: number; unlengthed: number }
     /** Every video in the chat is loaded. */
     done: boolean
-    /** Names of compressed files posted in the chat, which cannot be played. */
-    archives: string[]
+    /** The compressed files posted in the chat, which cannot be played. */
+    archives: ArchiveRow[]
     selfDestructing: number
     /** The chat restricts saving content: its videos stream only. */
     protected: boolean
     /** Telegram's sponsored messages for a channel, placed among the cards every `sponsoredBetween` (0: one after them all). */
     sponsored: SponsoredItem[]
     sponsoredBetween: number
+    /** The topic the grid is held to (`ChatView.topic`) with its name, when it was found. */
+    topic?: { id: number; name: string }
+    /** A search's release spellings (HX98) are still being asked: the page asks again with the 'later' mode to add their cards. */
+    spellingsPending?: boolean
+}
+
+/** A topic found by its name (U14), listed as "Chat > Topic"; a tap opens the chat on that topic. */
+export interface TopicHit {
+    chatId: number
+    chatTitle: string
+    topicId: number
+    /** The topic's name; empty for one with no title (the page says "Untitled topic"). */
+    name: string
+    pinned: boolean
+    closed: boolean
+    /** False when the topic holds no video or file: listed dimmed. */
+    hasVideos: boolean
+    score: number
+}
+
+/** The answer of a search by topic name, whole or so far. */
+export interface TopicsFound {
+    hits: TopicHit[]
+    /** Groups with topics asked, and how many of those Telegram refused. */
+    asked: number
+    refused: number
+    /** More groups could have topics than one search asks: the heading says so. */
+    partial: boolean
+    /** The search is still asking (an event before the last answer). */
+    searching: boolean
 }
 
 /** A sponsored message Telegram shows in a channel, as the apps' SponsoredItem. Never playable. */
@@ -183,6 +302,15 @@ export interface ListView {
 export interface Found {
     tiles: Tile[]
     hiddenBySize: number
+    /** Videos the cards stand for (a show by its episodes) and the chats they are in, for the count line. */
+    videos: number
+    chats: number
+    /** The search read the viewer's added chats (HX62); false when it read every chat because none was added. */
+    addedOnly: boolean
+    /** Added chats that did not answer in time and were let go (2026-12-06): said with Try again, never "Nothing found". */
+    slowChats?: number
+    /** The release spellings (HX98) are still to be asked: the page asks again with them once this answer is shown. */
+    spellingsPending?: boolean
 }
 
 /**
@@ -218,13 +346,18 @@ export interface HomeView extends ListView {
         continueWatching: boolean
         recentlyAdded: boolean
         starredRows: boolean
+        /** The order of the rows, as stored (the apps' HomeOrder): row keys, comma separated; empty is Home's own. */
+        order: string
     }
 }
 
 /** One row of Home, as the app builds it (WebRules' home). A row not `loaded` is still waiting for Telegram. */
 export interface HomeRow {
     key: string
-    kind: 'continue' | 'recent' | 'chat'
+    /** 'list': one of the viewer's named lists (HX43), built in the page from the lists it keeps. */
+    kind: 'continue' | 'recent' | 'chat' | 'list'
+    /** A named list's row: the list's id. */
+    listId?: string
     /** A starred chat's row: the chat, and its name. */
     chatId: number | null
     title: string | null
@@ -249,6 +382,8 @@ export interface HomePage {
     selfId: number | null
     /** Everything has answered. */
     settled: boolean
+    /** Chats whose row could not be read (an error or no answer in time): their rows left; the page says so with Try again. */
+    failed?: number
 }
 
 /** A country for the sign in's number, from Telegram's own list (help.getCountriesList). */
@@ -309,6 +444,21 @@ export interface EpisodeRef {
     code: string
     name: string | null
     item: VideoItem
+    /**
+     * The episode's quality versions best first (the apps' EpisodeVersions, through WebRules'
+     * `episodeVersions`), `item` among them; empty when the episode has one file.
+     */
+    versions: EpisodeVersionRef[]
+}
+
+/** One quality version of an episode, as its picker lists it: the file and the label the rules give it ("1080p", "4K  ·  HDR"). */
+export interface EpisodeVersionRef {
+    item: VideoItem
+    label: string
+    /** 2160 for 4K; null where nothing says. */
+    height: number | null
+    /** A dub in another audio language: listed, but not counted by the chip. */
+    otherLanguage: boolean
 }
 
 /** What the watch page shows round the player, from the chat's videos by the app's rules (WebRules' steps). */
@@ -322,7 +472,9 @@ export interface WatchInfo {
     next: VideoItem | null
     nextCode: string | null
     /** The show's seasons, when it is an episode; empty otherwise. */
-    seasons: { number: number; episodes: EpisodeRef[] }[]
+    seasons: { number: number; episodes: EpisodeRef[]; covered: number[] }[]
+    /** Whole-season files of the show ("Season 2 Complete"), listed under their season; `seasonEnd` is set for a span of seasons. */
+    packs: { season: number; seasonEnd: number | null; item: VideoItem }[]
     /** Other cards of the chat, newest first, when it is not an episode. */
     more: Tile[]
     fileName: string
@@ -331,10 +483,17 @@ export interface WatchInfo {
     chatTitle: string
     /** The chat restricts saving content. */
     protected: boolean
-    /** What the file is badged with ("1080p", "4K"), from its name and size; null when neither says. */
+    /** What the file is badged with ("1080p", "4K"), from its stated size else its name (QualityRead); null when neither says. */
     quality: string | null
-    /** Every copy of this video in the chat (this one among them, best first) when there is more than one file of it. */
+    /** The picture's height that badge reads (2160 for 4K), for the quality the viewer usually plays; null when nothing says. */
+    qualityHeight?: number | null
+    /**
+     * Every copy of this video in the chat when there is more than one file of it, this one among
+     * them, in the order the list shows them: recommended first (HX38). Its length is "N versions".
+     */
     copies: CopyRef[]
+    /** Every file of that group, the same file posted twice included (`copies` shows such a pair once): what a rename is written to. */
+    group: { chatId: number; messageId: number }[]
     /** The caption as an overview, its file facts and lines repeating the name taken off (MediaText.overviewOf); null when nothing is left. */
     overview: string | null
 }
@@ -348,4 +507,12 @@ export interface CopyRef {
     /** Seconds since 1970. */
     date: number
     chat: string
+    /** "Best for this device" (VideoCopies.bestForDevice), only where the copies differ in picture. */
+    best?: boolean
+    /** "May stutter on this computer" for a copy this browser cannot play natively; "Smooth" beside one that may. */
+    fit?: 'smooth' | 'stutter' | null
+    /** The viewer started this copy. */
+    started?: boolean
+    /** Its name says another picture than the size Telegram states (the size heads the row). */
+    mismatch?: boolean
 }

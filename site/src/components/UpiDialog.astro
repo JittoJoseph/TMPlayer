@@ -1,6 +1,6 @@
 ---
 // Paying by UPI, over the site, as CoffeeDialog does for Buy Me a Coffee (user, 2026-11-01: Buy
-// Me a Coffee has no GPay, and most readers here pay by UPI).
+// Me a Coffee does not take UPI, and most readers here pay by it).
 //
 // The box holds the QR, the UPI ID with a copy button, and, on a device that can answer a
 // `upi://` link, a button that opens the UPI app chooser. A phone cannot scan its own screen, so
@@ -9,7 +9,7 @@
 // pointer type, so a page with scripting off still shows the QR and the ID, which are enough.
 //
 // The QR is drawn from the pay link with qrencode (see src/lib/support.ts), not from anybody's own
-// Google Pay picture, so it carries no photograph and no name.
+// payment-app picture, so it carries no photograph and no name.
 import Icon from './Icon.astro';
 import { text } from '../i18n/t';
 import { UPI_ID, UPI_LINK, UPI_QR } from '../lib/support';
@@ -23,8 +23,7 @@ const qr = versioned(UPI_QR);
   <div class="upi-box">
     <button type="button" class="upi-close" data-upi-close aria-label={close} title={close}><Icon name="close" /></button>
     <div class="upi-head">
-      <img class="upi-dialog-mark" src={versioned('/brand/gpay-mark.png')} alt="" width="40" height="40" loading="lazy" decoding="async">
-      <h2 id="upi-dialog-h">{t('home.pay_by_upi')}</h2>
+      <p class="upi-title" id="upi-dialog-h">{t('home.pay_by_upi')}</p>
     </div>
     <p class="upi-note">{t('home.upi_any_amount')}</p>
     <a class="btn btn-filled upi-open js-only" href={UPI_LINK} data-upi-open hidden>{t('home.upi_open_app')}</a>

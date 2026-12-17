@@ -18,8 +18,21 @@ class VideoScaleTest {
     fun `saved names still load and a fixed shape is not carried to a new player`() {
         assertEquals(VideoScale.Crop, VideoScale.from("Crop"))
         assertEquals(VideoScale.Fit, VideoScale.from("nonsense"))
-        assertEquals(VideoScale.Stretch, VideoScale.remembered("Stretch"))
-        assertEquals(VideoScale.Fit, VideoScale.remembered("Ratio4x3"))
+    }
+
+    @Test
+    fun `only Stretch and the fixed ratios bend the picture`() {
+        assertEquals(setOf(VideoScale.Stretch, VideoScale.Ratio16x9, VideoScale.Ratio4x3, VideoScale.Ratio21x9, VideoScale.Ratio235, VideoScale.Square), VideoScale.entries.filter { it.distorts }.toSet())
+        assertEquals(false, VideoScale.Fit.distorts)
+        assertEquals(false, VideoScale.Crop.distorts)
+    }
+
+    @Test
+    fun `turning upright takes a distorting shape back to Original and leaves the others`() {
+        assertEquals(VideoScale.Fit, VideoScale.Stretch.afterTurn(portrait = true))
+        assertEquals(VideoScale.Fit, VideoScale.Ratio21x9.afterTurn(portrait = true))
+        assertEquals(VideoScale.Crop, VideoScale.Crop.afterTurn(portrait = true))
+        assertEquals(VideoScale.Stretch, VideoScale.Stretch.afterTurn(portrait = false))
     }
 
     @Test

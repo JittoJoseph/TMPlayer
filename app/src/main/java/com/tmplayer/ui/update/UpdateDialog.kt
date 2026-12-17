@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.material3.Button
 import androidx.compose.material3.Text as M3Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -64,6 +63,7 @@ import com.tmplayer.ui.components.UpdateCard
 import com.tmplayer.ui.components.UpdateCardProgress
 import com.tmplayer.ui.components.isTouch
 import com.tmplayer.ui.components.paneAction
+import com.tmplayer.ui.components.PressButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.floatingSurface
@@ -85,6 +85,11 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun UpdateDialog(onDismiss: () -> Unit) {
+    // The Google Play build: Play downloads and installs, so this is another window on the same state.
+    if (Updates.viaStore) {
+        StoreUpdateDialog(onDismiss)
+        return
+    }
     val s = LocalStrings.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -133,8 +138,8 @@ fun UpdateDialog(onDismiss: () -> Unit) {
         when {
             // A second press while it runs does nothing: one download, one install.
             state.busy() -> Unit
-            offer != null && !allowed -> runCatching {
-                context.startActivity(Updates.unknownSourcesIntent(context))
+            offer != null && !allowed -> {
+                val _ = runCatching { context.startActivity(Updates.unknownSourcesIntent(context)) }
             }
             // Outlives the dialog: Back on a remote closes it, and the download carries on, with
             // the rail item there to reopen it. The install after it too.
@@ -242,12 +247,12 @@ fun UpdateDialog(onDismiss: () -> Unit) {
     // question answered with no puts the button back under the remote).
     val busy = state.busy()
     LaunchedEffect(offer != null, busy) {
-        if (!busy) runCatching { confirm.requestFocus() }
+        if (!busy) { val _ = runCatching { confirm.requestFocus() } }
     }
 }
 
 /** A release on offer, with what this device makes of it. */
-private class Offer(
+internal class Offer(
     val release: Release,
     val skipped: Boolean,
     val sizeBytes: Long,
@@ -272,10 +277,10 @@ private val PANEL_MAX = 620.dp
 /**
  * The phone's version: the same card in a dialog of its own, with the buttons stacked for a thumb,
  * Update now across the full width and the two ways out under it. Tapping outside closes it, except
- * while the download runs, when the dialog is what holds the download's progress on screen.
+ * while the download runs, when Close or Back hides it and the download carries on.
  */
 @Composable
-private fun TouchUpdateDialog(
+internal fun TouchUpdateDialog(
     state: UpdateState,
     offer: Offer?,
     onPrimary: () -> Unit,
@@ -289,8 +294,11 @@ private fun TouchUpdateDialog(
     // A phone on its side has too little height to stack the list over the buttons.
     val short = LocalConfiguration.current.screenHeightDp < SHORT_SCREEN
     Dialog(
-        onDismissRequest = { if (!downloading) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        // Back and Close always work: the download carries on without the dialog (it runs on the
+        // process's scope, as on a television), so a viewer is never held in front of a bar that
+        // has no way out. Only a stray tap outside is ignored while it runs.
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = !downloading),
     ) {
         UpdateCard(
             title = title(state, offer),
@@ -306,12 +314,15 @@ private fun TouchUpdateDialog(
                 .widthIn(max = if (short) 860.dp else 560.dp)
                 .floatingSurface(),
         ) {
-            if (downloading) return@UpdateCard
+            if (downloading) {
+                TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { M3Text(s.commonClose) }
+                return@UpdateCard
+            }
             // A dialog's button is too narrow for a spinner beside the words, so the label names
             // the check while it runs, and the button is disabled against a second press.
             val checking = state is UpdateState.Checking
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Button(
+                PressButton(
                     onClick = onPrimary,
                     enabled = !checking && (offer == null || !offer.allowed || !offer.waitsForWifi),
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),

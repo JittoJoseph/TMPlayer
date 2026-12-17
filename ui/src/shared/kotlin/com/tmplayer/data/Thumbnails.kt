@@ -12,6 +12,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -47,6 +49,14 @@ object Thumbnails {
 
     private fun newCache(bytes: Int) = SizedLru<String, ImageBitmap>(bytes) { it.byteCount() }
 
+    init {
+        // A TDLib file id means a file in one account's database only: account A's chat picture
+        // and account B's own photo can both be file 5. What the old profile decoded is let go on
+        // a switch, and every key also carries the profile's stamp ([ThumbnailKeys]), so a decode
+        // that was still running when the switch came lands under the old profile's keys.
+        Accounts.onSwitch { cache.evictAll() }
+    }
+
     /** Called once at start-up, before anything has been cached. */
     fun sizeFor(memoryClassMb: Int) {
         memoryClass = memoryClassMb
@@ -55,6 +65,14 @@ object Thumbnails {
 
     @Volatile
     private var memoryClass = 0
+
+    /**
+     * Whether [mini] blurs the inline preview. Always on, except in the promo build, whose demo
+     * pictures are full size: blurred, the screenshots' chat photos read as a smudge, where a
+     * real account's are sharp the moment their own file arrives.
+     */
+    @Volatile
+    var softenMini: Boolean = true
 
     /**
      * The "Lighter pictures" setting (CP68): half the usual share of the heap for pictures, and
@@ -101,7 +119,7 @@ object Thumbnails {
         cache.get(key)?.let { return it }
         val raw = decodeImage(data) ?: return null
         // Not on a television: the preview stretched with low filtering is soft already.
-        if (com.tmplayer.ui.theme.Motion.television) return raw.also { cache.put(key, it) }
+        if (!softenMini || com.tmplayer.ui.theme.Motion.television) return raw.also { cache.put(key, it) }
         return (runCatching { MiniBlur.soften(raw) }.getOrNull() ?: raw).also { cache.put(key, it) }
     }
 
@@ -115,19 +133,75 @@ object Thumbnails {
         return withContext(Dispatchers.IO) { downloadThumbnail(fileId) }
     }
 
-    /** Downloads the real thumbnail if needed. Returns null when there isn't one. */
-    suspend fun full(fileId: Int): ImageBitmap? {
+    /**
+     * Downloads the real thumbnail if needed. Returns null when there isn't one.
+     *
+     * [stableKey] is Telegram's stable id of the same picture ([MediaItem.thumbnailKey]), or empty:
+     * with one, a copy kept on the disk ([HomeThumbs]) is drawn without asking TDLib, even with no
+     * file id yet (a cold start's Home from its cache), and [keep] (Home's tiles) keeps a copy of
+     * what TDLib downloads for the next start.
+     */
+    suspend fun full(fileId: Int, stableKey: String = "", keep: Boolean = false): ImageBitmap? {
+        val stable = HomeThumbs.validKey(stableKey)
+        if (fileId <= 0 && !stable) return null
+        // Taken before the wait: a decode that finishes after a switch is kept for its own profile.
+        val stamp = Accounts.stamp
+        if (fileId > 0) cache.get(fileKey(fileId, stamp = stamp))?.let { return it }
+        if (stable) {
+            cache.get(ThumbnailKeys.stable(stamp, stableKey))?.let { return it }
+            fromDisk(stableKey, stamp)?.let { return it }
+        }
         if (fileId <= 0) return null
-        val key = "file:$fileId"
-        cache.get(key)?.let { return it }
 
-        val path = withContext(Dispatchers.IO) { downloadThumbnail(fileId) } ?: return null
+        // The client the id is asked of, and the key under it: a picture downloaded across a
+        // switch is kept for the client that answered, never for the one before (HX97).
+        val session = Td.awaitAuthorizedSession()
+        val key = fileKey(fileId, session.generation, stamp)
+        cache.get(key)?.let { return it }
+        val path = withContext(Dispatchers.IO) { downloadThumbnail(fileId, session) } ?: return null
         // Another tile with the same video (Home's rows and the carousel share many) may have
         // decoded it while this one waited for the file.
         cache.get(key)?.let { return it }
-        return withContext(decoding) {
-            runCatching { decodeTdImage(fileId, path, lighter(MAX_THUMBNAIL_WIDTH)) }.getOrNull()?.also { cache.put(key, it) }
+        val decoded = withContext(decoding) {
+            runCatching { decodeTdImage(fileId, path, lighter(MAX_THUMBNAIL_WIDTH), softwarePixelsNeeded = true) }.getOrNull()?.also { cache.put(key, it) }
+        } ?: return null
+        noteSharp(fromDisk = false)
+        // Only a picture that decoded is kept, and only for the profile it was fetched for.
+        if (stable) {
+            cache.put(ThumbnailKeys.stable(stamp, stableKey), decoded)
+            if (keep) withContext(Dispatchers.IO) { val _ = runCatching { HomeThumbs.keep(stableKey, java.io.File(path), stamp) } }
         }
+        return decoded
+    }
+
+    /** [stableKey]'s copy on the disk ([HomeThumbs]), decoded; one that does not decode is dropped. */
+    private suspend fun fromDisk(stableKey: String, stamp: AccountStamp): ImageBitmap? {
+        val file = withContext(Dispatchers.IO) { runCatching { HomeThumbs.find(stableKey, stamp) }.getOrNull() } ?: return null
+        val decoded = withContext(decoding) {
+            runCatching { decodeImageFile(file.path, lighter(MAX_THUMBNAIL_WIDTH), softwarePixelsNeeded = true) }.getOrNull()
+        }
+        if (decoded == null) {
+            withContext(Dispatchers.IO) { val _ = runCatching { HomeThumbs.forget(stableKey, stamp) } }
+            return null
+        }
+        cache.put(ThumbnailKeys.stable(stamp, stableKey), decoded)
+        noteSharp(fromDisk = true)
+        return decoded
+    }
+
+    @Volatile private var sharpFromDisk = false
+    @Volatile private var sharpFromTdlib = false
+
+    /** For a device pass (`adb logcat -s tm-perf`): the first sharp thumbnail of a process from each place. */
+    private fun noteSharp(fromDisk: Boolean) {
+        if (fromDisk) {
+            if (sharpFromDisk) return
+            sharpFromDisk = true
+        } else {
+            if (sharpFromTdlib) return
+            sharpFromTdlib = true
+        }
+        PerfLog.note("first sharp thumbnail (${if (fromDisk) "disk" else "tdlib"})")
     }
 
     /**
@@ -138,8 +212,50 @@ object Thumbnails {
     suspend fun file(fileId: Int): String? =
         if (fileId <= 0) null else withContext(Dispatchers.IO) { runCatching { downloadThumbnail(fileId) }.getOrNull() }
 
-    /** A thumbnail already decoded, for the first frame, so a tile scrolled back to does not fade in again. */
-    fun peekFull(fileId: Int): ImageBitmap? = if (fileId <= 0) null else cache.get("file:$fileId")
+    /**
+     * TDLib's big profile photo [fileId] decoded [px] wide and no wider, for the Settings header: the
+     * picture is drawn at the size it is decoded at, so it is sharp, and not shrunk by the Lighter
+     * pictures setting (one photo of this size is a few hundred KiB). Kept under the profile and
+     * client like every thumbnail; null when there is none or it did not arrive.
+     */
+    suspend fun profileBig(fileId: Int, px: Int): ImageBitmap? {
+        if (fileId <= 0 || px <= 0) return null
+        val stamp = Accounts.stamp
+        cache.get(bigKey(fileId, px, stamp = stamp))?.let { return it }
+        val session = Td.awaitAuthorizedSession()
+        val key = bigKey(fileId, px, session.generation, stamp)
+        cache.get(key)?.let { return it }
+        val path = withContext(Dispatchers.IO) { runCatching { downloadThumbnail(fileId, session, HERO_PRIORITY, heroGate) }.getOrNull() } ?: return null
+        return withContext(decoding) {
+            runCatching { decodeImageFile(path, px) }.getOrNull()?.also { cache.put(key, it) }
+        }
+    }
+
+    /** [profileBig]'s picture when it is already decoded, for the first frame. */
+    fun peekProfileBig(fileId: Int, px: Int): ImageBitmap? =
+        if (fileId > 0) cache.get(bigKey(fileId, px)) else null
+
+    private fun bigKey(fileId: Int, px: Int, generation: Long = FileIdScope.generation, stamp: AccountStamp = Accounts.stamp): String =
+        "${fileKey(fileId, generation, stamp)}:big:$px"
+
+    /**
+     * A thumbnail already decoded, for the first frame, so a tile scrolled back to does not fade in
+     * again: by its file id, or by Telegram's stable id ([full]'s stableKey), so a tile drawn from
+     * the disk keeps its picture when the live row brings the file id.
+     */
+    fun peekFull(fileId: Int, stableKey: String = ""): ImageBitmap? {
+        if (fileId > 0) cache.get(fileKey(fileId))?.let { return it }
+        return if (HomeThumbs.validKey(stableKey)) cache.get(ThumbnailKeys.stable(Accounts.stamp, stableKey)) else null
+    }
+
+    /**
+     * A TDLib picture's key: its file id under the profile ([ThumbnailKeys]) and the client that
+     * gave it (HX97). The same number on the next client (a restart, another profile after a
+     * switch) names another file, and keyed by the number alone a chat's profile picture came back
+     * for a video's card, and the other way round.
+     */
+    internal fun fileKey(fileId: Int, generation: Long = FileIdScope.generation, stamp: AccountStamp = Accounts.stamp): String =
+        ThumbnailKeys.file(stamp, fileId, generation)
 
     /**
      * A soft colour field for behind a hero or a page: the full thumbnail (or, until there is
@@ -152,7 +268,7 @@ object Thumbnails {
      * is kept under the preview's own key, so the full one still replaces it when it arrives.
      */
     suspend fun backdrop(fileId: Int, mini: ByteArray?): ImageBitmap? {
-        val key = "backdrop:$fileId"
+        val key = ThumbnailKeys.backdrop(Accounts.stamp, fileId)
         if (fileId > 0) cache.get(key)?.let { return it }
         full(fileId)?.let { source ->
             return withContext(Dispatchers.Default) { soften(source) }.also { cache.put(key, it) }
@@ -188,18 +304,18 @@ object Thumbnails {
      */
     fun peekSharp(url: String, pixels: Int, maxWidth: Int, sharper: (String, Int) -> String = ::sharperUrl): ImageBitmap? {
         val larger = sharper(url, lighter(pixels))
-        val width = lighter(maxWidth)
-        return (if (larger != url) cache.get(onlineKey(larger, width)) else null)
+        val decodeWidth = lighter(if (decodesFullSize) maxOf(maxWidth, pixels) else maxWidth)
+        return (if (larger != url) cache.get(onlineKey(larger, decodeWidth)) else null)
             // The copy [sharp] last decoded for [url], whatever width asked for it: a tile composed
             // again has not been measured yet, so [pixels] is its default and names a smaller copy
             // than the one its measured width fetched. Missing that, a poster scrolled back to
             // drew nothing on its first frame and faded in again although it was in memory.
-            ?: sharpOf.get(url)?.let { cache.get(onlineKey(it, width)) }
+            ?: sharpOf.get(url)?.let { (cachedUrl, cachedWidth) -> cache.get(onlineKey(cachedUrl, cachedWidth)) }
             ?: peekOnline(url, maxWidth)
     }
 
-    /** Which larger copy [sharp] last decoded for a named picture: the named address to the one fetched. */
-    private val sharpOf = SizedLru<String, String>(SHARP_INDEX_ENTRIES) { 1 }
+    /** Which larger copy [sharp] last decoded for a named picture: the named address to the fetched address and decode width. */
+    private val sharpOf = SizedLru<String, Pair<String, Int>>(SHARP_INDEX_ENTRIES) { 1 }
 
     /**
      * [online], at the size the picture is drawn: where the platform decodes at full size (the
@@ -217,16 +333,17 @@ object Thumbnails {
     ): ImageBitmap? {
         val larger = sharper(url, lighter(pixels))
         if (larger != url) {
-            online(larger, maxWidth) { fetch(larger) }?.let {
-                sharpOf.put(url, larger)
+            val decodeWidth = if (decodesFullSize) maxOf(maxWidth, pixels) else maxWidth
+            online(larger, decodeWidth) { fetch(larger) }?.let {
+                sharpOf.put(url, larger to lighter(decodeWidth))
                 return it
             }
         }
         return online(url, maxWidth) { fetch(url) }
     }
 
-    /** Where the platform decodes at full size one entry serves every width, so the width is not in the key. */
-    private fun onlineKey(url: String, maxWidth: Int): String = if (decodesFullSize) "online:$url" else "online:$maxWidth:$url"
+    /** Always keyed by [maxWidth] since every platform downsamples decoded files to the requested width. */
+    private fun onlineKey(url: String, maxWidth: Int): String = "online:$maxWidth:$url"
 
     /** How a picture is sampled when drawn at another size than its own: see the platform's `artFilter`. */
     val drawFilter: FilterQuality get() = artFilter
@@ -262,8 +379,40 @@ object Thumbnails {
         )
     }
 
-    private suspend fun downloadThumbnail(fileId: Int): String? {
-        val td = Td.awaitAuthorizedSession().client
+    /**
+     * Runs [block] holding one of [gate]'s places. [onCancelled] runs only if the caller is
+     * cancelled once [block] has started, never while it still waits for a place: a card that
+     * left the screen before its download was asked for has nothing to withdraw, and withdrawing
+     * the file would stop another card's live download of the same picture.
+     */
+    internal suspend fun <T> inSlot(gate: Semaphore, onCancelled: () -> Unit, block: suspend () -> T): T {
+        var started = false
+        try {
+            return gate.withPermit {
+                started = true
+                block()
+            }
+        } catch (cancellation: CancellationException) {
+            if (started) onCancelled()
+            throw cancellation
+        }
+    }
+
+    private val downloads by lazy {
+        Semaphore(if (com.tmplayer.ui.theme.Motion.television) DOWNLOADS_AT_ONCE_TV else DOWNLOADS_AT_ONCE)
+    }
+
+    /** The shared thumbnail gate (HX54) and the header photo's own one: a profile photo never waits behind a scroll's thumbnails. */
+    internal val thumbnailGate: Semaphore get() = downloads
+    internal val heroGate: Semaphore by lazy { Semaphore(1) }
+
+    private suspend fun downloadThumbnail(
+        fileId: Int,
+        session: TdSession? = null,
+        priority: Int = THUMBNAIL_PRIORITY,
+        gate: Semaphore = downloads,
+    ): String? {
+        val td = (session ?: Td.awaitAuthorizedSession()).client
         val file = td.getFile(fileId).valueOrNull ?: return null
         if (file.local.isDownloadingCompleted && !file.local.path.isNullOrEmpty()) {
             return file.local.path
@@ -281,6 +430,11 @@ object Thumbnails {
         // [DOWNLOAD_TIMEOUT_MS] with the card blank.
         var failed = false
         val done = try {
+            // A hard scroll puts hundreds of cards on screen for a moment: only a few downloads
+            // are asked of TDLib at once (HX54), the rest wait here and are dropped, unasked,
+            // when their card has gone, instead of queueing behind Home's own reads. The wait is
+            // not part of the timeout below.
+            inSlot(gate, onCancelled = { Td.cancelDownloadInBackground(fileId) }) {
             withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) {
                 coroutineScope {
                     val completion = async(start = CoroutineStart.UNDISPATCHED) {
@@ -292,7 +446,7 @@ object Thumbnails {
                     // Thumbnails are small and plentiful; low priority keeps them behind playback.
                     val started = td.downloadFile(
                         fileId = fileId,
-                        priority = THUMBNAIL_PRIORITY,
+                        priority = priority,
                         offset = 0,
                         limit = 0,
                         synchronous = false,
@@ -311,8 +465,8 @@ object Thumbnails {
                     }
                 }
             }
+            }
         } catch (cancellation: CancellationException) {
-            Td.cancelDownloadInBackground(fileId)
             throw cancellation
         }
         if (failed) return null
@@ -352,9 +506,17 @@ object Thumbnails {
     /** The narrowest a picture is decoded at under [light]. */
     private const val LIGHT_MIN_WIDTH = 160
     private const val THUMBNAIL_PRIORITY = 4
+
+    /** The header photo is one picture the viewer is looking at: above every thumbnail, below playback's streaming. */
+    internal const val HERO_PRIORITY = 16
+    internal const val THUMB_PRIORITY = THUMBNAIL_PRIORITY
     private const val DECODE_PARALLELISM = 3
     private const val DECODE_PARALLELISM_TV = 2
     private const val DOWNLOAD_TIMEOUT_MS = 20_000L
+
+    /** Thumbnail downloads asked of TDLib at once; four on a television, whose stick has four weak cores. */
+    private const val DOWNLOADS_AT_ONCE = 8
+    private const val DOWNLOADS_AT_ONCE_TV = 4
 }
 
 /**
@@ -364,7 +526,7 @@ object Thumbnails {
  * rather than the colour around it.
  */
 internal fun shrink(source: ImageBitmap, width: Int): ImageBitmap {
-    var current = source
+    var current = source.asSoftware()
     while (current.width > width) {
         val nextWidth = maxOf(width, current.width / 2)
         val nextHeight = maxOf(1, (current.height.toLong() * nextWidth / current.width).toInt())
@@ -444,4 +606,23 @@ internal fun grow(source: ImageBitmap, width: Int): ImageBitmap {
         current = next
     }
     return current
+}
+
+/**
+ * The keys of [Thumbnails]' pictures that come from a TDLib file. A file id belongs to one
+ * account's database (the profile chip's own photo and a channel's picture in another profile can
+ * both be file 5), so each key carries the profile's [AccountStamp]: one profile's picture is never
+ * handed to another, and the same number in two profiles is two pictures (a group report: the
+ * account icon stayed on the old account and sometimes showed a channel's picture).
+ */
+internal object ThumbnailKeys {
+    fun scope(stamp: AccountStamp): String = "${stamp.generation}${stamp.folder?.let { "@$it" }.orEmpty()}"
+
+    /** [client]: the TDLib client the id came from ([FileIdScope.generation], HX97), as a restart hands out other numbers. */
+    fun file(stamp: AccountStamp, fileId: Int, client: Long = FileIdScope.generation): String = "file:${scope(stamp)}:$client:$fileId"
+
+    fun backdrop(stamp: AccountStamp, fileId: Int, client: Long = FileIdScope.generation): String = "backdrop:${scope(stamp)}:$client:$fileId"
+
+    /** By Telegram's stable id of the picture ([MediaItem.thumbnailKey]): the same in every client, still kept per profile. */
+    fun stable(stamp: AccountStamp, key: String): String = "stable:${scope(stamp)}:$key"
 }

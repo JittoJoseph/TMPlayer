@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.promo
 
+import com.tmplayer.ui.browse.chipLabel
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,11 +75,6 @@ import com.tmplayer.desktop.ui.ListSurface
 import com.tmplayer.i18n.Languages
 import com.tmplayer.i18n.Translator
 import com.tmplayer.ui.icons.TmIcons
-import com.tmplayer.ui.onboarding.SetupChoice
-import com.tmplayer.ui.onboarding.SetupScreen
-import com.tmplayer.ui.onboarding.SetupState
-import com.tmplayer.ui.onboarding.SetupStep
-import com.tmplayer.ui.onboarding.setupImageName
 import com.tmplayer.ui.theme.TmMaterialTheme
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -104,7 +100,7 @@ import java.nio.file.Files
  * As a test it only checks that every screen draws. With TMPLAYER_PROMO=<dir> it also writes the
  * PNGs there:
  *
- *     TMPLAYER_PROMO=/tmp/promo ./gradlew :desktop:test --tests '*PromoShots*' -PdesktopVersion=1.22.1
+ *     TMPLAYER_PROMO=/tmp/promo ./gradlew :desktop:test --tests '*PromoShots*' -Pshots=true -PdesktopVersion=1.22.1
  *
  * (the version is the one the sidebar shows beside the logo; without it, a shot says 1.0.0-dev).
  *
@@ -139,6 +135,11 @@ class PromoShots {
 
     private val chats = PromoCatalog.chats.map { chat ->
         ChatSummary(chat.id, chat.title, chat.avatar?.let(pictures::bytes), 0, chat.kind, unreadCount = UNREAD[chat.id] ?: 0, isPinned = chat.id == PromoCatalog.CINEMA)
+    }
+
+    init {
+        // The shell sets this once signed in and past the setup; the shots show the button.
+        shell.chooseChatsAllowed = true
     }
 
     private val cinema = chats.first { it.id == PromoCatalog.CINEMA }
@@ -183,11 +184,16 @@ class PromoShots {
             val list = rememberLazyListState()
             val nav = rememberKeyboardNav(remember(list) { ListSurface(list) })
             val section = shell.chatSection
-            val chips = remember { com.tmplayer.ui.browse.chatPageChips(emptyList()) }
+            val chips = remember { com.tmplayer.ui.browse.ChatFilter.entries }
             Column(Modifier.fillMaxSize()) {
                 PageHeader(
                     title = section.heading,
                     actions = {
+                        com.tmplayer.ui.components.ChooseChatsButton(
+                            size = com.tmplayer.desktop.ui.CHOOSE_CHATS_SIZE,
+                            shortcut = com.tmplayer.desktop.ui.CHOOSE_CHATS_SHORTCUT,
+                            onClick = {},
+                        )
                         SearchField("", {}, "Search chats", shell.searchFocus, Modifier.widthIn(min = 160.dp, max = 280.dp))
                         IconButton(onClick = {}) { Icon(TmIcons.Refresh, contentDescription = "Refresh") }
                     },
@@ -196,7 +202,7 @@ class PromoShots {
                     buildList {
                         val sort = shell.chatSort
                         add(Choice("sort", sort.label, sort.icon, selected = false) {})
-                        chips.forEach { chip -> add(Choice(chip.label, chip.label, chip.icon, selected = chip == chips.first()) {}) }
+                        chips.forEach { chip -> add(Choice(chip.name, chip.chipLabel, chip.icon, selected = chip == chips.first()) {}) }
                     },
                 )
                 // Every account has Saved Messages, and the app lists it first; the quick tour's
@@ -208,7 +214,7 @@ class PromoShots {
     }
 
     /**
-     * Cinema Lounge as its page draws it: the films and the show first as one block of 2:3
+     * Open Videos as its page draws it: the films and the show first as one block of 2:3
      * posters (copies of one film folded into one), each with its poster from the canned TMDB.
      */
     @Test
@@ -305,7 +311,7 @@ class PromoShots {
     }
 
     @Test
-    fun player() = both("player", before = {
+    fun player() = both("player", settleMs = 3_000, before = {
         // Controls that never hide, so the shot has them up however long the frame takes.
         runBlocking { settings.updateTouchPrefs { it.copy(controlsTimeoutMs = 0L) } }
     }) {
@@ -337,7 +343,7 @@ class PromoShots {
         runBlocking { settings.updateTouchPrefs { it.copy(controlsTimeoutMs = 0L) } }
     }) {
         val frame = remember { SkImage.makeFromEncoded(demo("promo_harbour_lines_backdrop")).toComposeImageBitmap() }
-        val episode = remember { library.all.first { "Harbour.Lines.S01E03" in it.fileName } }
+        val episode = remember { library.all.first { "Boat ride" in it.fileName } }
         Box(Modifier.fillMaxSize()) {
             Image(frame, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             PlayerScreen(
@@ -367,7 +373,7 @@ class PromoShots {
 
     /** The subtitle menu with "Search online" in it, in a build that has the OpenSubtitles key. */
     @Test
-    fun playerSubtitleMenu() = both("player-subtitles-online", darkOnly = true, before = {
+    fun playerSubtitleMenu() = both("player-subtitles-online", darkOnly = true, settleMs = 3_000, before = {
         runBlocking { settings.updateTouchPrefs { it.copy(controlsTimeoutMs = 0L) } }
         com.tmplayer.desktop.ui.OnlineFixture.install("signed_in")
     }) {
@@ -425,32 +431,7 @@ class PromoShots {
         }
     }
 
-    /** The setup after sign in (CP67) as the desktop shows it, step by step; only checked, not shipped. */
-    @Test
-    fun setup() {
-        for (step in SetupStep.entries) {
-            both("setup-${step.name.lowercase()}") {
-                SetupScreen(settings, remember { SetupState(SetupStep.entries.toList(), start = step.ordinal) }, onDone = {})
-            }
-        }
-    }
-
-    /** The same in the en-XA pseudo-locale: longer, accented text, to see what a translation will do to it. */
-    @Test
-    fun setupPseudo() {
-        Translator.use(Languages.PSEUDO)
-        try {
-            for (step in SetupStep.entries) {
-                both("setup-xa-${step.name.lowercase()}", darkOnly = true) {
-                    SetupScreen(settings, remember { SetupState(SetupStep.entries.toList(), start = step.ordinal) }, onDone = {})
-                }
-            }
-        } finally {
-            Translator.use(Languages.ENGLISH)
-        }
-    }
-
-    /** The raw shots of the posters step: Cinema Lounge with posters looked up, and without. */
+    /** The raw shots of the posters step: Open Videos with posters looked up, and without. */
     @Test
     fun setupPosters() {
         for (on in listOf(true, false)) {
@@ -523,7 +504,7 @@ class PromoShots {
         val folder = dir.resolve("Downloads").apply { mkdirs() }
         both("tour-downloads", settleMs = 6_000, before = {
             runBlocking {
-                listOf("Saltwater.Lanterns.2023.1080p", "Harbour.Lines.S01E04", "Skybound Academy - 04", "Lesson 04")
+                listOf("Birthday dinner", "Market visit", "Sunset ridge", "Lesson 04")
                     .mapNotNull { part -> library.all.firstOrNull { part in it.fileName } }
                     .forEachIndexed { index, item ->
                         val file = folder.resolve(item.fileName)
@@ -700,10 +681,5 @@ class PromoShots {
 
         /** Gradle runs the tests from the module directory. */
         val DEMO_DIR = File("../app/src/promo/res/drawable-nodpi")
-
-        init {
-            // The setup reads these names; keep the specs in scripts/annotations and the classpath in step.
-            check(setupImageName(SetupChoice.PostersOn, dark = true) == "posters-on-dark.webp")
-        }
     }
 }

@@ -1,182 +1,59 @@
-// The player's controls, drawn as the apps draw theirs: the phone's PlayerControls.kt
-// (player_controls.xml, PlayerFeedback.kt, the pickers in PlayerSheets.kt) and the desktop's
-// PlayerOverlay.kt with StoryboardPreview.kt and PlayerKeys.kt. Video.js is not drawn at all: the
-// `<video>` underneath is fed by engines.ts, and everything on top of it is here.
-//
-// One overlay, three shapes chosen by the layout (form.ts): `phone` (top bar, the centre cluster,
-// the times over the bar and the round-button pill with Copies and Episodes), `desktop` (the
-// same three groups at the desktop's sizes, the hover preview, the volume slider and the menus
-// that open from their buttons) and `tv` (the Android TV player: no top bar, the title over the
-// bar, one play disc, a row of round buttons with More at its end, the time as a button, every
-// control reached with the remote's arrows and OK, see `tvKey`).
-import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js'
-import {
-    Add01Icon,
-    Bookmark02Icon,
-    CheckmarkCircle02Icon,
-    ArrowExpandIcon,
-    ArrowLeft02Icon,
-    ArrowShrinkIcon,
-    Cancel01Icon,
-    CropIcon,
-    DashboardSpeed02Icon,
-    FitToScreenIcon,
-    HeadphonesIcon,
-    InformationCircleIcon,
-    KeyboardIcon,
-    ListVideoIcon,
-    MaximizeScreenIcon,
-    MinusSignIcon,
-    Moon02Icon,
-    MoreVerticalIcon,
-    NextIcon,
-    PictureInPictureOnIcon,
-    PreviousIcon,
-    RepeatIcon,
-    ScreenRotationIcon,
-    SquareLock02Icon,
-    SquareUnlock02Icon,
-    SubtitleIcon,
-    Sun03Icon,
-    TranslateIcon,
-    VolumeHighIcon,
-    VolumeLowIcon,
-    VolumeMute02Icon,
-} from '@hugeicons/core-free-icons'
+
+import { createEffect, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js'
+import { Add01Icon, Alert02Icon, Bookmark02Icon, CheckmarkCircle02Icon, ArrowExpandIcon, ArrowLeft02Icon, ArrowShrinkIcon, Cancel01Icon, DashboardSpeed02Icon, HeadphonesIcon, InformationCircleIcon, KeyboardIcon, ListVideoIcon, Moon02Icon, MoreVerticalIcon, NextIcon, PictureInPictureOnIcon, PreviousIcon, RepeatIcon, ScreenRotationIcon, SquareLock02Icon, SquareUnlock02Icon, SubtitleIcon, Sun03Icon, TranslateIcon, VolumeHighIcon, VolumeLowIcon, VolumeMute02Icon } from '@hugeicons/core-free-icons'
 import './player.css'
 import './subfonts.css'
+import './rotate.css'
 import { Icon, type IconData } from '../ui/Icon'
 import { t } from '../i18n'
-import { Choice, Entry, Panel, PhoneSheet, Picker, variant, walk } from './sheets'
-import { nextShape, objectFit, pinchShape, ratioBox, ratioPath, shapeRatio, SHAPES, type Shape } from './shape'
-import { remoteKey } from '../tv/remote'
-import { frameAt, type Frames } from './storyboard'
-import { cardLeft, cardSize, frameSlot, GIVE_UP_MS, PICTURES_SHOWN, type FrameGrabber } from './seekpreview'
-import { coverBackground } from '../screens/cover'
-import { loadThumb } from '../screens/thumbs'
-import { chapterAt, chapterMarks, chapterNext, chapterPrevious, isGeneric, skipSegments, type Chapter, type SkipSegment } from './chapters'
+import { Choice, Entry, Panel, PhoneSheet, Picker, ShortcutsSheet, TimePrompt, variant } from './sheets'
+import { SHAPES } from './shape'
+import { percent, zoomed } from './zoom'
+import './zoom.css'
+import { chapterAt, chapterInside, chapterListable, chapterMarks, chapterNext, chapterPrevious, chapterRows, isGeneric } from './chapters'
 import { applyDelay, look, setLook, setSubDelay, subDelay } from './cues'
-import { BookmarksSheet, delayText, ShortcutsSheet, SIZES, TimingSheet } from './extra-sheets'
-import { MsoneSheet, type MsoneTarget } from './msone-sheet'
-import { episodeOf } from './msone'
+import { BookmarksSheet, delayText, LinkSheet, SIZES, TimingSheet } from './extra-sheets'
+import { MsoneSheet } from './msone-sheet'
+import { SubmakerJobLine, SubmakerSheet } from './submaker-sheet'
+import { submakerBase, submakerSet } from '../submakerBase'
+import * as subpick from './subpick-use'
+import { openingSpeed, rememberSpeed, settings } from '../store'
+import { blurredNow } from '../ui/sensitive'
 import { msoneOn } from '../msoneFlag'
-import { AUTOPLAY_LIMIT, fineRate, IDLE_LIMIT, noteInput, pressLoop, SeekUndo, SLEEP_CHOICES, sleepState, watching, wrapLoop, type Loop } from './extras'
+import { AUTOPLAY_LIMIT, BOOSTS, noteInput, pressLoop, repeats, repeatState, SeekUndo, SLEEP_CHOICES, speedScopes, TURNS, watching, wrapLoop, type Loop } from './extras'
 import {
-    addBookmark, deleteBookmark, loadBookmarks, readAutoplay, renameBookmark, writeAutoplay, writeLook, type Bookmark, type SubtitleLook,
+    addBookmark, deleteBookmark, loadBookmarks, readAutoplay, readChatOrder, readKeepRepeat, renameBookmark, writeAutoplay, writeChatOrder, writeKeepRepeat, writeLook,
+    type Bookmark, type SubtitleLook,
 } from './keep'
-import type { SoundTrack } from './engines'
-import type { VideoCopy, VideoItem, WatchInfo } from '../tg/types'
-
-/** TmIcons.PlaySolid and PauseSolid: Hugeicons Play and Pause, filled. */
-const PLAY_PATH =
-    'M20.1406 12.846C19.7871 14.189 18.1167 15.138 14.7757 17.0361C11.546 18.8709 9.9312 19.7884 8.6298 19.4196C8.0918 19.2671 7.6016 18.9776 7.2062 18.5787C6.25 17.6139 6.25 15.7426 6.25 12C6.25 8.2574 6.25 6.3861 7.2062 5.42132C7.6016 5.02245 8.0918 4.73288 8.6298 4.58042C9.9312 4.21165 11.546 5.12907 14.7757 6.96393C18.1167 8.86197 19.7871 9.811 20.1406 11.154C20.2865 11.7084 20.2865 12.2916 20.1406 12.846Z'
-const PlaySolid: IconData = [['path', { d: PLAY_PATH, fill: 'currentColor' }]]
-const PauseSolid: IconData = [
-    ['path', { d: 'M4 7C4 5.58579 4 4.87868 4.43934 4.43934C4.87868 4 5.58579 4 7 4C8.41421 4 9.12132 4 9.56066 4.43934C10 4.87868 10 5.58579 10 7V17C10 18.4142 10 19.1213 9.56066 19.5607C9.12132 20 8.41421 20 7 20C5.58579 20 4.87868 20 4.43934 19.5607C4 19.1213 4 18.4142 4 17V7Z', fill: 'currentColor' }],
-    ['path', { d: 'M14 7C14 5.58579 14 4.87868 14.4393 4.43934C14.8787 4 15.5858 4 17 4C18.4142 4 19.1213 4 19.5607 4.43934C20 4.87868 20 5.58579 20 7V17C20 18.4142 20 19.1213 19.5607 19.5607C19.1213 20 18.4142 20 17 20C15.5858 20 14.8787 20 14.4393 19.5607C14 19.1213 14 18.4142 14 17V7Z', fill: 'currentColor' }],
-]
-/** The phone's copies button (ic_copies.xml): three stacked layers, drawn by hand in Hugeicons' stroke. */
-const CopiesIcon: IconData = [
-    ['path', { d: 'M12 3.5L21 8.25L12 13L3 8.25Z' }],
-    ['path', { d: 'M3 12.25L12 17L21 12.25' }],
-    ['path', { d: 'M3 16.25L12 21L21 16.25' }],
-]
-
-/** PlaybackSpeed.CHOICES, and the fine control's step and ends. */
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
-const FINE_STEP = 0.05
-const SPEED_MIN = 0.25
-const SPEED_MAX = 4
-
-/** PlayerControls' timings: in a touch slower than out, hidden after 3.5 s of playing untouched. */
-const HIDE_MS = 3500
-/** A second press inside this is a double tap or click (VideoGestures' DOUBLE_CLICK_MS). */
-const DOUBLE_MS = 300
-/** A finger held this long plays fast until it lifts. */
-const HOLD_MS = 450
-/** A side tap within this of the last jump adds another (the running total). */
-const RUN_MS = 700
-/** A finger that moved further than this is a drag, not a tap. */
-const SLOP = 12
-/** TapZone.SIDE_FRACTION: the left and right thirds-and-a-bit that jump. */
-const SIDE = 0.35
-/** PlayerControls.WIDE_ROW_DP: from this width the phone's row adds picture shape and the lock. */
-const WIDE_ROW = 540
-const NOTE_MS = 900
-/** How long the TV's card stays after an arrow press on the bar. */
-const PEEK_MS = 1200
-/** An iPhone or iPad: a page cannot set the volume there (the side buttons do), so the right side's drag does nothing. */
-const FIXED_VOLUME = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
-const UNLOCK_PILL_MS = 2500
-
-export type { Shape }
-const SHAPE_ICON: Partial<Record<Shape, IconData>> = { fit: FitToScreenIcon, crop: CropIcon, stretch: MaximizeScreenIcon }
-/** The glyph for a shape: the three of the apps' button, a frame at its ratio for a fixed one. */
-const shapeIcon = (s: Shape): IconData => SHAPE_ICON[s] ?? [['path', { d: ratioPath(shapeRatio(s) ?? 1) }]]
-/** Original, Fill and Stretch from the catalog; a ratio is its own name in every language, as in the apps. */
-const shapeName = (s: Shape) => (s === 'fit' || s === 'crop' || s === 'stretch' ? t(`player.scale_${s}`) : s)
-
-/** SeekMath.clock: 4:05, 1:02:03. */
-export function clock(seconds: number): string {
-    const s = Math.max(0, Math.floor(isFinite(seconds) ? seconds : 0))
-    const h = Math.floor(s / 3600)
-    const m = Math.floor((s % 3600) / 60)
-    const sec = String(s % 60).padStart(2, '0')
-    return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`
-}
-
-/** PlaybackSpeed.label: 1x, 1.25x, 0.5x. */
-export const speedLabel = (rate: number) => t('format.speed_factor', { speed: String(Math.round(rate * 100) / 100) })
-
-/** What the overlay needs from the player: its video, the item, and the actions that load things. */
-export interface Ctl {
-    video: HTMLVideoElement
-    root: HTMLElement
-    item: VideoItem
-    info: () => WatchInfo | null
-    close: () => void
-    play: (next: VideoItem | null) => void
-    /** A status sheet is up (stall, failure, needs the app): the controls stand aside. */
-    blocked: () => boolean
-    audios: () => SoundTrack[]
-    audio: () => SoundTrack | null
-    canSwitchAudio: () => boolean
-    pickAudio: (index: number) => void
-    trackLabel: (track: SoundTrack, index: number) => string
-    copies: VideoCopy[]
-    sourceKey: () => string
-    sourceHeight: () => number
-    pickQuality: (key: string) => void
-    qualityLabel: (height: number) => string
-    readout: () => string
-    details: () => string
-    loadSubtitleFile: () => void
-    /** Lays a subtitle file over the video and shows it; throws when the file cannot be read. */
-    addSubtitle: (file: File, as?: { label: string; language: string }) => Promise<void>
-    frames: () => Frames | null
-    /** The video's own frames for the seek bar's card, for a natively played file; null otherwise. */
-    grabber: () => FrameGrabber | null
-    /** Where the video was resumed from, for the Start over offer; null when it starts at the beginning. */
-    resumedAt: () => number | null
-    startOver: () => void
-    /** The controls came up or went: subtitles move up out of the bar's way while they show. */
-    onControls?: (up: boolean) => void
-    /** The file's chapter marks (empty when it has none or they are not read). */
-    chapters: () => Chapter[]
-    /** How much of the file has arrived (0 to 1); null once all of it has. */
-    loaded: () => number | null
-    /** Whether the video is on the Watched list, and the menu's way to change it. */
-    watched: () => boolean
-    markWatched: (on: boolean) => void
-}
-
-type Sheet = 'subtitles' | 'audio' | 'speed' | 'copies' | 'episodes' | 'more' | 'shape' | 'details' | 'options' | 'sleep' | 'bookmarks' | 'timing' | 'shortcuts' | 'still' | 'msone' | null
+import type { VideoItem } from '../tg/types'
+import { PlaySolid, PauseSolid, CopiesIcon, SPEEDS, SPEED_MIN, SPEED_MAX, HIDE_MS, HIDE_TV_MS, SIDE, WIDE_ROW, NOTE_MS, PEEK_MS, UNLOCK_PILL_MS, MAC, shapeIcon, shapeName, clock, speedLabel } from './chrome/parts'
+import { SPEEDS as RAIL_SPEEDS } from './holdRail'
+import type { Ctl, Sheet } from './chrome/types'
+import { SeekBar } from './chrome/SeekBar'
+import { DetailsSheet, StillSheet } from './chrome/Dialogs'
+import { createScreenshot } from './chrome/screenshot'
+import { useBoost } from './chrome/useBoost'
+import { useCopyLink } from './chrome/useCopyLink'
+import { useFullscreen } from './chrome/useFullscreen'
+import { useGestures } from './chrome/useGestures'
+import { useSkips } from './chrome/useSkips'
+import { useKeys } from './chrome/useKeys'
+import { usePicture } from './chrome/usePicture'
+import { useSleep } from './chrome/useSleep'
+import { useSubtitles } from './chrome/useSubtitles'
+import { timed } from '../ui/timed'
+import { aboveLimit } from './volumeWarning'
+import { SeekStepper } from './seekStepper'
+import { EndScreen } from './EndScreen'
+import { FrameClock } from './frameStep'
+import { chatDetail, EpisodesPanel, msoneTarget, SpeedSheet, subtitleLine, VolumeControl } from './chrome/menus'
 
 export { variant }
 
 export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     const c = props.ctl
     const v = c.video
+    const info = () => c.info()
     const phone = () => variant() === 'phone'
     const tv = () => variant() === 'tv'
     /** Plain labels (no key hints): the phone's and the TV's remote have no letters to press. */
@@ -193,7 +70,6 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     const [volume, setVolume] = createSignal(1)
     const [muted, setMuted] = createSignal(false)
     const [rate, setRate] = createSignal(1)
-    const [fullscreen, setFullscreen] = createSignal(false)
     const [subs, setSubs] = createSignal<TextTrack[]>([])
     const [subOn, setSubOn] = createSignal<TextTrack | null>(null)
     const [width, setWidth] = createSignal(c.root.clientWidth || innerWidth)
@@ -230,19 +106,12 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     v.textTracks.addEventListener('addtrack', readSubs)
     v.textTracks.addEventListener('change', readSubs)
     v.textTracks.addEventListener('removetrack', readSubs)
-    const onFullscreen = () => {
-        setFullscreen(!!document.fullscreenElement)
-        // Leaving full screen (the button, Esc, the system's back gesture) hands the turn back to the phone.
-        if (!document.fullscreenElement) unlockTurn()
-    }
-    document.addEventListener('fullscreenchange', onFullscreen)
     const resize = new ResizeObserver(() => setWidth(c.root.clientWidth))
     resize.observe(c.root)
     onCleanup(() => {
         v.textTracks.removeEventListener('addtrack', readSubs)
         v.textTracks.removeEventListener('change', readSubs)
         v.textTracks.removeEventListener('removetrack', readSubs)
-        document.removeEventListener('fullscreenchange', onFullscreen)
         resize.disconnect()
     })
 
@@ -252,11 +121,17 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     /** The pointer rests on the controls (desktop): they stay. */
     const [held, setHeld] = createSignal(false)
     const [locked, setLocked] = createSignal(false)
+    const resting = { onPointerEnter: () => setHeld(true), onPointerLeave: () => setHeld(false) }
     let hideTimer = 0
     const poke = () => {
         clearTimeout(hideTimer)
         if (v.paused || held() || sheet() || dragTime() !== null || c.blocked()) return
-        hideTimer = window.setTimeout(() => setVisible(false), HIDE_MS)
+        hideTimer = window.setTimeout(() => (keyboardOnRow() ? poke() : setVisible(false)), tv() ? HIDE_TV_MS : HIDE_MS)
+    }
+    /** A keyboard user's ring must not vanish under them: the row stays up while one of its controls has the keyboard. */
+    const keyboardOnRow = () => {
+        const a = document.activeElement
+        return !tv() && a instanceof HTMLElement && !!c.root.querySelector('.pc-layer')?.contains(a) && a.matches(':focus-visible')
     }
     function show() {
         if (locked()) return
@@ -334,14 +209,9 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     )
 
     // ---- actions -------------------------------------------------------------------------------
-    const [note, setNote] = createSignal<{ text: string; side: 'left' | 'right' | 'centre' } | null>(null)
-    let noteTimer = 0
-    const flash = (text: string, side: 'left' | 'right' | 'centre' = 'centre') => {
-        clearTimeout(noteTimer)
-        setNote({ text, side })
-        noteTimer = window.setTimeout(() => setNote(null), NOTE_MS)
-    }
-    onCleanup(() => clearTimeout(noteTimer))
+    const [note, showNote] = timed<{ text: string; side: 'left' | 'right' | 'centre'; quiet?: boolean }>(NOTE_MS)
+    const flash = (text: string, side: 'left' | 'right' | 'centre' = 'centre') => showNote({ text, side })
+    const link = useCopyLink(c, sheet, setSheet, flash)
 
     const togglePlay = () => (v.paused ? v.play().catch(() => {}) : v.pause())
     const seekTo = (s: number, from = v.currentTime) => {
@@ -352,9 +222,70 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         noteSeek(from, to)
     }
     const seekBy = (s: number) => seekTo(v.currentTime + s)
+    // One stepper for a held seek key (seekStepper.ts): the TV's Left and Right, the arrows over the picture and on the bar.
+    // One write of currentTime per step, the picture shows the running total, and a screen reader is told once in a while.
+    const stepper = new SeekStepper()
+    // The TV shows the jump's figure (set once the gestures exist, below); a keyboard shows the note.
+    let showRipple: (side: 'left' | 'right', total: number) => void = () => {}
+    const [said, setSaid] = createSignal('')
+    const stepRemote = (forward: boolean, repeat: boolean) => {
+        const r = stepper.press({ forward, repeat, now: performance.now(), baseSec: tv() ? 10 : 5, durationSec: duration() })
+        if (!r) return
+        seekBy(r.by)
+        peekAt(v.currentTime)
+        const text = `${r.total > 0 ? '+' : '-'}${t('player.seek_seconds', { seconds: Math.round(Math.abs(r.total)) })}`
+        if (tv()) showRipple(r.by > 0 ? 'right' : 'left', r.total)
+        else showNote({ text, side: r.by > 0 ? 'right' : 'left', quiet: true })
+        if (r.announce) setSaid(`${text}, ${clock(v.currentTime)}`)
+    }
+    // How long a frame lasts in this video, from the frames the browser shows; 1/30 where it cannot say (Safari before 15.4).
+    const frames = new FrameClock()
+    {
+        const vfc = v as HTMLVideoElement & { requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number; cancelVideoFrameCallback?: (id: number) => void }
+        if (typeof vfc.requestVideoFrameCallback === 'function') {
+            let id = 0
+            const ask = () => {
+                id = vfc.requestVideoFrameCallback!((_now, meta) => {
+                    frames.frame(meta.mediaTime, 1)
+                    // Enough frames seen: no more callbacks, so nothing runs per frame on a weak TV.
+                    if (!frames.settled) ask()
+                })
+            }
+            const start = () => (frames.reset(), vfc.cancelVideoFrameCallback?.(id), ask())
+            start()
+            listen('loadeddata', start)
+            listen('seeked', () => !frames.settled && frames.reset())
+            onCleanup(() => vfc.cancelVideoFrameCallback?.(id))
+        }
+    }
+    const frameLength = () => frames.duration
+    // The speed a video opens at: the one kept for its show (known once the show is read), else for its chat.
+    let speedPicked = false
+    {
+        let last = ''
+        createEffect(() => {
+            const scopes = speedScopes(c.item.chatId, c.info()?.episode?.show ?? null)
+            const key = `${scopes.series}|${scopes.chat}`
+            if (key === last) return
+            last = key
+            let alive = true
+            onCleanup(() => (alive = false))
+            openingSpeed(scopes).then(
+                (r) => {
+                    if (!alive || speedPicked || Math.abs(v.playbackRate - r) < 0.001) return
+                    v.defaultPlaybackRate = r
+                    v.playbackRate = r
+                },
+                () => {},
+            )
+        })
+    }
     const setSpeed = (r: number) => {
         const next = Math.round(Math.min(SPEED_MAX, Math.max(SPEED_MIN, r)) * 100) / 100
         v.playbackRate = next
+        // Remembered for this show, or this chat (SpeedMemory); 1x forgets it, so the next one opens at 1x too.
+        speedPicked = true
+        rememberSpeed(speedScopes(c.item.chatId, c.info()?.episode?.show ?? null), next)
         flash(speedLabel(next))
     }
     const stepSpeed = (up: boolean) => {
@@ -366,17 +297,8 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         v.volume = Math.max(0, Math.min(1, x))
         v.muted = v.volume === 0
     }
-    const pickSub = (track: TextTrack | null) => {
-        for (const tt of subs()) tt.mode = tt === track ? 'showing' : 'disabled'
-        readSubs()
-        flash(track ? t('player.subtitles_track', { track: subLabel(track, subs().indexOf(track)) }) : t('player.subtitles_off'))
-    }
-    const subLabel = (tt: TextTrack, i: number) => tt.label || (tt.language ? tt.language.toUpperCase() : t('player.track_number', { number: i + 1 }))
-    const cycleSub = (back = false) => {
-        const list = [null, ...subs()]
-        const at = list.indexOf(subOn())
-        pickSub(list[(at + (back ? -1 : 1) + list.length) % list.length])
-    }
+    const subtitles = useSubtitles(c, { subs, subOn, readSubs, sheet, setSheet, flash, duration, info })
+    const { chatSubs, chatNote, setChatNote, chatBusy, pickChat, layOnline, layMaker, jobs, submakerTarget, subLabel, pickSub, cycleSub } = subtitles
     const cycleAudio = (back = false) => {
         const list = c.audios()
         if (list.length < 2 || !c.canSwitchAudio()) return
@@ -386,39 +308,12 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         flash(c.trackLabel(list[next], next))
     }
 
-    // Picture shape (VideoScale): Original, Fill and Stretch as object-fit on the video; a fixed
-    // ratio as the video's box sized to it inside the stage, the picture filling the box. For this
-    // player only: a new one starts on Original. The box follows the stage's size, so a resize,
-    // fullscreen and a turned phone keep the ratio.
-    const [shape, setShape] = createSignal<Shape>('fit')
-    const [stage, setStage] = createSignal({ width: 0, height: 0 })
-    {
-        const box = v.parentElement
-        if (box && typeof ResizeObserver !== 'undefined') {
-            const watch = new ResizeObserver(() => setStage({ width: box.clientWidth, height: box.clientHeight }))
-            watch.observe(box)
-            onCleanup(() => watch.disconnect())
-        }
-    }
-    createEffect(() => {
-        const s = shape()
-        v.style.objectFit = objectFit(s)
-        const ratio = shapeRatio(s)
-        const at = ratio === null ? null : ratioBox(stage().width || v.parentElement?.clientWidth || 0, stage().height || v.parentElement?.clientHeight || 0, ratio)
-        if (!at) {
-            for (const p of ['position', 'left', 'top', 'width', 'height'] as const) v.style.removeProperty(p)
-            return
-        }
-        Object.assign(v.style, { position: 'absolute', left: `${at.left}px`, top: `${at.top}px`, width: `${at.width}px`, height: `${at.height}px` })
-    })
-    onCleanup(() => {
-        for (const p of ['position', 'left', 'top', 'width', 'height', 'object-fit'] as const) v.style.removeProperty(p)
-    })
-    const pickShape = (next: Shape) => {
-        setShape(next)
-        flash(t('player.picture_shape_now', { shape: shapeName(next) }))
-    }
-    const cycleShape = () => pickShape(nextShape(shape()))
+    const pic = usePicture(c, { listen, flash, tv, locked })
+    const { shape, turn, zoom, zoomChip, zoomText, zoomBy, resetZoom, pickTurn, pickShape, cycleShape } = pic
+    const boost = useBoost(v, listen, flash)
+
+    // ---- screenshots (S with the subtitles, Shift+S without) -----------------------------------
+    const screenshot = createScreenshot({ video: v, canvas: pic.engineCanvas, turn, subtitles: subOn, title: () => info()?.title ?? c.item.title, flash })
 
 
     // ---- chapters (Chapters.kt) --------------------------------------------------------------
@@ -434,7 +329,8 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         return i < 0 ? null : chapterText(i)
     }
     const stepChapter = (forward: boolean) => {
-        const list = chapters()
+        // Only the marks inside the video: one past the end of a malformed file would end it.
+        const list = chapterInside(chapters(), duration())
         const i = forward ? chapterNext(list, v.currentTime) : chapterPrevious(list, v.currentTime)
         if (i === null) return flash(forward ? t('player.last_chapter') : t('player.before_first_chapter'))
         seekTo(list[i].start)
@@ -461,9 +357,32 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     }
     onCleanup(() => clearTimeout(backTimer))
 
+    // ---- Repeat this video, and the chat's order after a video that is not an episode --------------
+    // The state outlives one player (extras.repeatState): off again when another video starts, unless "Keep repeat on".
+    const itemKey = `${c.item.chatId}:${c.item.messageId}`
+    const [keepRepeat, setKeepRepeat] = createSignal(false)
+    const [chatOrder, setChatOrder] = createSignal(false)
+    const [repeatOn, setRepeatOn] = createSignal(repeats(itemKey, false))
+    onMount(() => {
+        readKeepRepeat().then((keep) => (setKeepRepeat(keep), setRepeatOn(repeats(itemKey, keep))), () => {})
+        readChatOrder().then(setChatOrder, () => {})
+    })
+    const changeKeepRepeat = (on: boolean) => {
+        setKeepRepeat(on)
+        writeKeepRepeat(on)
+        setRepeatOn(repeats(itemKey, on))
+    }
+    // Takes effect from the next video: the watch page asks the chat for its next one when it opens.
+    const changeChatOrder = (on: boolean) => {
+        setChatOrder(on)
+        writeChatOrder(on)
+    }
+
     // ---- A-B repeat (AbLoop) -----------------------------------------------------------------
     const [loop, setLoop] = createSignal<Loop | null>(null)
     const pressRepeat = () => {
+        // The two repeats exclude each other: marking a stretch turns Repeat this video off.
+        if (repeatOn()) (repeatState.of = null, setRepeatOn(false))
         const was = loop()
         const next = pressLoop(was, v.currentTime)
         if (!was) flash(plain() ? t('player.loop_start_set', { start: clock(next!.start) }) : t('player.loop_from', { start: clock(next!.start) }))
@@ -481,96 +400,12 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     })
 
     // ---- the sleep timer (SleepTimer) and "Still watching?" ----------------------------------
-    const [sleepAt, setSleepAt] = createSignal(sleepState.at)
-    const [sleepEnd, setSleepEnd] = createSignal(sleepState.end)
-    const [sleepPick, setSleepPick] = createSignal<number | null>(null)
-    const [stillWhy, setStillWhy] = createSignal<'idle' | 'autoplay' | 'sleep' | 'sleep_end'>('idle')
-    let sleepTimer = 0
-    /** The next episode keeps the timer; leaving the player ends it. */
-    let keepSleep = false
-    const askStill = (why: 'idle' | 'autoplay' | 'sleep' | 'sleep_end') => {
-        v.pause()
-        setStillWhy(why)
-        setSheet('still')
-        show()
-    }
-    const clearSleep = () => {
-        clearTimeout(sleepTimer)
-        setSleepAt(null)
-        setSleepEnd(false)
-        sleepState.at = null
-        sleepState.end = false
-    }
-    const armSleep = () => {
-        clearTimeout(sleepTimer)
-        const at = sleepAt()
-        if (at !== null) sleepTimer = window.setTimeout(sleepCheck, Math.max(0, Math.min(at - Date.now(), 2 ** 30)))
-    }
-    function sleepCheck() {
-        const at = sleepAt()
-        if (at === null) return
-        if (Date.now() < at) return armSleep()
-        clearSleep()
-        askStill('sleep')
-    }
-    const sleepLabel = (minutes: number) =>
-        minutes === 0
-            ? t('player.sleep_end_of_video')
-            : minutes < 60
-              ? t('unit.minutes', { count: minutes })
-              : minutes % 60 === 0
-                ? t('unit.hours', { count: minutes / 60 })
-                : t('sleep.hours_minutes', { hours: Math.floor(minutes / 60), minutes: minutes % 60 })
-    const setSleep = (minutes: number | null) => {
-        clearSleep()
-        setSleepPick(minutes)
-        if (minutes === null) return flash(t('player.sleep_off'))
-        if (minutes === 0) {
-            setSleepEnd(true)
-            sleepState.end = true
-        } else {
-            const at = Date.now() + minutes * 60_000
-            setSleepAt(at)
-            sleepState.at = at
-            armSleep()
-        }
-        flash(t('player.sleep_in', { time: sleepLabel(minutes) }))
-    }
-    const sleepSummary = () => {
-        const at = sleepAt()
-        if (at !== null) return t('sleep.minutes_left', { count: Math.max(1, Math.ceil((at - Date.now()) / 60_000)) })
-        return sleepEnd() ? t('player.sleep_end_of_video') : t('common.off')
-    }
-    const onVisible = () => document.visibilityState === 'visible' && sleepAt() !== null && sleepCheck()
-    onMount(() => (armSleep(), document.addEventListener('visibilitychange', onVisible)))
-    onCleanup(() => {
-        clearTimeout(sleepTimer)
-        document.removeEventListener('visibilitychange', onVisible)
-        if (!keepSleep) (sleepState.at = null, (sleepState.end = false))
-    })
-    // Two hours of playing with nothing pressed (StillWatching.askAfterIdle): one timer, armed only while it plays.
-    let idleTimer = 0
-    const armIdle = () => {
-        clearTimeout(idleTimer)
-        if (v.paused) return
-        const left = IDLE_LIMIT - (Date.now() - watching.lastInput)
-        idleTimer = window.setTimeout(() => {
-            if (v.paused) return
-            if (Date.now() - watching.lastInput >= IDLE_LIMIT) askStill('idle')
-            else armIdle()
-        }, Math.max(1000, left))
-    }
-    listen('play', armIdle)
-    listen('pause', () => clearTimeout(idleTimer))
-    onMount(() => {
-        for (const e of ['keydown', 'pointerdown'] as const) document.addEventListener(e, noteInput, { capture: true, passive: true })
-        onCleanup(() => (['keydown', 'pointerdown'] as const).forEach((e) => document.removeEventListener(e, noteInput, { capture: true })))
-    })
-    onCleanup(() => clearTimeout(idleTimer))
+    const sleep = useSleep(v, listen, { flash, ask: () => (setSheet('still'), show()) })
+    const { sleepAt, sleepEnd, sleepPick, stillWhy, askStill, clearSleep, sleepLabel, setSleep, sleepSummary } = sleep
 
     /** Another episode: autoplay's count and the sleep timer go with it. */
     const go = (next: VideoItem | null) => {
-        keepSleep = true
+        sleep.keep()
         c.play(next)
     }
 
@@ -590,6 +425,8 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         (!!document.pictureInPictureEnabled && !v.disablePictureInPicture && !!v.requestPictureInPicture) ||
         (typeof wv.webkitSetPresentationMode === 'function' && !!wv.webkitSupportsPresentationMode?.('picture-in-picture'))
     const togglePip = async () => {
+        // The small window shows the frame as it is, unturned: a turned picture goes back upright as it opens (the note says so).
+        if (turn() !== 0 && !document.pictureInPictureElement) pickTurn(0)
         try {
             if (document.pictureInPictureElement) await document.exitPictureInPicture()
             else if (document.pictureInPictureEnabled && v.requestPictureInPicture) await v.requestPictureInPicture()
@@ -598,20 +435,7 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     }
 
     // ---- skip offers from the file's own chapters -----------------------------------------------
-    const segments = createMemo(() => (c.info()?.episode ? skipSegments(chapters(), duration()) : []))
-    const [skipNow, setSkipNow] = createSignal<SkipSegment | null>(null)
-    listen('timeupdate', () => {
-        const list = segments()
-        if (!list.length) return void (skipNow() && setSkipNow(null))
-        const p = v.currentTime
-        const hit = list.find((s) => p >= s.start && p < s.end - 1) ?? null
-        if (hit !== skipNow()) setSkipNow(hit)
-    })
-    const skipLabel = (s: SkipSegment) => t(`player.skip_${s.kind}`)
-    const skipIt = () => {
-        const s = skipNow()
-        if (s) (seekTo(s.end), setSkipNow(null))
-    }
+    const { skipNow, skipLabel, skipIt } = useSkips(c, listen, duration, seekTo)
 
     // ---- subtitle timing and look ----------------------------------------------------------------
     const nudgeDelay = (d: number) => {
@@ -632,11 +456,6 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         const on = !c.watched()
         c.markWatched(on)
         flash(on ? t('player.marked_watched') : t('player.marked_unwatched'))
-    }
-    const stepShape = (dir: 1 | -1) => {
-        const next = pinchShape(shape(), dir > 0)
-        if (next === shape()) return
-        pickShape(next)
     }
     const repeatText = () => (!loop() ? t('player.loop_set_start') : loop()!.end === null ? t('player.loop_set_end') : t('player.loop_clear'))
     const stepSize = (dir: -1 | 1) => {
@@ -678,59 +497,45 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     // The video ended: a sleep timer set for its end stops here; otherwise autoplay counts down, or asks "Still watching?" after a run.
     const ended = () => {
         const next = c.info()?.next
+        // Repeat this video: from the start again, no card and no count towards "Still watching?";
+        // a sleep timer for this video's end wins, and Repeat is off for what comes next.
+        if (repeatOn() && !sleepEnd()) {
+            v.currentTime = 0
+            v.play().catch(() => {})
+            return
+        }
         if (sleepEnd()) {
+            if (repeatOn()) (repeatState.of = null, setRepeatOn(false))
             clearSleep()
             return askStill('sleep_end')
         }
-        if (!next) return
+        // Nothing more to play: the end screen offers what to watch next (HX107).
+        if (!next) return setEndShown(true)
         setNextUp(true)
-        if (!autoplay() || nextHidden()) return
+        if (!(autoplay() || c.playAll?.()) || nextHidden()) return
         if (watching.autoplayed >= AUTOPLAY_LIMIT) return askStill('autoplay')
         startCount(5)
     }
-    // Anything the viewer does with the picture stops the countdown.
+    const toggleRepeatVideo = () => {
+        const on = !repeatOn()
+        repeatState.of = on ? itemKey : null
+        setRepeatOn(on)
+        if (on) {
+            // Excludes the A-B repeat, and a card for the next video has nothing to announce.
+            setLoop(null)
+            stopCount()
+            setNextUp(false)
+        }
+        flash(on ? t('player.repeat_video_on') : t('player.repeat_off'))
+    }
+    // Anything the viewer does with the picture stops the countdown, and takes the end screen off.
+    const [endShown, setEndShown] = createSignal(false)
     listen('seeking', stopCount)
     listen('play', stopCount)
+    listen('play', () => setEndShown(false))
+    listen('seeking', () => setEndShown(false))
 
-    // Full screen: the player's own box where the browser has it; the iPhone's video full screen otherwise
-    // (none for movi's canvas, which takes the iPhone's away). The app's player always fills the
-    // screen and opens sideways (ScreenOrientation.DEFAULT), so on a phone the row's button does both:
-    // full screen, then the turn locked sideways for a wide video, where the browser can lock it.
-    type WebkitFull = HTMLVideoElement & { webkitEnterFullscreen?: () => void }
-    const iosFullscreen = () => typeof (v as WebkitFull).webkitEnterFullscreen === 'function'
-    const canFullscreen = () => !!document.fullscreenEnabled || iosFullscreen()
-    const orientation = (screen as Screen & { orientation?: ScreenOrientation & { lock?: (o: string) => Promise<void>; unlock?: () => void } }).orientation
-    const canTurn = () => !!orientation?.lock && !!document.fullscreenEnabled
-    function unlockTurn() {
-        try {
-            orientation?.unlock?.()
-        } catch {}
-    }
-    const toggleFullscreen = async () => {
-        if (document.fullscreenElement) return void document.exitFullscreen().catch(() => {})
-        if (document.fullscreenEnabled && c.root.requestFullscreen) {
-            try {
-                await c.root.requestFullscreen({ navigationUI: 'hide' })
-            } catch {
-                return
-            }
-            // An upright video (or one not measured yet) is left to the phone; a refused lock changes nothing.
-            if (phone() && canTurn() && v.videoWidth > v.videoHeight) await orientation!.lock!('landscape').catch(() => {})
-            return
-        }
-        try {
-            ;(v as WebkitFull).webkitEnterFullscreen?.()
-        } catch {}
-    }
-    // Rotate (the phone's More menu): flips the locked turn, entering full screen first, where the browser can lock it.
-    const rotate = async () => {
-        try {
-            if (!document.fullscreenElement) await c.root.requestFullscreen({ navigationUI: 'hide' })
-            const upright = orientation!.type.startsWith('portrait')
-            await orientation!.lock!(upright ? 'landscape' : 'portrait')
-            flash(upright ? t('player.rotation_landscape') : t('player.rotation_portrait'))
-        } catch {}
-    }
+    const { fullscreen, canFullscreen, canTurn, toggle: toggleFullscreen, rotate } = useFullscreen(c, phone, flash)
 
     const lock = () => {
         setSheet(null)
@@ -738,20 +543,13 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         setLocked(true)
         showUnlock()
     }
-    const [unlockShown, setUnlockShown] = createSignal(false)
-    let unlockTimer = 0
-    const showUnlock = () => {
-        clearTimeout(unlockTimer)
-        setUnlockShown(true)
-        unlockTimer = window.setTimeout(() => setUnlockShown(false), UNLOCK_PILL_MS)
-    }
+    const [unlockShown, pillUp, hideUnlock] = timed<true>(UNLOCK_PILL_MS)
+    const showUnlock = () => pillUp(true)
     const unlock = () => {
-        clearTimeout(unlockTimer)
+        hideUnlock()
         setLocked(false)
-        setUnlockShown(false)
         show()
     }
-    onCleanup(() => clearTimeout(unlockTimer))
 
     // ---- times -------------------------------------------------------------------------------
     const REMAINING = 'tmplayer-remaining'
@@ -773,425 +571,26 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     }
     const [dragTime, setDragTime] = createSignal<number | null>(null)
     // The TV's arrows seek at once: the card shows the new place for a moment after each press.
-    const [peek, setPeek] = createSignal<number | null>(null)
-    let peekTimer = 0
-    const peekAt = (s: number) => {
-        clearTimeout(peekTimer)
-        setPeek(s)
-        peekTimer = window.setTimeout(() => setPeek(null), PEEK_MS)
-    }
-    onCleanup(() => clearTimeout(peekTimer))
+    const [peek, peekAt] = timed<number>(PEEK_MS)
     /** Where the video was when a drag on the bar began: what a slip there is measured from. */
     let dragFrom = -1
     const shownTime = () => dragTime() ?? time()
     const endText = () => (remaining() && duration() ? `-${clock(duration() - shownTime())}` : clock(duration()))
 
-    // ---- the TV's remote (PlayerActivity.dispatchKeyEvent and PlayerControls' D-pad rules) --
-    // Over the bare picture: Left and Right jump ten seconds at once (held, they repeat), OK plays
-    // or pauses (a pause raises the row with the remote on the disc), Up and Down raise the row,
-    // Back leaves. With the row up: the remote is on the bar (Left and Right seek, OK plays or
-    // pauses), Down walks to the buttons, Up back to the bar and the disc, Back puts the row away.
-    // A list or menu keeps the remote inside it; Back closes it. The media keys work throughout.
-    const jumpRemote = (forward: boolean) => {
-        const w = c.root.clientWidth
-        jump(forward ? 'right' : 'left', w * (forward ? 0.85 : 0.15), c.root.clientHeight / 2)
+    /** Go to a time: the prompt, with the keyboard handed back to where it was when it closes. */
+    const askTime = (from: Element | null = document.activeElement) => {
+        opener = from instanceof HTMLElement && from !== document.body ? from : null
+        setSheet('goto')
     }
-    const tvKey = (e: KeyboardEvent): boolean | 'native' => {
-        const key = remoteKey(e)
-        if (!key) return false
-        const active = document.activeElement as HTMLElement | null
-        switch (key) {
-            case 'play':
-                if (v.paused) (togglePlay(), flash(t('player.play')))
-                return true
-            case 'pause':
-            case 'stop':
-                if (!v.paused) v.pause()
-                return true
-            case 'playpause':
-                if (!e.repeat) togglePlay()
-                return true
-            case 'forward':
-            case 'rewind':
-                jumpRemote(key === 'forward')
-                return true
-            case 'next':
-            case 'previous': {
-                const to = key === 'next' ? info()?.next : info()?.previous
-                if (!to) return false
-                go(to)
-                return true
-            }
-        }
-        const arrow = key === 'up' || key === 'down' || key === 'left' || key === 'right'
-        if (c.blocked()) {
-            if (key === 'back') c.close()
-            else if (arrow) walk(c.root.querySelector('.pc-status'), key, active)
-            else return 'native'
-            return true
-        }
-        if (sheet()) {
-            if (key === 'back' || (sheet() === 'details' && key === 'ok')) setSheet(null)
-            else if (key === 'ok') return 'native'
-            else if (arrow && ['episodes', 'timing', 'bookmarks', 'still', 'msone'].includes(sheet()!)) walk(c.root.querySelector('.pc-sheet, .pc-still'), key, active)
-            return true
-        }
-        // The next episode's card holds Left, Right and OK once it has the remote; Back puts it away.
-        if (counting() !== null && key === 'back') return (stopCount(), setNextHidden(true), true)
-        const card = c.root.querySelector<HTMLElement>('.pc-next')
-        if (card && active && card.contains(active)) {
-            if (key === 'back') (stopCount(), setNextHidden(true), focusIt(c.root))
-            else if (key === 'left' || key === 'right') walk(card, key, active)
-            else if (key === 'ok') return 'native'
-            if (key === 'back' || key === 'left' || key === 'right') return true
-        }
-        // A notice over the picture with its own close (no sound, a slow decoder): Up from the
-        // row's top reaches it; Down, Back or closing it puts the remote back there, with the row
-        // up again if it went meanwhile (HX22).
-        const closing = noticeClose()
-        if (closing && active === closing) {
-            if (key === 'ok') closing.click()
-            if (key === 'ok' || key === 'back' || key === 'down') (show(), focusIt(discEl() ?? barEl()))
-            return true
-        }
-        if (!(visible() && !locked())) {
-            const playNow = card?.querySelector<HTMLElement>('button:last-child')
-            if (key === 'left' || key === 'right') playNow ? focusIt(playNow) : jumpRemote(key === 'right')
-            else if (key === 'ok' && skipNow() && !playNow) skipIt()
-            else if (key === 'ok') playNow ? focusIt(playNow) : togglePlay()
-            else if (key === 'up' && backTo() !== null) takeBack()
-            else if (key === 'up' && offer() && c.resumedAt() !== null) (c.startOver(), setOffer(false))
-            else if (key === 'up' || key === 'down') show()
-            else if (key === 'back') c.close()
-            return true
-        }
-        poke()
-        const items = rowItems()
-        const at = active ? items.indexOf(active) : -1
-        const bar = barEl()
-        const disc = discEl()
-        const notice = noticeClose()
-        const top = disc ?? bar
-        if (key === 'back') hide()
-        else if (key === 'ok') {
-            if (inLayer(active) && active !== bar) return 'native'
-            togglePlay()
-        } else if (key === 'left' || key === 'right') {
-            if (at >= 0) focusIt(items[at + (key === 'right' ? 1 : -1)])
-            else if (active === bar) (seekBy(key === 'right' ? 10 : -10), peekAt(v.currentTime))
-            else if (active !== disc) jumpRemote(key === 'right')
-        } else if (key === 'up') {
-            if (at >= 0) focusIt(bar)
-            else if (active === bar && disc) focusIt(disc)
-            else if (active === top && notice) focusIt(notice)
-            else if (active !== disc && active !== bar) focusIt(bar)
-        } else if (key === 'down') {
-            if (at >= 0) return true
-            if (active === disc) focusIt(bar)
-            else if (active === bar) focusIt(items[0])
-            else focusIt(bar)
-        }
-        return true
+    const closeTime = () => {
+        setSheet(null)
+        queueMicrotask(() => focusIt(opener?.isConnected ? opener : c.root))
     }
-
-    // ---- keys (PlayerKeys.actionFor, the parts a browser can do) --------------------------
-    const onKey = (e: KeyboardEvent) => {
-        if (e.defaultPrevented) return
-        const target = e.target as HTMLElement | null
-        if (target && (target.isContentEditable || (target instanceof HTMLInputElement && target.type !== 'range') || target instanceof HTMLTextAreaElement)) return
-        if (tv()) {
-            const handled = tvKey(e)
-            if (handled) {
-                if (handled === true) e.preventDefault()
-                return
-            }
-        }
-        if (c.blocked()) return
-        if (locked()) {
-            if (e.key === 'Enter') unlock()
-            else showUnlock()
-            e.preventDefault()
-            return
-        }
-        // A sheet or menu up: Escape closes it, the rest is its own.
-        if (sheet()) {
-            if (e.key === 'Escape') {
-                setSheet(null)
-                e.preventDefault()
-            }
-            return
-        }
-        const k = e.key
-        const shift = e.shiftKey
-        const command = e.ctrlKey || e.metaKey
-        const plain = !shift && !e.ctrlKey && !e.altKey && !e.metaKey
-        // Not every target is an element: a key sent to the document itself has none.
-        const onSlider = target instanceof Element && target.getAttribute('role') === 'slider'
-        const onButton = target instanceof HTMLButtonElement || onSlider
-        let done = true
-        if (k === 'ArrowLeft' || k === 'ArrowRight') {
-            if (onSlider) return
-            const sign = k === 'ArrowRight' ? 1 : -1
-            // The command key alone steps through chapters, where the file has them (else it is a minute).
-            if (command && !shift && !e.altKey && chapters().length) stepChapter(sign > 0)
-            else {
-                const s = (e.ctrlKey && e.altKey) ? 300 : shift || e.ctrlKey ? 60 : e.altKey ? 10 : 5
-                seekBy(sign * s)
-                flash(`${sign > 0 ? '+' : '-'}${t('player.seek_seconds', { seconds: s })}`, sign > 0 ? 'right' : 'left')
-            }
-        } else if (k === 'ArrowUp' || k === 'ArrowDown') {
-            setVol(v.volume + (k === 'ArrowUp' ? 0.05 : -0.05))
-            flash(`${Math.round(v.volume * 100)}%`)
-        } else if ((k === ' ' || k === 'Enter') && onButton) return
-        else if (command || e.altKey) return
-        else if ((k === ' ' || k === 'k' || k === 'K' || k === 'Enter') && plain) togglePlay()
-        else if (k === 'p' || k === 'P') shift ? go(c.info()?.previous ?? null) : togglePlay()
-        else if ((k === 'n' || k === 'N') && shift) go(c.info()?.next ?? null)
-        else if (k === 'PageDown') go(c.info()?.next ?? null)
-        else if (k === 'PageUp') go(c.info()?.previous ?? null)
-        else if ((k === 'r' || k === 'R') && !shift) pressRepeat()
-        else if ((k === 'b' || k === 'B') && !shift) bookmarkHere()
-        else if ((k === 'g' || k === 'G') && !shift) skipNow() ? skipIt() : (done = false)
-        else if (k === 'G' && shift) stepSize(1)
-        else if (k === 'F' && shift) stepSize(-1)
-        else if (k === 'z' || k === 'Z' || k === 'x' || k === 'X') nudgeDelay(k === 'z' ? -0.1 : 0.1)
-        else if (k === '?') setSheet('shortcuts')
-        else if (k === 'j' || k === 'J') seekBy(-10)
-        else if (k === 'l' || k === 'L') seekBy(10)
-        else if (k === 'm' || k === 'M') v.muted = !v.muted
-        else if ((k === 'f' || k === 'F') && !shift) toggleFullscreen()
-        else if (k === 'c' || k === 'C') cycleSub()
-        else if (k === 'v' || k === 'V') cycleSub(shift)
-        else if (k === 'a' || k === 'A') cycleAudio(shift)
-        else if ((k === 'w' || k === 'W') && !shift) cycleShape()
-        else if (k === ']' || k === '=' || k === '+' || k === '>') stepSpeed(true)
-        else if (k === '[' || k === '-' || k === '<') stepSpeed(false)
-        else if (k === ',' && v.paused) seekBy(-1 / 30)
-        else if (k === '.' && v.paused) seekBy(1 / 30)
-        else if (k === 'Home') seekTo(0)
-        else if (k === 'End') seekTo(duration())
-        else if (/^[0-9]$/.test(k) && !shift) seekTo((duration() * Number(k)) / 10)
-        else if (k === 'i' || k === 'I') setSheet('details')
-        else if (k === 'Backspace' && shift) takeBack()
-        else if (k === 'Backspace') {
-            if (Math.abs(v.playbackRate - 1) > 0.001) setSpeed(1)
-            else c.close()
-        } else if (k === 'Escape') {
-            if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
-            else c.close()
-        } else done = false
-        if (done) {
-            e.preventDefault()
-            if (!['ArrowUp', 'ArrowDown', 'm', 'M'].includes(k)) show()
-        }
-    }
-    onMount(() => document.addEventListener('keydown', onKey))
-    onCleanup(() => document.removeEventListener('keydown', onKey))
-
-    // ---- the picture: taps, clicks and the phone's gestures ---------------------------------
-    const [hold, setHold] = createSignal(false)
-    const [ripple, setRipple] = createSignal<{ side: 'left' | 'right'; total: number; x: number; y: number; n: number } | null>(null)
-    const [level, setLevel] = createSignal<{ side: 'left' | 'right'; value: number; brightness: boolean } | null>(null)
-    const [scrub, setScrub] = createSignal<{ from: number; to: number; rate?: number } | null>(null)
-    const [brightness, setBrightness] = createSignal(1)
-    createEffect(() => (v.style.filter = brightness() < 0.999 ? `brightness(${brightness()})` : ''))
-
-    let down: { x: number; y: number; at: number; id: number; time: number; vol: number; bright: number } | null = null
-    /** Fingers on the picture (the phone's pinch steps the picture shape, once per pinch). */
-    const touches = new Map<number, { x: number; y: number }>()
-    let pinch: { dist: number; done: boolean } | null = null
-    const spread = () => {
-        const [a, b] = [...touches.values()]
-        return Math.hypot(a.x - b.x, a.y - b.y)
-    }
-    /** The sideways scrub, slowed to a half and a quarter as the finger leaves its line (FineScrub.Tracker). */
-    let fineScrub = { x: 0, last: 0 }
-    let mode: 'tap' | 'hold' | 'scrub' | 'level' = 'tap'
-    let holdTimer = 0
-    let heldRate = 1
-    let lastTap = { at: 0, zone: '' as 'left' | 'right' | 'centre' | '', x: 0 }
-    let tapTimer = 0
-    let runUntil = 0
-    let rippleTimer = 0
-    let levelTimer = 0
-    let scrubTimer = 0
-    const zoneOf = (x: number): 'left' | 'right' | 'centre' => {
-        const w = c.root.clientWidth
-        return x < w * SIDE ? 'left' : x > w * (1 - SIDE) ? 'right' : 'centre'
-    }
-    const local = (e: PointerEvent) => {
-        const r = c.root.getBoundingClientRect()
-        return { x: e.clientX - r.left, y: e.clientY - r.top }
-    }
-    const jump = (side: 'left' | 'right', x: number, y: number) => {
-        seekBy(side === 'left' ? -10 : 10)
-        const prev = ripple()
-        const total = prev && prev.side === side ? prev.total + 10 : 10
-        setRipple({ side, total, x, y, n: (prev?.n ?? 0) + 1 })
-        runUntil = performance.now() + RUN_MS
-        clearTimeout(rippleTimer)
-        rippleTimer = window.setTimeout(() => setRipple(null), RUN_MS + 300)
-    }
-    /** The desktop's wheel over the picture: volume, or with Shift ten seconds a notch. */
-    const onWheel = (e: WheelEvent) => {
-        if (phone() || tv() || locked() || c.blocked() || sheet() || !e.deltaY) return
-        e.preventDefault()
-        if (e.shiftKey) {
-            seekBy(e.deltaY < 0 ? 10 : -10)
-            flash(`${e.deltaY < 0 ? '+' : '-'}${t('player.seek_seconds', { seconds: 10 })}`, e.deltaY < 0 ? 'right' : 'left')
-        } else {
-            setVol(v.volume + (e.deltaY < 0 ? 0.05 : -0.05))
-            flash(`${Math.round(v.volume * 100)}%`)
-        }
-    }
-    const onDown = (e: PointerEvent) => {
-        if (locked() || e.button > 0) return
-        if (phone() && e.pointerType === 'touch') {
-            touches.set(e.pointerId, { x: e.clientX, y: e.clientY })
-            if (touches.size === 2) {
-                clearTimeout(holdTimer)
-                clearTimeout(tapTimer)
-                if (mode === 'hold') (v.playbackRate = heldRate, setHold(false))
-                mode = 'tap'
-                down = null
-                pinch = { dist: spread(), done: false }
-                return
-            }
-            if (touches.size > 2 || pinch) return
-        }
-        const p = local(e)
-        down = { ...p, at: performance.now(), id: e.pointerId, time: v.currentTime, vol: v.volume, bright: brightness() }
-        mode = 'tap'
-        clearTimeout(holdTimer)
-        if (!v.paused) {
-            holdTimer = window.setTimeout(() => {
-                if (!down || mode !== 'tap') return
-                mode = 'hold'
-                heldRate = v.playbackRate
-                v.playbackRate = 2
-                setHold(true)
-            }, e.pointerType === 'mouse' ? 500 : HOLD_MS)
-        }
-    }
-    const onMove = (e: PointerEvent) => {
-        if (pinch) {
-            if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY })
-            if (!pinch.done && touches.size === 2) {
-                const ratio = spread() / pinch.dist
-                if (ratio > 1.15 || ratio < 0.85) (pinch.done = true, stepShape(ratio > 1 ? 1 : -1))
-            }
-            return
-        }
-        if (variant() !== 'phone' && e.pointerType === 'mouse') {
-            show()
-            return
-        }
-        if (!down || e.pointerId !== down.id || mode === 'hold') return
-        const p = local(e)
-        const dx = p.x - down.x
-        const dy = p.y - down.y
-        if (mode === 'tap' && Math.hypot(dx, dy) > SLOP) {
-            clearTimeout(holdTimer)
-            ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
-            if (Math.abs(dx) > Math.abs(dy)) (mode = 'scrub', (fineScrub = { x: down.x, last: down.x }))
-            else mode = 'level'
-        }
-        const w = c.root.clientWidth
-        const h = c.root.clientHeight
-        if (mode === 'scrub' && duration()) {
-            // A full width's drag covers a ninetieth of an hour-long film per pixel, as the app's scrub reads.
-            const rate = fineRate(dy)
-            fineScrub.x += (p.x - fineScrub.last) * rate
-            fineScrub.last = p.x
-            const to = Math.max(0, Math.min(duration(), down.time + ((fineScrub.x - down.x) / w) * Math.min(duration(), 600)))
-            setScrub({ from: down.time, to, rate })
-            clearTimeout(scrubTimer)
-        } else if (mode === 'level') {
-            const left = down.x < w / 2
-            const change = -dy / (h * 0.8)
-            if (left) {
-                const b = Math.max(0.15, Math.min(1, down.bright + change))
-                setBrightness(b)
-                setLevel({ side: 'left', value: (b - 0.15) / 0.85, brightness: true })
-            } else if (!FIXED_VOLUME) {
-                setVol(down.vol + change)
-                setLevel({ side: 'right', value: v.volume, brightness: false })
-            }
-            clearTimeout(levelTimer)
-        }
-    }
-    const onUp = (e: PointerEvent) => {
-        touches.delete(e.pointerId)
-        if (pinch) {
-            if (!touches.size) pinch = null
-            return
-        }
-        clearTimeout(holdTimer)
-        if (!down || e.pointerId !== down.id) return
-        const start = down
-        down = null
-        if (mode === 'hold') {
-            v.playbackRate = heldRate
-            setHold(false)
-            return
-        }
-        if (mode === 'scrub') {
-            const s = scrub()
-            if (s) seekTo(s.to, start.time)
-            scrubTimer = window.setTimeout(() => setScrub(null), 400)
-            return
-        }
-        if (mode === 'level') {
-            levelTimer = window.setTimeout(() => setLevel(null), 1000)
-            return
-        }
-        const zone = zoneOf(start.x)
-        const now = performance.now()
-        if (e.pointerType === 'mouse') {
-            // Desktop: a click plays or pauses, a double click goes full screen.
-            if (now - lastTap.at < DOUBLE_MS) {
-                clearTimeout(tapTimer)
-                lastTap.at = 0
-                toggleFullscreen()
-                return
-            }
-            lastTap = { at: now, zone, x: start.x }
-            tapTimer = window.setTimeout(() => (plain() ? toggle() : togglePlay()), DOUBLE_MS)
-            return
-        }
-        // Touch: a side tap during a run adds a jump; a double tap on a side jumps, in the middle plays or pauses.
-        if (zone !== 'centre' && now < runUntil && ripple()?.side === zone) {
-            clearTimeout(tapTimer)
-            jump(zone, start.x, start.y)
-            return
-        }
-        if (now - lastTap.at < DOUBLE_MS && lastTap.zone === zone) {
-            clearTimeout(tapTimer)
-            lastTap.at = 0
-            if (zone === 'centre') togglePlay()
-            else jump(zone, start.x, start.y)
-            return
-        }
-        lastTap = { at: now, zone, x: start.x }
-        tapTimer = window.setTimeout(toggle, DOUBLE_MS)
-    }
-    const onCancel = (e: PointerEvent) => {
-        touches.delete(e.pointerId)
-        if (pinch) {
-            if (!touches.size) pinch = null
-            return
-        }
-        clearTimeout(holdTimer)
-        if (mode === 'hold') {
-            v.playbackRate = heldRate
-            setHold(false)
-        }
-        down = null
-    }
-    onCleanup(() => [holdTimer, tapTimer, rippleTimer, levelTimer, scrubTimer].forEach(clearTimeout))
+    const gestures = useGestures({ c, pic, tv, phone, plain, locked, sheet, duration, flash, seekBy, seekTo, setVol, togglePlay, toggleFullscreen, toggle, show })
+    showRipple = gestures.rippleFor
+    const { hold, ripple, level, scrub, jumpRemote, onGesture, onGestureEnd, onDown, onMove, onUp, onCancel, onWheel } = gestures
 
     // ---- what the row offers ---------------------------------------------------------------
-    const info = () => c.info()
     const prevCode = () => info()?.previousCode ?? info()?.previous?.title ?? ''
     const nextCode = () => info()?.nextCode ?? info()?.next?.title ?? ''
     const hasEpisodes = () => (info()?.seasons.length ?? 0) > 0
@@ -1213,7 +612,7 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
     const [nextHidden, setNextHidden] = createSignal(false)
     listen('timeupdate', () => {
         const d = v.duration
-        setNextUp(!!info()?.next && isFinite(d) && d > 60 && d - v.currentTime <= 30)
+        setNextUp(!repeatOn() && !!info()?.next && isFinite(d) && d > 60 && d - v.currentTime <= 30)
     })
     listen('ended', ended)
     createEffect(on(() => info()?.next?.key, () => setNextHidden(false), { defer: true }))
@@ -1245,6 +644,10 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         </Show>
     )
     const [anchor, setAnchor] = createSignal<DOMRect | null>(null)
+    /** A picker list beside its button (the desktop and the TV) or in the phone's sheet, closing back into the controls. */
+    const Pick = (p: { title: string; note?: string; phone?: boolean; panel: boolean; onBack?: () => void; children: JSX.Element }) => (
+        <Picker title={p.title} note={p.note} phone={p.phone ?? phone()} panel={p.panel} anchor={anchor()} root={c.root} onClose={() => setSheet(null)} onBack={p.onBack}>{p.children}</Picker>
+    )
 
     const Btn = (p: { icon: IconData; label: string; onClick: (e: MouseEvent) => void; class?: string; size?: number; tipBelow?: boolean; shot?: string; pressed?: boolean }) => (
         <button
@@ -1261,6 +664,12 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         </button>
     )
 
+    useKeys({
+        c, tv, sheet, setSheet, visible, locked, counting, skipNow, backTo, offer, setOffer, barEl, discEl, noticeClose, rowItems, inLayer, focusIt, show, hide, poke, unlock, showUnlock,
+        flash, togglePlay, seekBy, seekTo, peekAt, jumpRemote, stepRemote, releaseStep: () => stepper.release(), frameLength, stopCount, setNextHidden, go, skipIt, takeBack, stepChapter, setVol, stepSpeed, setSpeed, cycleSub, cycleAudio, nudgeDelay, stepSize,
+        toggleFullscreen, cycleShape, turn, duration, pickTurn, zoomBy, resetZoom, screenshot, pressRepeat, bookmarkHere, askTime, pipSupported, togglePip,
+    })
+
     return (
         <div
             class="pc"
@@ -1270,6 +679,11 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
         >
             <div
                 class="pc-picture"
+                ref={(el) => {
+                    el.addEventListener('gesturestart', onGesture)
+                    el.addEventListener('gesturechange', onGesture)
+                    el.addEventListener('gestureend', onGestureEnd)
+                }}
                 onPointerDown={onDown}
                 onPointerMove={onMove}
                 onPointerUp={onUp}
@@ -1286,12 +700,13 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                 }}
             />
 
-            <div class="pc-layer" aria-hidden={!visible() || undefined}>
+            {/* Tab into a row that has gone brings it back, so the ring is never on a control nobody sees. */}
+            <div class="pc-layer" aria-hidden={!visible() || undefined} inert={!tv() && sheet() !== null} on:focusin={() => !tv() && !visible() && show()}>
                 <div class="pc-tint" />
                 <div class="pc-scrim top" />
                 <div class="pc-scrim bottom" />
 
-                <div class="pc-top" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
+                <div class="pc-top" {...resting}>
                     <Btn icon={ArrowLeft02Icon} label={plain() ? t('common.back') : t('player.back_hint')} onClick={() => c.close()} tipBelow />
                     <div class="pc-titles">
                         <div class="pc-title">{info()?.title ?? c.item.title}</div>
@@ -1304,7 +719,7 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                     <span class="pc-chipline loading" role="status">{t('player.cached_chip', { percent: `${Math.round(c.loaded()! * 100)}%` })}</span>
                 </Show>
 
-                <div class="pc-center" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
+                <div class="pc-center" {...resting}>
                     <div class="pc-step" classList={{ gone: !info()?.previous }}>
                         <Show when={phone()}><span class="pc-caption-space" /></Show>
                         <Btn
@@ -1347,7 +762,7 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                     <div class="pc-clock" aria-hidden="true">{wall()}</div>
                 </Show>
 
-                <div class="pc-bottom" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
+                <div class="pc-bottom" {...resting}>
                     <Show when={tv()}>
                         <div class="pc-cluster-title">{info()?.title ?? c.item.title}</div>
                         <Show when={subtitleLine(info(), c.item)}>{(line) => <div class="pc-cluster-sub">{line()}</div>}</Show>
@@ -1363,8 +778,9 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                         duration={duration}
                         buffered={buffered}
                         frames={c.frames}
-                        grabber={() => (tv() ? null : c.grabber())}
-                        item={c.item}
+                        ring={() => (tv() ? null : c.ring())}
+                        framesComing={c.framesComing}
+                        pictures={() => settings().previewPictures && !blurredNow(c.item)}
                         peek={peek}
                         tv={tv()}
                         dragTime={dragTime}
@@ -1380,6 +796,7 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                             seekTo(s, dragFrom >= 0 ? dragFrom : undefined)
                             dragFrom = -1
                         }}
+                        onStep={stepRemote}
                         phone={phone()}
                     />
                     <div class="pc-row">
@@ -1452,9 +869,32 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
 
             {/* What a gesture or a key puts on the picture while it happens (PlayerFeedback). */}
             <Show when={hold()}>
-                <div class="pc-note hold" role="status">{speedLabel(2)}</div>
+                {(speed) => (
+                    <>
+                        <div class="pc-note hold" role="status">{speedLabel(speed())}</div>
+                        {/* The rail a held finger slides along (HX105): fastest at the top, the step it plays at lit. */}
+                        <div class="pc-rail" aria-hidden="true">
+                            <For each={[...RAIL_SPEEDS].reverse()}>{(step) => <span classList={{ on: step === speed() }}>{speedLabel(step)}</span>}</For>
+                        </div>
+                    </>
+                )}
             </Show>
-            <Show when={note()}>{(n) => <div class={`pc-note ${n().side}`} role="status">{n().text}</div>}</Show>
+            <Show when={note()}>{(n) => <div class={`pc-note ${n().side}`} role={n().quiet ? undefined : 'status'} aria-hidden={n().quiet ? 'true' : undefined}>{n().text}</div>}</Show>
+            {/* Where a held seek key has got to, said to a screen reader at most every 800 ms (seekStepper.ANNOUNCE_MS). */}
+            <div class="visually-hidden" role="status" aria-live="polite">{said()}</div>
+            {/* The volume above 100 per cent: one short line under the centre note, with a warning icon in the yellow. Always mounted, so a screen reader announces its text when it fills. Never a dialog, never takes a click. */}
+            <div class="pc-volwarn" role="status" aria-live="polite" hidden={!boost.warning()}>
+                <Show when={boost.warning()}>
+                    <Icon icon={Alert02Icon} size={18} />
+                    <span>{boost.warning()}</span>
+                </Show>
+            </div>
+            {/* The zoom's figure (PlayerFeedback's zoom chip): up while the picture moves and a moment after; a tap puts it back at 100 per cent. */}
+            <Show when={zoomChip() && !locked() && !c.blocked() && !sheet()}>
+                <button type="button" class="pc-zoom-chip" data-shot="zoom" aria-live="polite" aria-label={`${zoomText()}. ${t('player.reset_zoom')}`} onClick={() => resetZoom()}>
+                    {zoomText()}
+                </button>
+            </Show>
             <Show when={loop()}>
                 {(l) => (
                     <button type="button" class="pc-chipline loop" onClick={() => (setLoop(null), flash(t('player.repeat_off')))} aria-label={t('player.loop_clear')}>
@@ -1522,6 +962,19 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                 </div>
             </Show>
 
+            <Show when={endShown() && !c.blocked()}>
+                <EndScreen
+                    item={c.item}
+                    info={info()}
+                    onReplay={() => {
+                        setEndShown(false)
+                        v.currentTime = 0
+                        v.play().catch(() => {})
+                    }}
+                    onBack={c.close}
+                />
+            </Show>
+
             <Show when={nextUp() && !nextHidden() && info()?.next && !c.blocked()}>
                 <div class="pc-next" role="group" aria-label={t('player.next_episode')}>
                     <p>{t('player.next_up', { title: nextCode() })}</p>
@@ -1541,6 +994,7 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
             </Show>
 
             {props.children}
+            <SubmakerJobLine jobs={jobs} />
 
             <Switch>
                 <Match when={sheet() === 'more'}>
@@ -1569,7 +1023,27 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                         </Show>
                         <Entry text={t('player.playback_options')} trailing={sleepAt() !== null || sleepEnd() ? sleepSummary() : undefined} onClick={() => setSheet('options')} />
                         <Entry text={t('player.picture_shape')} trailing={shapeName(shape())} onClick={() => setSheet('shape')} />
+                        <Entry text={t('player.rotate_picture')} trailing={turn() ? t('player.rotate_picture_degrees', { degrees: turn() }) : undefined} onClick={() => setSheet('rotate')} />
+                        {/* On an iPhone the entry stays and says why it does nothing there. */}
+                        <Show when={boost.ok || boost.ios}>
+                            <Entry text={t('player.volume_boost')} trailing={boost.level() > 1 ? t('player.volume_boost_level', { percent: Math.round(boost.level() * 100) }) : undefined} above={aboveLimit(boost.level() * 100)} onClick={() => setSheet('boost')} />
+                            <Show when={boost.ok}>
+                                <Entry text={t('settings.volume_warning')} trailing={boost.warnOn() ? t('common.on') : t('common.off')} onClick={boost.toggleWarn} />
+                            </Show>
+                        </Show>
+                        {/* The apps' Night mode and Even out volume, in the same Web Audio graph as the boost (boost.ts). */}
+                        <Show when={boost.extras()}>
+                            <Entry text={t('player.night_mode')} trailing={boost.night() ? t('common.on') : t('common.off')} onClick={boost.toggleNight} />
+                            <Entry text={t('player.even_volume')} trailing={boost.even() ? t('common.on') : t('common.off')} onClick={boost.toggleEven} />
+                        </Show>
+                        {/* PhoneMenuEntry.ResetZoom: the pinch's undo without a gesture, so a screen reader reaches it too. */}
+                        <Show when={zoomed(zoom())}>
+                            <Entry text={t('player.reset_zoom')} trailing={`${percent(zoom())}%`} onClick={() => (setSheet(null), resetZoom())} />
+                        </Show>
                         <Entry text={t('player.subtitle_style_and_timing')} onClick={() => setSheet('timing')} />
+                        <Show when={link.offered()}>
+                            <Entry text={t('player.copy_link_at_time')} onClick={link.copyAtTime} />
+                        </Show>
                         <Entry text={t('player.load_subtitle_file')} onClick={() => (setSheet(null), c.loadSubtitleFile())} />
                         <hr />
                         <Entry icon={CheckmarkCircle02Icon} text={c.watched() ? t('player.mark_unwatched') : t('player.mark_watched')} onClick={() => (setSheet(null), toggleWatched())} />
@@ -1586,21 +1060,52 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                     <MorePage title={t('player.playback_options')} back="more">
                         <Entry icon={Moon02Icon} text={t('player.sleep_timer')} trailing={sleepSummary()} onClick={() => setSheet('sleep')} />
                         <Entry icon={RepeatIcon} text={repeatText()} trailing={plain() ? undefined : 'R'} onClick={() => (setSheet(null), pressRepeat())} />
+                        {/* Switches: the page stays up with the new value, as the volume lines do in the apps. */}
+                        <Entry icon={RepeatIcon} text={t('player.repeat_video')} trailing={repeatOn() ? t('common.on') : t('common.off')} onClick={toggleRepeatVideo} />
+                        <Entry text={t('settings.keep_repeat')} trailing={keepRepeat() ? t('common.on') : t('common.off')} onClick={() => changeKeepRepeat(!keepRepeat())} />
+                        <Entry text={t('settings.play_chat_order')} trailing={chatOrder() ? t('common.on') : t('common.off')} onClick={() => changeChatOrder(!chatOrder())} />
+                        {/* The chapters as a page (WP-26), from two marks; the steps stay beside it. */}
+                        <Show when={chapterListable(chapters(), duration())}>
+                            <Entry text={t('player.chapters')} trailing={chapterTextAt(v.currentTime) ?? undefined} onClick={() => setSheet('chapters')} />
+                        </Show>
                         <Show when={chapters().length}>
-                            <Entry text={t('player.chapter_next')} trailing={plain() ? undefined : `${t(/Mac/.test(navigator.platform) ? 'keys.cmd' : 'keys.ctrl')}+Right`} onClick={() => (setSheet(null), stepChapter(true))} />
-                            <Entry text={t('player.chapter_previous')} trailing={plain() ? undefined : `${t(/Mac/.test(navigator.platform) ? 'keys.cmd' : 'keys.ctrl')}+Left`} onClick={() => (setSheet(null), stepChapter(false))} />
+                            <Entry text={t('player.chapter_next')} trailing={plain() ? undefined : `${t(MAC ? 'keys.cmd' : 'keys.ctrl')}+Right`} onClick={() => (setSheet(null), stepChapter(true))} />
+                            <Entry text={t('player.chapter_previous')} trailing={plain() ? undefined : `${t(MAC ? 'keys.cmd' : 'keys.ctrl')}+Left`} onClick={() => (setSheet(null), stepChapter(false))} />
+                        </Show>
+                        {/* Typing a time on a TV's remote is no quicker than the bar's arrows. */}
+                        <Show when={!tv()}>
+                            <Entry
+                                text={t('player.go_to_time')}
+                                trailing={plain() ? undefined : `${t(MAC ? 'keys.cmd' : 'keys.ctrl')}+G`}
+                                onClick={() => askTime(c.root.querySelector('[data-shot="more"]'))}
+                            />
                         </Show>
                     </MorePage>
                 </Match>
                 <Match when={sheet() === 'sleep'}>
-                    <Picker title={t('player.sleep_timer')} phone={phone()} panel anchor={anchor()} root={c.root} onClose={() => setSheet(null)} onBack={() => setSheet('options')}>
+                    <Pick title={t('player.sleep_timer')} panel onBack={() => setSheet('options')}>
                         <Show when={sleepAt() !== null || sleepEnd()}>
                             <Choice icon={Cancel01Icon} text={t('player.sleep_turn_off')} phone={phone()} onClick={() => (setSleep(null), setSheet(null))} />
                         </Show>
                         <For each={SLEEP_CHOICES}>
                             {(m) => <Choice text={sleepLabel(m)} on={sleepPick() === m && (sleepAt() !== null || sleepEnd())} phone={phone()} onClick={() => (setSleep(m), setSheet(null))} />}
                         </For>
-                    </Picker>
+                    </Pick>
+                </Match>
+                <Match when={sheet() === 'chapters'}>
+                    <Pick title={t('player.chapters')} panel onBack={() => setSheet('options')}>
+                        <For each={chapterRows(chapters(), v.currentTime, (number) => t('player.chapter_untitled', { number }), duration())}>
+                            {(row) => (
+                                <Choice
+                                    text={row.title}
+                                    detail={`\u2066${clock(row.start)}\u2069`}
+                                    on={row.current}
+                                    phone={phone()}
+                                    onClick={() => (setSheet(null), seekTo(row.start), flash(chapterTextAt(row.start) ?? row.title))}
+                                />
+                            )}
+                        </For>
+                    </Pick>
                 </Match>
                 <Match when={sheet() === 'bookmarks'}>
                     <BookmarksSheet
@@ -1616,33 +1121,62 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                 <Match when={sheet() === 'timing'}>
                     <TimingSheet delay={subDelay} onDelay={setDelay} look={look} onLook={changeLook} onClose={() => setSheet(null)} />
                 </Match>
+                <Match when={sheet() === 'link'}>
+                    <LinkSheet link={link.shown()} onClose={() => setSheet(null)} />
+                </Match>
                 <Match when={sheet() === 'shortcuts'}>
-                    <ShortcutsSheet mac={/Mac/.test(navigator.platform)} onClose={() => setSheet(null)} />
+                    <ShortcutsSheet mac={MAC} onClose={() => setSheet(null)} />
+                </Match>
+                <Match when={sheet() === 'goto'}>
+                    <TimePrompt
+                        position={v.currentTime}
+                        duration={duration()}
+                        clock={clock}
+                        onClose={closeTime}
+                        onGo={(s) => {
+                            closeTime()
+                            seekTo(s)
+                            flash(clock(s))
+                        }}
+                    />
                 </Match>
                 <Match when={sheet() === 'still'}>
-                    <div class="pc-sheet-scrim still">
-                        <div class="pc-still" role="alertdialog" aria-label={t('player.still_watching')} ref={(el) => queueMicrotask(() => el.querySelector<HTMLElement>('.primary')?.focus({ preventScroll: true }))}>
-                            <h2>{t('player.still_watching')}</h2>
-                            <p>
-                                {stillWhy() === 'idle'
-                                    ? t('player.still_watching_idle')
-                                    : stillWhy() === 'autoplay'
-                                      ? t('player.still_watching_autoplay', { count: AUTOPLAY_LIMIT })
-                                      : stillWhy() === 'sleep'
-                                        ? t('player.still_watching_sleep')
-                                        : t('player.still_watching_sleep_end')}
-                            </p>
-                            <p class="muted">{t('player.still_watching_paused')}</p>
-                            <div class="pc-still-actions">
-                                <button type="button" class="pc-sheet-button" onClick={() => c.close()}>{t('player.go_back')}</button>
-                                <button type="button" class="pc-sheet-button primary" onClick={keepWatching}>{t('player.keep_watching')}</button>
-                            </div>
-                        </div>
-                    </div>
+                    <StillSheet why={stillWhy()} onBack={() => c.close()} onKeep={keepWatching} />
+                </Match>
+                <Match when={sheet() === 'rotate'}>
+                    {/* The picture beside it is the answer, as for the shapes: the panel stays open. */}
+                    <Pick title={t('player.rotate_picture')} note={t('player.rotate_picture_note')} panel onBack={() => setSheet('more')}>
+                        <For each={TURNS}>
+                            {(deg) => (
+                                <Choice
+                                    text={deg === 0 ? t('player.rotate_picture_none') : deg === 90 ? t('player.rotate_picture_right') : deg === 180 ? t('player.rotate_picture_half') : t('player.rotate_picture_left')}
+                                    detail={deg ? t('player.rotate_picture_degrees', { degrees: deg }) : undefined}
+                                    on={turn() === deg}
+                                    phone={phone()}
+                                    onClick={() => (pickTurn(deg), phone() && setSheet(null))}
+                                />
+                            )}
+                        </For>
+                    </Pick>
+                </Match>
+                <Match when={sheet() === 'boost'}>
+                    <Pick title={t('player.volume_boost')} note={boost.ok ? t('player.volume_boost_note') : t('web.volume_boost_not_here')} panel onBack={() => setSheet('more')}>
+                        <For each={boost.ok ? BOOSTS : []}>
+                            {(level) => (
+                                <Choice
+                                    text={level === 1 ? t('player.volume_boost_off') : t('player.volume_boost_level', { percent: Math.round(level * 100) })}
+                                    on={Math.abs(boost.level() - level) < 0.001}
+                                    above={aboveLimit(level * 100)}
+                                    phone={phone()}
+                                    onClick={() => (boost.pick(level), phone() && setSheet(null))}
+                                />
+                            )}
+                        </For>
+                    </Pick>
                 </Match>
                 <Match when={sheet() === 'shape'}>
                     {/* In the panel a pick leaves it open: the picture beside it is the answer. */}
-                    <Picker title={t('player.picture_shape')} phone={phone()} panel anchor={anchor()} root={c.root} onClose={() => setSheet(null)} onBack={() => setSheet('more')}>
+                    <Pick title={t('player.picture_shape')} panel onBack={() => setSheet('more')}>
                         <For each={SHAPES}>
                             {(s) => (
                                 <>
@@ -1651,24 +1185,53 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                                 </>
                             )}
                         </For>
-                    </Picker>
+                    </Pick>
                 </Match>
                 <Match when={sheet() === 'subtitles'}>
-                    <Picker title={t('tracks.subtitles')} phone={phone()} panel={inPanel()} anchor={anchor()} root={c.root} onClose={() => setSheet(null)} onBack={panelBack('more')}>
+                    <Pick title={t('tracks.subtitles')} panel={inPanel()} onBack={panelBack('more')}>
                         <Choice text={t('common.off')} on={!subOn()} phone={phone()} onClick={() => (pickSub(null), setSheet(null))} />
                         <For each={subs()}>{(tt, i) => <Choice text={subLabel(tt, i())} on={subOn() === tt} phone={phone()} onClick={() => (pickSub(tt), setSheet(null))} />}</For>
                         <Show when={!phone()}><hr /></Show>
+                        <Show when={chatSubs().length}>
+                            <Choice icon={Add01Icon} text={t('tracks.in_chat')} detail={t('tracks.in_chat_detail')} phone={phone()} onClick={() => (setChatNote(''), setSheet('chatsubs'))} />
+                        </Show>
                         <Choice icon={Add01Icon} text={t('player.load_subtitle_file')} phone={phone()} onClick={() => (setSheet(null), c.loadSubtitleFile())} />
                         <Show when={msoneOn()}>
-                            <Choice icon={TranslateIcon} text={t('msone.search')} detail={t('msone.search_detail')} phone={phone()} onClick={() => setSheet('msone')} />
+                            <Choice icon={TranslateIcon} service="msone" text={t('msone.search')} detail={t('msone.search_detail')} phone={phone()} onClick={() => setSheet('msone')} />
                         </Show>
-                    </Picker>
+                        <Show when={submakerSet()}>
+                            <Choice icon={TranslateIcon} service="submaker" text={t('submaker.search')} detail={t('submaker.search_detail')} phone={phone()} onClick={() => setSheet('submaker')} />
+                        </Show>
+                    </Pick>
+                </Match>
+                <Match when={sheet() === 'chatsubs'}>
+                    <Pick title={t('tracks.in_chat')} note={chatNote() || t('tracks.in_chat_detail')} panel={inPanel()} onBack={() => setSheet('subtitles')}>
+                        <For each={chatSubs()}>
+                            {(sub) => <Choice text={sub.name} detail={chatDetail(sub, chatBusy() === sub.key)} phone={phone()} disabled={chatBusy() !== null && chatBusy() !== sub.key} onClick={() => void pickChat(sub)} />}
+                        </For>
+                    </Pick>
                 </Match>
                 <Match when={sheet() === 'msone'}>
-                    <MsoneSheet target={msoneTarget(c.item, info())} onLoad={c.addSubtitle} onPickFile={() => (setSheet(null), c.loadSubtitleFile())} onClose={() => setSheet(null)} />
+                    <MsoneSheet target={msoneTarget(c.item, info())} onLoad={async (file, as, hit) => (await layOnline(file, as), subpick.picked(c.item, hit, file))} onPickFile={() => (setSheet(null), c.loadSubtitleFile())} onClose={() => setSheet(null)} />
+                </Match>
+                <Match when={sheet() === 'submaker' && submakerBase()}>
+                    {(base) => (
+                        <SubmakerSheet
+                            base={base()}
+                            resolve={submakerTarget}
+                            jobs={jobs}
+                            onLoad={async (file, as) => (await layMaker(file, as), subpick.choseOther(c.item))}
+                            phone={phone()}
+                            panel={inPanel()}
+                            anchor={anchor()}
+                            root={c.root}
+                            onClose={() => setSheet(null)}
+                            onBack={panelBack('subtitles')}
+                        />
+                    )}
                 </Match>
                 <Match when={sheet() === 'audio'}>
-                    <Picker title={t('player.audio')} phone={phone()} panel={inPanel()} anchor={anchor()} root={c.root} onClose={() => setSheet(null)} onBack={panelBack('more')}>
+                    <Pick title={t('player.audio')} panel={inPanel()} onBack={panelBack('more')}>
                         <Show when={c.audios().length} fallback={<Choice text={t('player.no_audio_tracks')} phone={phone()} onClick={() => setSheet(null)} />}>
                             <For each={c.audios()}>
                                 {(tr, i) => (
@@ -1682,48 +1245,38 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
                                 )}
                             </For>
                         </Show>
-                    </Picker>
+                    </Pick>
                 </Match>
                 <Match when={sheet() === 'speed'}>
                     <Show
                         when={phone()}
                         fallback={
-                            <Picker title={t('player.playback_speed')} phone={false} panel={inPanel()} anchor={anchor()} root={c.root} onClose={() => setSheet(null)} onBack={panelBack('more')}>
+                            <Pick title={t('player.playback_speed')} phone={false} panel={inPanel()} onBack={panelBack('more')}>
                                 <For each={SPEEDS}>{(s) => <Choice text={speedLabel(s)} on={Math.abs(rate() - s) < 0.001} phone={false} onClick={() => (setSpeed(s), setSheet(null))} />}</For>
-                            </Picker>
+                            </Pick>
                         }
                     >
                         <SpeedSheet rate={rate} landscape={width() > c.root.clientHeight} onPick={(s) => (setSpeed(s), setSheet(null))} onFine={setSpeed} onClose={() => setSheet(null)} />
                     </Show>
                 </Match>
                 <Match when={sheet() === 'copies'}>
-                    <Picker title={t('player.copies')} note={t('player.copies_note')} phone={phone()} panel={inPanel()} anchor={anchor()} root={c.root} onClose={() => setSheet(null)} onBack={panelBack('more')}>
+                    <Pick title={t('player.copies')} note={t('player.copies_note')} panel={inPanel()} onBack={panelBack('more')}>
                         <For each={[{ key: c.item.key, height: 0 }, ...c.copies]}>
                             {(copy) => <Choice text={c.qualityLabel(copy.height)} on={c.sourceKey() === copy.key} phone={phone()} onClick={() => (c.pickQuality(copy.key), setSheet(null))} />}
                         </For>
-                    </Picker>
+                    </Pick>
                 </Match>
                 <Match when={sheet() === 'episodes'}>
                     <EpisodesPanel info={info()!} current={c.item} phone={phone()} autoplay={autoplay()} onAutoplay={changeAutoplay} onPlay={(item) => (setSheet(null), go(item))} onClose={() => setSheet(null)} />
                 </Match>
                 <Match when={sheet() === 'details'}>
-                    <div class="pc-details" role="dialog" aria-label={t('player.playback_details')}>
-                        <div class="pc-details-head">
-                            <strong>{t('player.playback_details')}</strong>
-                            <button type="button" class="pc-btn" aria-label={t('common.close')} onClick={() => setSheet(null)}>
-                                <Icon icon={Cancel01Icon} size={20} />
-                            </button>
-                        </div>
-                        <p>{c.details()}</p>
-                        <p>{c.readout()}</p>
-                        <p>{t('player.details_speed', { speed: speedLabel(rate()) })}</p>
-                    </div>
+                    <DetailsSheet c={c} tv={tv()} rate={rate()} onClose={() => setSheet(null)} />
                 </Match>
             </Switch>
 
             <Show when={locked()}>
                 <div class="pc-shield" onClick={showUnlock}>
-                    <button type="button" class="pc-unlock" classList={{ shown: unlockShown() }} onClick={(e) => (e.stopPropagation(), unlock())} aria-label={t('player.unlock')}>
+                    <button type="button" class="pc-unlock" classList={{ shown: unlockShown() !== null }} onClick={(e) => (e.stopPropagation(), unlock())} aria-label={t('player.unlock')}>
                         <Icon icon={SquareUnlock02Icon} size={22} />
                         {t('player.tap_to_unlock')}
                     </button>
@@ -1731,448 +1284,4 @@ export function Chrome(props: { ctl: Ctl; children?: JSX.Element }) {
             </Show>
         </div>
     )
-}
-
-/**
- * What MSone is asked about the video: the title the poster lookup cleaned from its name (the
- * show's, for an episode) and its year, and the episode's season and number from its code ("S1 E3").
- */
-function msoneTarget(item: VideoItem, info: WatchInfo | null): MsoneTarget {
-    const ep = info?.episode ? episodeOf(info.episode.code) : null
-    return {
-        q: item.poster?.title || info?.episode?.show || item.title,
-        year: item.poster?.year ?? null,
-        season: ep?.season ?? null,
-        episode: ep?.episode ?? null,
-    }
-}
-
-/**
- * The top bar's second line: the episode's code and name, then the chat, as the phone, TV and
- * desktop players write it. The length and size stay in the details.
- */
-function subtitleLine(info: WatchInfo | null, item: VideoItem): string {
-    const ep = info?.episode
-    const chat = info?.chatTitle || item.chat
-    return [ep ? (ep.name ? `${ep.code}  ·  ${ep.name}` : ep.code) : '', chat].filter((p) => p).join('  ·  ')
-}
-
-/**
- * The seek bar: the played run in the accent over the buffered run, a thumb that grows while
- * held, and over it the preview card for the time under the pointer or the finger, or the TV's
- * place after an arrow press ([PreviewCard], StoryboardPreview's SeekPreview). The seek lands on
- * release.
- */
-function SeekBar(props: {
-    time: () => number
-    duration: () => number
-    buffered: () => number
-    frames: () => Frames | null
-    grabber: () => FrameGrabber | null
-    item: VideoItem
-    /** The TV's place after an arrow press, for the card; null otherwise. */
-    peek: () => number | null
-    tv: boolean
-    dragTime: () => number | null
-    setDragTime: (s: number | null) => void
-    onSeek: (s: number) => void
-    phone: boolean
-    /** The chapter starts, drawn as gaps in the bar. */
-    marks: () => number[]
-    /** The chapter's name for a time, for the preview card. */
-    chapterAt: (s: number) => string | null
-}) {
-    let bar!: HTMLDivElement
-    const [hoverX, setHoverX] = createSignal<number | null>(null)
-    const [barWidth, setBarWidth] = createSignal(0)
-    const fraction = (s: number) => (props.duration() ? Math.max(0, Math.min(1, s / props.duration())) : 0)
-    const timeAt = (clientX: number) => {
-        const r = bar.getBoundingClientRect()
-        setBarWidth(r.width)
-        return Math.max(0, Math.min(1, (clientX - r.left) / r.width)) * props.duration()
-    }
-    const xOf = (clientX: number) => clientX - bar.getBoundingClientRect().left
-    let dragging = false
-    // A finger moving off the bar slows the drag to a half and a quarter (FineScrub): the bar's position is its own, not the finger's.
-    let fine = { x: 0, last: 0, y: 0 }
-    const [slow, setSlow] = createSignal(1)
-    const down = (e: PointerEvent) => {
-        if (!props.duration() || e.button > 0) return
-        dragging = true
-        bar.setPointerCapture(e.pointerId)
-        const r = bar.getBoundingClientRect()
-        fine = { x: e.clientX, last: e.clientX, y: r.top + r.height / 2 }
-        setSlow(1)
-        props.setDragTime(timeAt(e.clientX))
-        if (e.pointerType === 'mouse') setHoverX(xOf(e.clientX))
-        e.stopPropagation()
-    }
-    const move = (e: PointerEvent) => {
-        if (dragging) {
-            if (e.pointerType === 'mouse') props.setDragTime(timeAt(e.clientX))
-            else {
-                const rate = fineRate(e.clientY - fine.y)
-                const r = bar.getBoundingClientRect()
-                fine.x = Math.max(r.left, Math.min(r.right, fine.x + (e.clientX - fine.last) * rate))
-                fine.last = e.clientX
-                setSlow(rate)
-                props.setDragTime(timeAt(fine.x))
-            }
-        }
-        if (e.pointerType === 'mouse') {
-            setBarWidth(bar.getBoundingClientRect().width)
-            setHoverX(xOf(e.clientX))
-        }
-    }
-    const up = () => {
-        if (!dragging) return
-        dragging = false
-        const s = props.dragTime()
-        if (s !== null) props.onSeek(s)
-        props.setDragTime(null)
-        setSlow(1)
-    }
-    const played = () => fraction(props.dragTime() ?? props.time())
-    const ahead = () => fraction(props.buffered())
-    // Where the card points: the finger while dragging, else the pointer.
-    const at = createMemo(() => {
-        const d = props.dragTime()
-        if (d !== null) return { time: d, x: fraction(d) * (barWidth() || bar?.clientWidth || 0) }
-        const x = hoverX()
-        if (x === null || !props.duration()) return null
-        const w = barWidth() || bar.clientWidth
-        return { time: (Math.max(0, Math.min(w, x)) / w) * props.duration(), x }
-    })
-    // The TV's arrows: the card over the new place for a moment.
-    const card = createMemo(() => {
-        const a = at()
-        if (a) return a
-        const p = props.peek()
-        if (p === null || !props.duration()) return null
-        return { time: p, x: fraction(p) * (barWidth() || bar?.clientWidth || 0) }
-    })
-    return (
-        <div
-            ref={bar}
-            class="pc-bar"
-            classList={{ thick: hoverX() !== null || props.dragTime() !== null }}
-            role="slider"
-            tabIndex={0}
-            aria-label={t('web.seek_bar')}
-            aria-valuemin={0}
-            aria-valuemax={Math.round(props.duration())}
-            aria-valuenow={Math.round(props.time())}
-            aria-valuetext={`${clock(props.time())} / ${clock(props.duration())}`}
-            onPointerDown={down}
-            onPointerMove={move}
-            onPointerUp={up}
-            onPointerCancel={up}
-            onPointerLeave={(e) => e.pointerType === 'mouse' && !dragging && setHoverX(null)}
-            onKeyDown={(e) => {
-                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
-                e.preventDefault()
-                e.stopPropagation()
-                props.onSeek(props.time() + (e.key === 'ArrowRight' ? 10 : -10))
-            }}
-        >
-            <div class="pc-track">
-                <Show when={ahead() > played()}>
-                    <div class="pc-buffered" style={{ width: `${ahead() * 100}%` }} />
-                </Show>
-                <div class="pc-played" style={{ width: `${played() * 100}%` }} />
-                <For each={props.marks()}>{(m) => <span class="pc-mark" style={{ left: `${fraction(m) * 100}%` }} />}</For>
-            </div>
-            <div class="pc-thumb" style={{ left: `${played() * 100}%` }} />
-            <Show when={card()}>
-                {(k) => (
-                    <PreviewCard
-                        time={() => k().time}
-                        x={() => k().x}
-                        barWidth={() => barWidth() || bar.clientWidth}
-                        duration={props.duration}
-                        frames={props.frames}
-                        grabber={props.grabber}
-                        item={props.item}
-                        phone={props.phone}
-                        tv={props.tv}
-                        chapter={() => props.chapterAt(k().time)}
-                        slow={slow}
-                    />
-                )}
-            </Show>
-        </div>
-    )
-}
-
-/**
- * The seek bar's card (StoryboardPreview's SeekPreview): always shown while scrubbing, 16:9 at a
- * standard size, with the time in a chip at its foot. Telegram's storyboard tile where the video
- * has one, else the video's own frame from [FrameGrabber]; the skeleton shimmers until a picture
- * for the moment is in, the last one stays up while the next is grabbed, and where nothing has
- * answered within [GIVE_UP_MS] it shows the video's thumbnail dimmed (or the title's cover) with
- * the time large, so it never shimmers for ever.
- */
-function PreviewCard(props: {
-    time: () => number
-    x: () => number
-    barWidth: () => number
-    duration: () => number
-    frames: () => Frames | null
-    grabber: () => FrameGrabber | null
-    item: VideoItem
-    phone: boolean
-    tv: boolean
-    chapter: () => string | null
-    slow: () => number
-}) {
-    const size = createMemo(() => {
-        const w = props.barWidth()
-        if (props.tv) {
-            const width = Math.round(Math.max(240, Math.min(400, w * 0.22)))
-            return { width, height: Math.round((width * 9) / 16) }
-        }
-        return cardSize(props.phone, w)
-    })
-    const left = () => cardLeft(props.x(), size().width, props.barWidth(), props.phone ? 16 : 0)
-    // A grab ending (picture or none) makes the card look again.
-    const [tick, setTick] = createSignal(0)
-    createEffect(() => {
-        const g = props.grabber()
-        if (!g) return
-        const stop = g.listen(() => setTick((n) => n + 1))
-        onCleanup(stop)
-    })
-    const slot = createMemo(() => frameSlot(props.duration(), props.time()))
-    const tile = createMemo(() => {
-        const f = props.frames()
-        if (!f) return null
-        const { width, height } = size()
-        // Letterboxed: the tile's own shape inside the 16:9 card.
-        const scale = Math.min(width / f.width, height / f.height)
-        const p = frameAt(f, props.time())
-        return {
-            width: `${Math.round(f.width * scale)}px`,
-            height: `${Math.round(f.height * scale)}px`,
-            'background-image': `url(${f.url})`,
-            'background-size': `${f.spriteWidth * scale}px ${f.spriteHeight * scale}px`,
-            'background-position': `${-p.x * scale}px ${-p.y * scale}px`,
-        }
-    })
-    const grabbed = createMemo(() => {
-        tick()
-        return props.grabber()?.frame(slot()) ?? null
-    })
-    const declined = createMemo(() => {
-        tick()
-        return props.grabber()?.declined(slot()) ?? false
-    })
-    // Asked once per slot, and not where the storyboard answers; the grabber throttles and keeps only the newest wish.
-    createEffect(
-        on(slot, (s) => {
-            const g = props.grabber()
-            if (g && !tile()) g.want(s)
-        }),
-    )
-    const [last, setLast] = createSignal<string | null>(null)
-    createEffect(() => {
-        const u = grabbed()
-        if (u) setLast(u)
-    })
-    const [late, setLate] = createSignal(false)
-    createEffect(
-        on(slot, () => {
-            setLate(false)
-            const id = window.setTimeout(() => setLate(true), GIVE_UP_MS)
-            onCleanup(() => clearTimeout(id))
-        }),
-    )
-    const gaveUp = () => !tile() && !grabbed() && (late() || declined())
-    const picture = () => (tile() ? null : (grabbed() ?? (gaveUp() ? null : last())))
-    const [thumb, setThumb] = createSignal<string | null>(null)
-    let thumbAsked = false
-    createEffect(() => {
-        if (!gaveUp() || thumbAsked || !props.item.thumb) return
-        thumbAsked = true
-        loadThumb(props.item.thumb).then(setThumb, () => {})
-    })
-    return (
-        <div class="pc-preview" style={{ left: `${left()}px`, width: `${size().width}px` }} aria-hidden="true">
-            <Show when={PICTURES_SHOWN} fallback={<span class="pc-chip">{clock(props.time())}</span>}>
-            <div class="pc-card" style={{ width: `${size().width}px`, height: `${size().height}px` }}>
-                <Show
-                    when={tile()}
-                    fallback={
-                        <Show
-                            when={picture()}
-                            fallback={
-                                <Show when={gaveUp()} fallback={<div class="pc-card-wait" />}>
-                                    <div class="pc-card-fallback" style={{ background: coverBackground(props.item.title) }}>
-                                        <Show when={thumb()}>{(u) => <img class="pc-card-thumb" src={u()} alt="" />}</Show>
-                                        <span class="pc-card-time">{clock(props.time())}</span>
-                                    </div>
-                                </Show>
-                            }
-                        >
-                            {(u) => <img class="pc-card-pic" src={u()} alt="" />}
-                        </Show>
-                    }
-                >
-                    {(style) => <div class="pc-card-tile" style={style()} />}
-                </Show>
-                <Show when={tile() || picture() || !gaveUp()}>
-                    <span class="pc-chip">{clock(props.time())}</span>
-                </Show>
-            </div>
-            </Show>
-            <Show when={props.chapter()}>{(name) => <span class="pc-chapter">{name()}</span>}</Show>
-            <Show when={props.slow() < 1}>
-                <span class="pc-slow">{t(props.slow() <= 0.25 ? 'player.scrub_quarter' : 'player.scrub_half')}</span>
-            </Show>
-        </div>
-    )
-}
-
-/** The desktop's volume: the speaker button, and on hover a slider beside it (VolumeControl). */
-function VolumeControl(props: { volume: () => number; muted: () => boolean; icon: () => IconData; onVolume: (x: number) => void; onMute: () => void }) {
-    return (
-        <div class="pc-volume">
-            <input
-                type="range"
-                min="0"
-                max="100"
-                step="1"
-                aria-label={t('keys.row_volume')}
-                value={props.muted() ? 0 : Math.round(props.volume() * 100)}
-                style={{ '--v': `${props.muted() ? 0 : props.volume() * 100}%` }}
-                onInput={(e) => props.onVolume(Number(e.currentTarget.value) / 100)}
-            />
-            <button type="button" class="pc-btn" aria-label={props.muted() ? t('player.unmute_hint') : t('player.mute_hint')} data-tip={props.muted() ? t('player.unmute_hint') : t('player.mute_hint')} onClick={props.onMute}>
-                <Icon icon={props.icon()} size={24} />
-            </button>
-        </div>
-    )
-}
-
-
-/**
- * The phone's speed sheet: the presets as tiles (four to a row upright, all seven sideways), then
- * the fine control, minus and plus either side of the figure, a press at a time.
- */
-function SpeedSheet(props: { rate: () => number; landscape: boolean; onPick: (s: number) => void; onFine: (s: number) => void; onClose: () => void }) {
-    const fine = (up: boolean) => props.onFine(Math.round((props.rate() + (up ? FINE_STEP : -FINE_STEP)) * 100) / 100)
-    return (
-        <PhoneSheet title={t('player.playback_speed')} onClose={props.onClose} class="speed">
-            <div class="pc-tiles" classList={{ wide: props.landscape }}>
-                <For each={SPEEDS}>
-                    {(s) => (
-                        <button type="button" class="pc-tile" role="radio" aria-checked={Math.abs(props.rate() - s) < 0.001} onClick={() => props.onPick(s)}>
-                            {speedLabel(s)}
-                        </button>
-                    )}
-                </For>
-            </div>
-            <div class="pc-fine">
-                <div class="pc-fine-head">{t('player.speed_fine')}</div>
-                <div class="pc-fine-detail">{t('player.speed_fine_detail', { step: speedLabel(FINE_STEP), min: speedLabel(SPEED_MIN), max: speedLabel(SPEED_MAX) })}</div>
-                <div class="pc-fine-row">
-                    <button type="button" class="pc-round" aria-label={t('player.speed_slower')} disabled={props.rate() <= SPEED_MIN + 0.001} onClick={() => fine(false)}>
-                        <Icon icon={MinusSignIcon} size={24} />
-                    </button>
-                    <span class="pc-fine-value" aria-live="polite">{speedLabel(props.rate())}</span>
-                    <button type="button" class="pc-round" aria-label={t('player.speed_faster')} disabled={props.rate() >= SPEED_MAX - 0.001} onClick={() => fine(true)}>
-                        <Icon icon={Add01Icon} size={24} />
-                    </button>
-                </div>
-            </div>
-        </PhoneSheet>
-    )
-}
-
-/**
- * The episode list (EpisodesPanel): the show and its count at the top, the previous and next
- * steps, the seasons as chips and the season's episodes, the one playing marked. On a phone the
- * whole screen; on the desktop a panel in the middle of the picture.
- */
-function EpisodesPanel(props: { info: WatchInfo; current: VideoItem; phone: boolean; autoplay: boolean; onAutoplay: (on: boolean) => void; onPlay: (v: VideoItem) => void; onClose: () => void }) {
-    const seasonOf = () => props.info.seasons.find((s) => s.episodes.some((e) => e.item.messageId === props.current.messageId))?.number ?? props.info.seasons[0]?.number
-    const [picked, setPicked] = createSignal<number | null>(null)
-    const season = createMemo(() => props.info.seasons.find((s) => s.number === (picked() ?? seasonOf())) ?? props.info.seasons[0])
-    const count = () => props.info.seasons.reduce((n, s) => n + s.episodes.length, 0)
-    const show = () => props.info.episode?.show ?? props.info.title
-    let el!: HTMLDivElement
-    onMount(() => el.querySelector<HTMLElement>('.pc-episode.playing, .pc-episode')?.focus({ preventScroll: true }))
-    return (
-        <div class="pc-sheet-scrim episodes" onClick={(e) => e.target === e.currentTarget && props.onClose()}>
-            <div ref={el} class="pc-sheet pc-episodes" role="dialog" aria-label={t('episodes.title')}>
-                <div class="pc-sheet-head">
-                    <div>
-                        <h2>{t('episodes.title')}</h2>
-                        <p>{`${show()}  ·  ${t('series.summary', { seasons: props.info.seasons.length, episodes: count() })}`}</p>
-                    </div>
-                    <button type="button" class="pc-sheet-close" aria-label={t('common.close')} onClick={props.onClose}>
-                        <Icon icon={Cancel01Icon} size={24} />
-                    </button>
-                </div>
-                <div class="pc-episodes-body">
-                    <div class="pc-episodes-side">
-                        <button type="button" class="pc-step-line pc-switch" role="switch" aria-checked={props.autoplay} onClick={() => props.onAutoplay(!props.autoplay)}>
-                            <span class="pc-sw" aria-hidden="true" />
-                            {t('episodes.autoplay')}
-                        </button>
-                        <Show when={props.info.previous}>
-                            <button type="button" class="pc-step-line" onClick={() => props.onPlay(props.info.previous!)}>
-                                <Icon icon={PreviousIcon} size={18} />
-                                {t('player.previous_up', { title: props.info.previousCode ?? props.info.previous!.title })}
-                            </button>
-                        </Show>
-                        <Show when={props.info.next}>
-                            <button type="button" class="pc-step-line" onClick={() => props.onPlay(props.info.next!)}>
-                                <Icon icon={NextIcon} size={18} />
-                                {t('player.next_up', { title: props.info.nextCode ?? props.info.next!.title })}
-                            </button>
-                        </Show>
-                    </div>
-                    <div class="pc-episodes-main">
-                        <Show when={props.info.seasons.length > 1}>
-                            <div class="pc-seasons" role="tablist">
-                                <For each={props.info.seasons}>
-                                    {(s) => (
-                                        <button type="button" role="tab" class="pc-season" aria-selected={s.number === season()?.number} onClick={() => setPicked(s.number)}>
-                                            <span>{t('series.season', { number: s.number })}</span>
-                                            <small>{t('series.episodes_count', { count: s.episodes.length })}</small>
-                                        </button>
-                                    )}
-                                </For>
-                            </div>
-                        </Show>
-                        <ol class="pc-episode-list">
-                            <For each={season()?.episodes ?? []}>
-                                {(e) => {
-                                    const playing = () => e.item.messageId === props.current.messageId && e.item.chatId === props.current.chatId
-                                    return (
-                                        <li>
-                                            <button type="button" class="pc-episode" classList={{ playing: playing() }} aria-current={playing() ? 'true' : undefined} onClick={() => !playing() && props.onPlay(e.item)}>
-                                                <span class="pc-episode-code">
-                                                    {e.code}
-                                                    <Show when={playing()}><span class="pc-badge">{t('episodes.playing')}</span></Show>
-                                                </span>
-                                                <span class="pc-episode-name">{e.name ?? e.item.title}</span>
-                                                <span class="pc-episode-facts">{facts(e.item)}</span>
-                                            </button>
-                                        </li>
-                                    )
-                                }}
-                            </For>
-                        </ol>
-                    </div>
-                </div>
-            </div>
-        </div>
-    )
-}
-
-function facts(v: VideoItem): string {
-    const m = Math.round(v.duration / 60)
-    const size = v.size >= 1e9 ? `${(v.size / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(v.size / 1e6))} MB`
-    return [m ? `${m}m` : '', size].filter(Boolean).join('  ·  ')
 }

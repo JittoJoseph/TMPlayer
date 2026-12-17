@@ -6,7 +6,7 @@
 
 <p align="center">Your Telegram videos, on the TV, in your hand and on your computer. Start watching before the download finishes.</p>
 
-<p align="center"><sub>TMPlayer is a free, open source, unofficial Telegram media player that plays the videos in your own Telegram chats on Android TV, Fire TV, Android phones, Windows, macOS and Linux, while they are still downloading.</sub></p>
+<p align="center"><sub>TMPlayer is a free, open source, unofficial Telegram media player that plays the videos in your own Telegram chats on Android TV, Fire TV, Android phones, Windows, macOS and Linux.</sub></p>
 
 <p align="center">
   <img alt="License" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" />
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://t.me/tmplayerapp"><img alt="Telegram channel" src="https://img.shields.io/badge/Telegram-channel-26A5E4?logo=telegram&logoColor=white" /></a>
+  <a href="https://t.me/tmplayer_chat/1376"><img alt="Telegram group" src="https://img.shields.io/badge/Telegram-group-26A5E4?logo=telegram&logoColor=white" /></a>
   <a href="https://github.com/dracu-lah/TMPlayer/discussions"><img alt="GitHub Discussions" src="https://img.shields.io/badge/GitHub-Discussions-181717?logo=github" /></a>
   <a href="https://github.com/sponsors/dracu-lah"><img alt="Sponsor on GitHub" src="https://img.shields.io/badge/Sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white" /></a>
   <a href="https://buymeacoffee.com/nevil.dev"><img alt="Buy me a coffee" src="https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?logo=buymeacoffee&logoColor=black" /></a>
@@ -25,8 +25,9 @@
 ---
 
 TMPlayer plays the videos in your own Telegram chats and channels on an Android TV, a phone, or a
-Windows, Mac or Linux computer. It starts within seconds while the file is still downloading, and
-seeking re-aims the download instead of waiting for it.
+Windows, Mac or Linux computer. It starts within seconds. Stream, the default, keeps only the part you are
+watching, so very little storage is used; Download while playing fetches the whole video as it
+plays, so seeking back is instant.
 
 Sign in by scanning a QR code with your phone, pick a chat, and only its playable videos appear.
 No messages, no server, no account except yours.
@@ -49,7 +50,7 @@ No messages, no server, no account except yours.
 - **Android 6.0 and up**, TV and phone from the same APK. It was built and tested on an 8 GB TV
   stick with a gigabyte of RAM, so a cheap device is the target.
 - **Windows 10 and 11**, 64-bit, as an MSI installer.
-- **Linux**, 64-bit x86 with glibc 2.38 or newer, as an AppImage, with an Arch PKGBUILD in
+- **Linux**, 64-bit x86 with glibc 2.35 or newer, as an AppImage, with an Arch PKGBUILD in
   [desktop/packaging/aur](desktop/packaging/aur).
 - **macOS 26 Tahoe or newer** on Apple Silicon (M1 and later), as a DMG. It is not notarized by
   Apple yet, and Intel Macs are not supported.
@@ -145,11 +146,11 @@ the reference test devices, and the version pins that are not free choices.
 
 ## Community and support
 
-- **News:** the [Telegram channel](https://t.me/tmplayerapp) announces every release.
+- **News:** the Announcements topic of the [Telegram group](https://t.me/tmplayer_chat/1376) announces every release.
 - **Help and chat:** the [Telegram group](https://t.me/tmplayer_chat) or
   [GitHub Discussions](https://github.com/dracu-lah/TMPlayer/discussions). Bugs go in
   [Issues](https://github.com/dracu-lah/TMPlayer/issues); security reports follow [SECURITY.md](SECURITY.md).
-- **Chip in:** TMPlayer has no ads of our own (Telegram's sponsored messages appear in public channels, as Telegram requires) and no paid tier. If it helps you,
+- **Chip in:** TMPlayer has no ads of our own (Telegram's sponsored messages appear in public channels, as Telegram requires) and no paid tier: the optional Google Play Supporter purchase locks nothing and does not hide Telegram's sponsored messages. TMPlayer never sends, forwards, joins or marks anything read in your Telegram; what it does write is on [the privacy page](https://tmplayer.org/privacy/). If it helps you,
   [sponsor it on GitHub](https://github.com/sponsors/dracu-lah) or
   [buy me a coffee](https://buymeacoffee.com/nevil.dev). Either way, a star helps the next person trust it.
 - **Email:** [hello@tmplayer.org](mailto:hello@tmplayer.org).
@@ -166,7 +167,7 @@ and [Lawful use](https://tmplayer.org/legal/) pages.
 
 ## License
 
-[GNU GPL-3.0-or-later](LICENSE) © 2026 dracu-lah, with an [additional permission for OpenSSL](LICENSE-OPENSSL-EXCEPTION.md)
+[GNU GPL-3.0-or-later](LICENSE) © 2026 Nevil Krishna K (dracu-lah), with an [additional permission for OpenSSL](LICENSE-OPENSSL-EXCEPTION.md)
 (the Android app's TDLib links OpenSSL 1.1.1w). Bundled libraries and their sources:
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 

@@ -48,13 +48,40 @@ object VideoCopies {
         copies: List<MediaItem>,
         allowed: Set<Long>? = ChatGate.browsing.value,
     ): List<Pair<MediaItem, List<MediaItem>>> {
+        // One pass with a lookup per way two posts can be one file ([sameFile]), not every copy against every group.
         val groups = mutableListOf<MutableList<MediaItem>>()
+        val byId = HashMap<String, MutableList<Int>>()
+        val byFile = HashMap<Int, MutableList<Int>>()
+        val byName = HashMap<String, MutableList<Int>>()
         for (copy in visible(copies, allowed)) {
-            val same = groups.firstOrNull { group -> group.any { sameFile(it, copy) } }
-            if (same != null) same += copy else groups += mutableListOf(copy)
+            val nameKey = if (copy.fileName.isNotBlank() && copy.sizeBytes > 0) "${copy.sizeBytes}:${copy.fileName}" else null
+            val found = listOfNotNull(
+                byId[copy.id],
+                if (copy.fileId > 0) byFile[copy.fileId] else null,
+                nameKey?.let { byName[it] },
+            ).flatten().minOrNull()
+            val index = if (found != null) {
+                groups[found] += copy
+                found
+            } else {
+                groups += mutableListOf(copy)
+                groups.size - 1
+            }
+            byId.getOrPut(copy.id) { mutableListOf() } += index
+            if (copy.fileId > 0) byFile.getOrPut(copy.fileId) { mutableListOf() } += index
+            nameKey?.let { byName.getOrPut(it) { mutableListOf() } += index }
         }
         return groups.map { it.first() to it.toList() }
     }
+
+    /**
+     * How many versions a card or a page says a film has: the distinct files among [MediaItem.versions]
+     * (the same file posted twice counts once), the one count every surface shares (HX38). 1 for a
+     * film with no folded copies. [allowed] as for [distinctFiles]; the web player, which has no
+     * kids lock, passes null and so never starts the gate's flows.
+     */
+    fun versionCount(item: MediaItem, allowed: Set<Long>? = ChatGate.browsing.value): Int =
+        if (item.versions.size < 2) 1 else distinctFiles(item.versions, allowed).size.coerceAtLeast(1)
 
     /** [distinctFiles], one item per file: the one [playing] where it is among a file's posts. */
     fun oneOfEachFile(
@@ -111,12 +138,20 @@ object VideoCopies {
     }
 
     /**
-     * Whether [record] was written for a copy of [item]: the same message, the same Telegram file
-     * (a forward shares it, the strongest evidence there is), or the same video by [keyOf].
+     * Whether [record] was written for a copy of [item]: the same message, the same file (a
+     * forward keeps its name and size), or the same video by [keyOf].
+     *
+     * Never by TDLib file id: the record keeps the id of the run that wrote it, and a later run
+     * gives that number to another file ([FileIdScope]). Matched by it, another video's newer
+     * place opened this one at the wrong moment, the next heartbeat saved over its own place, and
+     * finishing this one cleared the other's (2026-12-12).
      */
     fun sameVideo(item: MediaItem, record: ResumeRecord): Boolean {
         if (record.chatId == item.chatId && record.messageId == item.messageId) return true
-        if (item.fileId > 0 && record.fileId == item.fileId) return true
+        val name = record.fileName
+        // A length on both sides must agree too: two phones' "video.mp4" can share a size.
+        val sameLength = item.durationSec <= 0 || record.durationSec <= 0 || item.durationSec == record.durationSec
+        if (!name.isNullOrBlank() && name == item.fileName && item.sizeBytes > 0 && record.sizeBytes == item.sizeBytes && sameLength) return true
         val key = keyOf(item)
         if (key != null && key == keyOf(record)) return true
         // An old record against a live video: both read the cautious way.
@@ -129,14 +164,25 @@ object VideoCopies {
      * Null when none was started, or the newest was started in a different cut.
      */
     fun resumeOf(item: MediaItem, records: List<ResumeRecord>): ResumeRecord? {
-        val newest = records
+        val newestFirst = records
             .filter { sameVideo(item, it) }
-            .maxWithOrNull(compareBy<ResumeRecord> { it.updatedAt }.thenBy { it.chatId == item.chatId && it.messageId == item.messageId })
-            ?: return null
+            .sortedWith(compareByDescending<ResumeRecord> { it.updatedAt }.thenByDescending { it.chatId == item.chatId && it.messageId == item.messageId })
+        val newest = newestFirst.firstOrNull() ?: return null
         if (newest.chatId == item.chatId && newest.messageId == item.messageId) return newest
-        val at = carryOver(newest.positionMs, newest.durationMs, item.durationSec * 1000L) ?: return null
-        return newest.copy(positionMs = at)
+        carryFor(item, newest.positionMs, newest.durationMs, item.durationSec * 1000L)?.let { return newest.copy(positionMs = it) }
+        // The newest place was in a version of another length (a different cut): this one starts
+        // from its own progress when it has some, else from nothing.
+        return newestFirst.firstOrNull { it.chatId == item.chatId && it.messageId == item.messageId }
     }
+
+    /**
+     * [carryOver], except for an episode of a show: its versions are the same cut at another quality,
+     * so a place carries only where the lengths match closely ([EpisodeVersions.carriedMs]: 1.5% or
+     * 20 seconds, whichever is larger), unscaled, and a longer or shorter version starts from its
+     * own progress. A film keeps [carryOver]'s allowance for a copy at another frame rate.
+     */
+    fun carryFor(item: MediaItem, positionMs: Long, fromMs: Long, toMs: Long): Long? =
+        if (SeriesShelf.episodeOf(item).episode != null) EpisodeVersions.carriedMs(positionMs, fromMs, toMs) else carryOver(positionMs, fromMs, toMs)
 
     /**
      * A place in one copy, in another: the same moment where the lengths agree within
@@ -163,14 +209,17 @@ object VideoCopies {
     const val SCALED_LENGTH = 0.05
 
     /**
-     * The languages a copy's name announces, as track codes ("ta", "hi"): the audio its uploader
-     * named. Empty for a name that names none, which is most of them.
+     * The languages a copy's name (else its caption or title) announces, as track codes ("ta", "hi"):
+     * the audio its uploader named. Empty when none is named, which is most of them.
      */
-    fun languagesOf(item: MediaItem): Set<String> = languagesIn(item.fileName.ifBlank { item.title })
+    fun languagesOf(item: MediaItem): Set<String> =
+        languagesIn(item.fileName)
+            .ifEmpty { languagesIn(item.caption) }
+            .ifEmpty { languagesIn(item.title) }
 
     /** [languagesOf] for a bare name. */
     fun languagesIn(name: String): Set<String> =
-        name.lowercase().split(NOT_WORD).mapNotNullTo(LinkedHashSet()) { LANGUAGES[it] }
+        if (name.isBlank()) emptySet() else name.lowercase().split(NOT_WORD).mapNotNullTo(LinkedHashSet()) { LANGUAGES[it] }
 
     /**
      * The picture a copy is, as a badge names it ("4K", "1080p"), read as the copies list reads it
@@ -182,21 +231,38 @@ object VideoCopies {
 
     /**
      * The picture's height a copy was made at, 2160 for 4K: from the name where it says ("1080p",
-     * "4K"), else from the size Telegram states, the shorter side. Null when neither says.
+     * "4K"), else from the size Telegram states, else from the caption. Null when none says.
      */
     fun heightOf(item: MediaItem): Int? {
         val name = item.fileName.ifBlank { item.title }
-        val marked = EpisodeCopies.markers(name).firstNotNullOfOrNull { it.toIntOrNull() }
+        val marked = markedHeightIn(name) ?: item.caption.takeIf { it.isNotBlank() }?.let(::markedHeightIn)
+        // The size Telegram states decides the picture ([QualityRead], HX38): a name that says
+        // 720p over a file 1920 wide is a 1080p. The name's own height stands where it agrees
+        // with the size (1440 stays 1440), and the size's where it does not.
+        val stated = MediaFacts.resolutionOf(item.width, item.height)
+        if (stated != null) {
+            if (marked != null && QualityRead.labelOfHeight(marked) == stated) return marked
+            return when (stated) {
+                "4K" -> 2160
+                "1080p" -> 1080
+                "720p" -> 720
+                else -> snap(minOf(item.width, item.height)).coerceAtMost(SD_TOP)
+            }
+        }
         if (marked != null) return marked
-        if (item.width > 0 && item.height > 0) return snap(minOf(item.width, item.height))
         // "HDRip - 1080.mkv": the height with its "p" left off, which the release reader allows
         // where the rest of the name is release words.
-        return when (MediaText.qualityTags(name).firstOrNull()) {
-            "4K" -> 2160
-            "1080p" -> 1080
-            "720p" -> 720
-            else -> null
-        }
+        return tagHeightIn(name) ?: item.caption.takeIf { it.isNotBlank() }?.let(::tagHeightIn)
+    }
+
+    private fun markedHeightIn(text: String): Int? =
+        EpisodeCopies.markers(text).firstNotNullOfOrNull { it.toIntOrNull()?.takeIf { h -> h in 120..8640 } }
+
+    private fun tagHeightIn(text: String): Int? = when (MediaText.qualityTags(text).firstOrNull()) {
+        "4K" -> 2160
+        "1080p" -> 1080
+        "720p" -> 720
+        else -> null
     }
 
     /**
@@ -266,6 +332,41 @@ object VideoCopies {
     @Volatile
     var deviceWord: String = "phone"
 
+    /**
+     * The tallest picture that suits this device, for the one choice nothing else settles (no
+     * pick, no download, nothing started, no habit): the highest copy at or under [cap] (1080 on a
+     * phone, 2160 elsewhere), else the lowest above it; the newest of equals. Copies that [tooSlow]
+     * says this device decodes too slowly are left out while any other remains. Null when no copy
+     * says its height, so a caller keeps its own default (the newest).
+     */
+    fun bestForDevice(
+        copies: List<MediaItem>,
+        tooSlow: (MediaItem) -> Boolean = tooSlowHere,
+        cap: Int = heightCap(deviceWord),
+    ): MediaItem? {
+        if (copies.size <= 1) return copies.firstOrNull()
+        return bestOf(copies.filterNot(tooSlow).ifEmpty { copies }, cap)
+    }
+
+    /** The tallest picture a device of this kind is offered first: a phone's screen shows 1080p in full. */
+    fun heightCap(device: String): Int = if (device == "phone") PHONE_CAP else Int.MAX_VALUE
+
+    private const val PHONE_CAP = 1080
+
+    private const val SD_TOP = 576
+
+    private fun bestOf(copies: List<MediaItem>, cap: Int): MediaItem? {
+        val known = copies.mapNotNull { copy -> heightOf(copy)?.let { copy to it } }
+        if (known.isEmpty()) return null
+        val within = known.filter { it.second <= cap }
+        val newest = compareBy<Pair<MediaItem, Int>> { it.first.date }.thenBy { it.first.messageId }
+        return if (within.isNotEmpty()) {
+            within.maxWithOrNull(compareBy<Pair<MediaItem, Int>> { it.second }.thenBy { it.first.sizeBytes }.then(newest))?.first
+        } else {
+            known.minWithOrNull(compareBy<Pair<MediaItem, Int>> { it.second }.thenByDescending { it.first.date })?.first
+        }
+    }
+
     private fun pickAmong(
         copies: List<MediaItem>,
         started: (MediaItem) -> Boolean,
@@ -278,7 +379,8 @@ object VideoCopies {
         copies.firstOrNull(started)?.let { return it }
         val pool = language?.let { code -> copies.filter { code in languagesOf(it) }.ifEmpty { null } } ?: copies
         val newest = pool.maxWith(compareBy<MediaItem> { it.date }.thenBy { it.messageId })
-        val usual = habit.usual ?: return newest
+        // With nothing to go on, the best picture this device suits, not simply the newest post.
+        val usual = habit.usual ?: return bestOf(pool, heightCap(deviceWord)) ?: newest
         return pool
             .mapNotNull { copy -> heightOf(copy)?.let { copy to it } }
             .minWithOrNull(
@@ -347,6 +449,234 @@ data class QualityHabit(val counts: Map<Int, Int> = emptyMap()) {
 
 /** The short name a copy goes by on a button: "1080p", "4K", else its size. */
 fun MediaItem.copyQuality(): String = VideoCopies.qualityLabel(this) ?: MediaText.formatSize(sizeBytes)
+
+/**
+ * Distinct version choices built from a video's [MediaItem.versions] (T3.41):
+ * - [tiles]: one quality tile per distinct known resolution (highest first), carrying the best
+ *   copy at that quality and its [QualityTile.sizeBytes];
+ * - [languages]: distinct ISO 639-1 audio-language codes read from each copy's file name, else its
+ *   caption or title;
+ * - [rows]: deduplicated version rows ordered best quality first, reading codec, source, audio and
+ *   subtitle hints from the file name first and falling back to the caption, with [VersionRow.postedDay]
+ *   populated only when [datesDiffer].
+ */
+data class VersionChoices(
+    val tiles: List<QualityTile>,
+    val languages: List<String>,
+    val rows: List<VersionRow>,
+    val datesDiffer: Boolean,
+) {
+    data class QualityTile(
+        val height: Int,
+        val label: String,
+        val best: MediaItem,
+        val sizeBytes: Long,
+        val count: Int,
+    )
+
+    data class VersionRow(
+        val lead: MediaItem,
+        val same: List<MediaItem>,
+        val height: Int?,
+        val quality: String?,
+        val videoCodec: String?,
+        val dynamicRange: String?,
+        val source: String?,
+        val languages: List<String>,
+        val audio: String?,
+        val hasSubtitles: Boolean,
+        val sizeBytes: Long,
+        val postedDay: Int?,
+    )
+
+    /** Picks the best copy at [height], preferring [language] (else [current]'s language) when present. */
+    fun pickQuality(height: Int, current: MediaItem? = null, language: String? = null): MediaItem? {
+        val matching = rows.filter { it.height == height }
+        if (matching.isEmpty()) return null
+        val wantLang = language ?: current?.let { cur -> VideoCopies.languagesOf(cur).firstOrNull() }
+        if (wantLang != null) {
+            matching.firstOrNull { wantLang in it.languages }?.let { return it.lead }
+        }
+        return matching.firstOrNull()?.lead
+    }
+
+    /** Picks the best copy carrying [language], preferring [current]'s quality height when present. */
+    fun pickLanguage(language: String, current: MediaItem? = null): MediaItem? {
+        val matching = rows.filter { language in it.languages }
+        if (matching.isEmpty()) return null
+        val wantHeight = current?.let(VideoCopies::heightOf)
+        if (wantHeight != null) {
+            matching.firstOrNull { it.height == wantHeight }?.let { return it.lead }
+        }
+        return matching.firstOrNull()?.lead
+    }
+
+    companion object {
+        fun of(
+            copies: List<MediaItem>,
+            currentId: String? = null,
+            allowed: Set<Long>? = ChatGate.browsing.value,
+        ): VersionChoices {
+            if (copies.isEmpty()) {
+                return VersionChoices(emptyList(), emptyList(), emptyList(), datesDiffer = false)
+            }
+            val files = VideoCopies.distinctFiles(copies, allowed)
+            if (files.isEmpty()) {
+                return VersionChoices(emptyList(), emptyList(), emptyList(), datesDiffer = false)
+            }
+            val sorted = files
+                .map { (lead, same) ->
+                    val chosen = if (currentId != null) same.firstOrNull { it.id == currentId } ?: lead else lead
+                    chosen to same
+                }
+                .sortedWith { a, b -> EpisodeVersions.byQuality.compare(a.first, b.first) }
+
+            val rawDays = sorted.mapNotNull { (copy, _) -> (copy.date / 86_400).takeIf { copy.date > 0 } }
+            val datesDiffer = rawDays.distinct().size > 1
+
+            val merged = LinkedHashMap<RowKey, VersionRow>()
+            for ((copy, same) in sorted) {
+                val parsed = readRowFacts(copy)
+                val day = if (datesDiffer && copy.date > 0) copy.date / 86_400 else null
+                val key = RowKey(
+                    chatId = copy.chatId,
+                    height = parsed.height,
+                    videoCodec = parsed.videoCodec,
+                    dynamicRange = parsed.dynamicRange,
+                    source = parsed.source,
+                    languages = parsed.languages,
+                    audio = parsed.audio,
+                    hasSubtitles = parsed.hasSubtitles,
+                    sizeBytes = copy.sizeBytes.coerceAtLeast(0L),
+                    durationSec = copy.durationSec.coerceAtLeast(0),
+                    postedDay = day,
+                    locality = copy.locality,
+                    canBeSaved = copy.canBeSaved,
+                )
+                val existing = merged[key]
+                if (existing == null) {
+                    merged[key] = VersionRow(
+                        lead = copy,
+                        same = same,
+                        height = parsed.height,
+                        quality = parsed.quality,
+                        videoCodec = parsed.videoCodec,
+                        dynamicRange = parsed.dynamicRange,
+                        source = parsed.source,
+                        languages = parsed.languages,
+                        audio = parsed.audio,
+                        hasSubtitles = parsed.hasSubtitles,
+                        sizeBytes = copy.sizeBytes.coerceAtLeast(0L),
+                        postedDay = day,
+                    )
+                } else {
+                    val combined = (existing.same + same).distinctBy { it.id }
+                    val nextLead = if (currentId != null && combined.any { it.id == currentId }) {
+                        combined.firstOrNull { it.id == currentId } ?: existing.lead
+                    } else {
+                        existing.lead
+                    }
+                    merged[key] = existing.copy(lead = nextLead, same = combined)
+                }
+            }
+
+            val rows = merged.values.toList()
+            val finalDatesDiffer = rows.mapNotNull { (it.lead.date / 86_400).takeIf { _ -> it.lead.date > 0 } }.distinct().size > 1
+            val finalRows = if (finalDatesDiffer == datesDiffer) {
+                rows
+            } else {
+                rows.map { it.copy(postedDay = null) }
+            }
+
+            val byHeight = LinkedHashMap<Int, MutableList<VersionRow>>()
+            val languageSet = LinkedHashSet<String>()
+            for (row in finalRows) {
+                row.height?.let { h -> byHeight.getOrPut(h) { mutableListOf() } += row }
+                languageSet.addAll(row.languages)
+            }
+            val tiles = byHeight.entries
+                .sortedByDescending { it.key }
+                .mapNotNull { (height, bucket) ->
+                    val bestRow = bucket.firstOrNull { !QualityRead.lowGrade(it.lead) } ?: bucket.firstOrNull() ?: return@mapNotNull null
+                    val label = if (height >= 2160) "4K" else "${height}p"
+                    QualityTile(
+                        height = height,
+                        label = label,
+                        best = bestRow.lead,
+                        sizeBytes = bestRow.sizeBytes,
+                        count = bucket.size,
+                    )
+                }
+
+            return VersionChoices(
+                tiles = tiles,
+                languages = languageSet.toList(),
+                rows = finalRows,
+                datesDiffer = finalDatesDiffer,
+            )
+        }
+
+        private fun readRowFacts(item: MediaItem): ParsedFacts {
+            val primaryText = item.fileName.ifBlank { item.title }
+            val fromName = MediaFacts.read(primaryText, item.width, item.height)
+            val fromCaption = item.caption.takeIf { it.isNotBlank() }?.let { MediaFacts.read(it, item.width, item.height) }
+            val height = VideoCopies.heightOf(item)
+            val quality = height?.let { if (it >= 2160) "4K" else "${it}p" }
+            val langs = LinkedHashSet<String>().apply {
+                addAll(fromName.languages)
+                addAll(VideoCopies.languagesIn(item.fileName))
+                if (isEmpty() && item.caption.isNotBlank()) {
+                    fromCaption?.languages?.let(::addAll)
+                    addAll(VideoCopies.languagesIn(item.caption))
+                }
+                if (isEmpty()) {
+                    addAll(VideoCopies.languagesIn(item.title))
+                }
+            }.toList()
+            val tracks = if (fromName.tracks.isNotEmpty()) fromName.tracks else fromCaption?.tracks.orEmpty()
+            return ParsedFacts(
+                height = height,
+                quality = quality,
+                videoCodec = fromName.videoCodec ?: fromCaption?.videoCodec,
+                dynamicRange = fromName.dynamicRange ?: fromCaption?.dynamicRange,
+                source = fromName.source ?: fromCaption?.source,
+                languages = langs,
+                audio = fromName.audio ?: fromCaption?.audio,
+                hasSubtitles = MediaFacts.Track.Subtitles in tracks || SUBTITLE_HINT.containsMatchIn(primaryText) ||
+                    (item.caption.isNotBlank() && SUBTITLE_HINT.containsMatchIn(item.caption)),
+            )
+        }
+
+        private val SUBTITLE_HINT = Regex("""(?<![a-z0-9])(?:esub|esubs|msub|msubs|subs?|subtitled)(?![a-z0-9])""", RegexOption.IGNORE_CASE)
+    }
+
+    private class ParsedFacts(
+        val height: Int?,
+        val quality: String?,
+        val videoCodec: String?,
+        val dynamicRange: String?,
+        val source: String?,
+        val languages: List<String>,
+        val audio: String?,
+        val hasSubtitles: Boolean,
+    )
+
+    private data class RowKey(
+        val chatId: Long,
+        val height: Int?,
+        val videoCodec: String?,
+        val dynamicRange: String?,
+        val source: String?,
+        val languages: List<String>,
+        val audio: String?,
+        val hasSubtitles: Boolean,
+        val sizeBytes: Long,
+        val durationSec: Int,
+        val postedDay: Int?,
+        val locality: MediaItem.Locality,
+        val canBeSaved: Boolean,
+    )
+}
 
 /**
  * The copies a page knew of, handed to the player it opens: a film's [MediaItem.versions], which

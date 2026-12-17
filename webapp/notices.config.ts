@@ -58,10 +58,13 @@ function ffmpeg(): string {
         'How they are built, with the code that joins them to FFmpeg:',
         'https://github.com/Vanilagy/mediabunny/tree/main/packages (ac3, dts, aac-encoder)',
         '',
-        "AVI files are read and their pictures and sound decoded by TMPlayer's own build of FFmpeg 9.0",
-        '(libavformat, libavcodec, libavutil) made with libav.js 6.10.9.0 (Yahweasel, 0BSD-style wrapper)',
-        'and emfiberthreads 1.3 (0BSD), no GPL parts: the separate files libav/libav-6.10.9.0-tmplayer.*,',
-        'loaded only when an AVI file plays, so they can be replaced with your own build of the same names.',
+        "AVI, FLV, WMV, RealMedia and VOB files, and pictures or sound the browser cannot decode, are read",
+        "and decoded by TMPlayer's own two builds of FFmpeg 9.0 (libavformat, libavcodec, libavutil,",
+        'libswresample) made with libav.js 6.10.9.0 (Yahweasel, 0BSD-style wrapper) and emfiberthreads 1.3',
+        '(0BSD), no GPL parts: the separate files libav/libav-6.10.9.0-tmplayer.* (containers, pictures and',
+        'sound) and libav/libav-6.10.9.0-tmplayer-sound.* (sound only), each with a .mvp.wasm lowered by',
+        'Binaryen for older TVs. They load only when a video needs them, so they can be replaced with your',
+        'own builds of the same names.',
         'The exact sources (FFmpeg, libav.js, emfiberthreads) and the build script are served beside them:',
         '/libav/sources/ (README.txt there), and are in TMPlayer\'s repository under webapp/libav/.',
         '',
@@ -92,6 +95,18 @@ function fonts(): string {
         'Source: https://github.com/google/fonts (ofl/notosans*), cut by ui/fonts/subtitle-fonts.py',
         '',
         text('OFL-Noto.txt'),
+    ].join('\n')
+}
+
+/** Manrope, the heading and title face (public/fonts, src/styles.css). */
+function displayFont(): string {
+    return [
+        'Manrope',
+        'Licence: SIL Open Font License 1.1',
+        'In fonts/Manrope-*.woff2, for headings and the text title of a video without a logo.',
+        'Source: https://github.com/googlefonts/manrope',
+        '',
+        text('OFL-Manrope.txt'),
     ].join('\n')
 }
 
@@ -138,7 +153,7 @@ export function notices(extra: () => string[] = () => []): { page: Plugin[]; wor
             if (found.size === 0) this.error('rollup-plugin-license found no packages: the notices would be empty')
             const rule = '-'.repeat(80)
             const deps = [...found.values()].sort((a, b) => a.name!.localeCompare(b.name!))
-            const body = [own(), ...deps.map(entry), ...extra(), ffmpeg(), kotlin(), fonts(), text('LGPL-2.1.txt'), text('Apache-2.0.txt')]
+            const body = [own(), ...deps.map(entry), ...extra(), ffmpeg(), kotlin(), fonts(), displayFont(), text('LGPL-2.1.txt'), text('Apache-2.0.txt')]
             this.emitFile({ type: 'asset', fileName: 'licenses.txt', source: `${body.join(`\n\n${rule}\n\n`)}\n` })
         },
     }

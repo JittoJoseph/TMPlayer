@@ -72,6 +72,11 @@ class SettingsBook(private val kv: KeyValueStore) : AllowedChatsSource, Correcti
 
     suspend fun setReduceMotion(value: Boolean) = kv.edit { it[REDUCE_MOTION] = value }
 
+    /** As SettingsStore.highContrastFocus (T8): the television's thicker focus ring with an outer line. */
+    val highContrastFocus: Flow<Boolean> = read { it.flag(HIGH_CONTRAST_FOCUS) ?: false }
+
+    suspend fun setHighContrastFocus(value: Boolean) = kv.edit { it[HIGH_CONTRAST_FOCUS] = value }
+
     val uiScale: Flow<UiScale> = read { UiScale.from(it.string(UI_SCALE)) }
 
     suspend fun setUiScale(value: UiScale) = kv.edit { it[UI_SCALE] = value.name }
@@ -104,10 +109,13 @@ class SettingsBook(private val kv: KeyValueStore) : AllowedChatsSource, Correcti
     }
 
     /** As SettingsStore.setAddedChats: an empty choice is still an answer, so the key stays. */
-    suspend fun setAddedChats(chats: List<AddedChat>) {
+    suspend fun setAddedChats(chats: List<AddedChat>) = setAddedChoice(AddedChoice(AddedMode.Picked, chats))
+
+    /** As SettingsStore.setAddedChoice: under All the kept picks stay beside the switch (HX86). */
+    suspend fun setAddedChoice(choice: AddedChoice) {
         kv.edit {
-            it[AddedChats.KEY] = AddedChats.encode(chats)
-            it[AddedChats.MODE_KEY] = AddedChats.MODE_PICKED
+            it[AddedChats.KEY] = AddedChats.encode(choice.chats)
+            it[AddedChats.MODE_KEY] = if (choice.mode == AddedMode.All) AddedChats.MODE_ALL else AddedChats.MODE_PICKED
         }
     }
 
@@ -127,6 +135,17 @@ class SettingsBook(private val kv: KeyValueStore) : AllowedChatsSource, Correcti
         kv.edit { e ->
             val now = AddedChoice(AddedChats.modeOf(e[AddedChats.MODE_KEY] as? String), AddedChats.decode(e[AddedChats.KEY] as? String))
             val next = AddedChats.removing(now, chatId, everything)
+            if (next == now) return@edit
+            e[AddedChats.KEY] = AddedChats.encode(next.chats)
+            e[AddedChats.MODE_KEY] = AddedChats.MODE_PICKED
+        }
+    }
+
+    /** As SettingsStore.turnOffAllChats. */
+    suspend fun turnOffAllChats(everything: List<ChatSummary>, listComplete: Boolean) {
+        kv.edit { e ->
+            val now = AddedChoice(AddedChats.modeOf(e[AddedChats.MODE_KEY] as? String), AddedChats.decode(e[AddedChats.KEY] as? String))
+            val next = AddedChats.turningOffAll(now, everything, listComplete)
             if (next == now) return@edit
             e[AddedChats.KEY] = AddedChats.encode(next.chats)
             e[AddedChats.MODE_KEY] = AddedChats.MODE_PICKED
@@ -240,20 +259,64 @@ class SettingsBook(private val kv: KeyValueStore) : AllowedChatsSource, Correcti
         if (sort == VideoSort.DEFAULT) e.remove(videoSortKey(chatId)) else e[videoSortKey(chatId)] = sort.name
     }
 
-    val minSizeBytes: Flow<Long> = read { it.long(MIN_SIZE) ?: SizeFilter.DEFAULT_MIN }
-    val maxSizeBytes: Flow<Long> = read { it.long(MAX_SIZE) ?: SizeFilter.DEFAULT_MAX }
+    val minSizeBytes: Flow<Long> = read { SizeFilter.effectiveMin(it.long(MIN_SIZE)) }
+    val maxSizeBytes: Flow<Long> = read { SizeFilter.effectiveMax(it.long(MAX_SIZE)) }
 
-    suspend fun setMinSizeBytes(value: Long) = kv.edit { e ->
-        e[MIN_SIZE] = SizeFilter.clampMin(value, e.long(MAX_SIZE) ?: SizeFilter.DEFAULT_MAX)
+    suspend fun setHideSmallClips(on: Boolean): SizeFilter.SizeCheck {
+        var result = SizeFilter.SizeCheck(null, null)
+        kv.edit { e ->
+            val floor = SizeFilter.clipSwitchFloor(e.long(MIN_SIZE), on)
+            result = SizeFilter.checkMin(floor, SizeFilter.effectiveMax(e.long(MAX_SIZE)))
+            if (!result.accepted) return@edit
+            val stored = result.stored
+            if (stored != null) e[MIN_SIZE] = stored else e.remove(MIN_SIZE)
+        }
+        return result
     }
 
-    suspend fun setMaxSizeBytes(value: Long) = kv.edit { e ->
-        e[MAX_SIZE] = SizeFilter.clampMax(value, e.long(MIN_SIZE) ?: SizeFilter.DEFAULT_MIN)
+    suspend fun setMinSizeBytes(value: Long): SizeFilter.SizeCheck {
+        var result = SizeFilter.SizeCheck(null, null)
+        kv.edit { e ->
+            result = SizeFilter.checkMin(value, SizeFilter.effectiveMax(e.long(MAX_SIZE)))
+            if (!result.accepted) return@edit
+            val stored = result.stored
+            if (stored != null) e[MIN_SIZE] = stored else e.remove(MIN_SIZE)
+        }
+        return result
+    }
+
+    suspend fun setMaxSizeBytes(value: Long): SizeFilter.SizeCheck {
+        var result = SizeFilter.SizeCheck(null, null)
+        kv.edit { e ->
+            result = SizeFilter.checkMax(value, SizeFilter.effectiveMin(e.long(MIN_SIZE)))
+            if (!result.accepted) return@edit
+            val stored = result.stored
+            if (stored != null) e[MAX_SIZE] = stored else e.remove(MAX_SIZE)
+        }
+        return result
+    }
+
+    suspend fun resetSizeLimits() = kv.edit { e ->
+        e.remove(MIN_SIZE)
+        e.remove(MAX_SIZE)
     }
 
     val autoplayNext: Flow<Boolean> = read { it.flag(AUTOPLAY_NEXT) ?: true }
 
     suspend fun setAutoplayNext(value: Boolean) = kv.edit { it[AUTOPLAY_NEXT] = value }
+
+    // Play the chat in order, and Repeat this video (EG-F30, EG-F52): the SettingsStore's keys.
+    val playChatOrder: Flow<Boolean> = read { it.flag(PLAY_CHAT_ORDER) ?: false }
+
+    suspend fun setPlayChatOrder(value: Boolean) = kv.edit { it[PLAY_CHAT_ORDER] = value }
+
+    val playAllSkipWatched: Flow<Boolean> = read { it.flag(PLAY_ALL_SKIP_WATCHED) ?: false }
+
+    suspend fun setPlayAllSkipWatched(value: Boolean) = kv.edit { it[PLAY_ALL_SKIP_WATCHED] = value }
+
+    val keepRepeat: Flow<Boolean> = read { it.flag(KEEP_REPEAT) ?: false }
+
+    suspend fun setKeepRepeat(value: Boolean) = kv.edit { it[KEEP_REPEAT] = value }
 
     val lastChatId: Flow<Long> = read { it.long(LAST_CHAT) ?: 0L }
 
@@ -418,6 +481,7 @@ class SettingsBook(private val kv: KeyValueStore) : AllowedChatsSource, Correcti
         const val ACCENT = "accent"
         const val LANGUAGE = "language"
         const val REDUCE_MOTION = "reduce_motion"
+        const val HIGH_CONTRAST_FOCUS = "high_contrast_focus"
         const val UI_SCALE = "ui_scale"
         const val APP_PIN = "app_pin"
         const val PIN_FAILURES = "app_pin_failures"
@@ -432,6 +496,9 @@ class SettingsBook(private val kv: KeyValueStore) : AllowedChatsSource, Correcti
         const val MIN_SIZE = "min_size_bytes"
         const val MAX_SIZE = "max_size_bytes"
         const val AUTOPLAY_NEXT = "autoplay_next"
+        const val PLAY_CHAT_ORDER = "play_chat_order"
+        const val PLAY_ALL_SKIP_WATCHED = "play_all_skip_watched"
+        const val KEEP_REPEAT = "keep_repeat"
         const val LAST_CHAT = "last_chat"
         const val RECENT_SEARCHES = "recent_searches"
         const val REMEMBER_SEARCHES = "remember_searches"

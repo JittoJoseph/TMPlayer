@@ -1,8 +1,11 @@
 package com.tmplayer.online
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -47,6 +50,7 @@ class OnlineMetadataTest {
         lang: String = "en",
         enabled: Boolean = true,
         cache: MetadataCache = MetadataCache(File(dir, "cache"), now = { clock }),
+        metaProxy: String = "",
     ): OnlineMetadata {
         val store = MetadataStore(File(dir, "metadata.properties"))
         store.update { it.copy(enabled = enabled) }
@@ -59,6 +63,8 @@ class OnlineMetadataTest {
             now = { clock },
             sleep = { clock += it },
             language = { lang },
+            // The APIs' own answers here; MetaProxyTest covers the cache in front of them.
+            metaProxy = metaProxy,
         )
     }
 
@@ -93,9 +99,28 @@ class OnlineMetadataTest {
         assertEquals("A giant rabbit has had enough.", info.overview)
         assertEquals("https://image.tmdb.org/t/p/w342/bbb.jpg", info.posterUrl)
         assertEquals("https://image.tmdb.org/t/p/w780/bbb-wide.jpg", info.backdropUrl)
-        val sent = http.requests.single().url
+        val sent = http.requests.first().url
         assertTrue(sent, "query=Big+Buck+Bunny" in sent && "year=2008" in sent && "language=en-US" in sent)
         assertTrue("the key travels as api_key", "api_key=build-key" in sent)
+    }
+
+    @Test
+    fun anEpisodeWhoseNameHoldsNoneOfTheFilesGuestsLosesItsWords() = runBlocking {
+        val igl = """{"results":[{"id":777,"name":"India's Got Latent","original_name":"India's Got Latent",
+            "first_air_date":"2024-01-01","overview":"A comedy show.","poster_path":"/igl.jpg"}]}"""
+        http.on("search/tv") { igl }
+        http.on("tv/777/season/2/episode/9") { """{"name":"Ft. Raftaar, Balraj Ghai","overview":"Other guests.","still_path":"/s.jpg"}""" }
+        val other = (metadata().lookup(query("Indias.Got.Latent.S02E09.Exclusive.Ft.Huma.Qureshi.Krushna.Abhishek.720p.mkv")) as MetaResult.Found).info
+        assertEquals("India's Got Latent", other.title)
+        assertEquals("A comedy show.", other.overview)
+        assertEquals("", other.episode?.name)
+        assertEquals("", other.episode?.overview)
+        assertEquals(null, other.episode?.stillUrl)
+        assertEquals(9, other.episode?.number)
+        val same = (metadata().lookup(query("Indias.Got.Latent.S02E09.Ft.Raftaar.Balraj.Ghai.720p.mkv")) as MetaResult.Found).info
+        assertEquals("Ft. Raftaar, Balraj Ghai", same.episode?.name)
+        val plain = (metadata().lookup(query("Indias.Got.Latent.S02E09.720p.mkv")) as MetaResult.Found).info
+        assertEquals("Ft. Raftaar, Balraj Ghai", plain.episode?.name)
     }
 
     @Test
@@ -103,7 +128,7 @@ class OnlineMetadataTest {
         http.on("search/movie") { bunnySearch }
         val token = "eyJ" + "a".repeat(60)
         metadata(key = token).lookup(query("Big Buck Bunny (2008).mp4"))
-        val sent = http.requests.single()
+        val sent = http.requests.first()
         assertFalse(token in sent.url)
         assertEquals("Bearer $token", sent.headers["Authorization"])
     }
@@ -156,7 +181,8 @@ class OnlineMetadataTest {
         http.on("graphql.anilist.co") { frieren }
         val q = query("[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv")
         assertTrue("fansub shapes read as anime", q.anime)
-        val info = (metadata().lookup(q) as MetaResult.Found).info
+        // The show alone: an episode's name is also asked for, from the episode guide (AnimeEpisodesTest).
+        val info = (metadata().lookup(q.showOnly()) as MetaResult.Found).info
         assertEquals(MetaProvider.AniList, info.provider)
         assertEquals("Frieren: Beyond Journey's End", info.title)
         assertEquals("An elf mage\noutlives her friends.", info.overview)
@@ -206,6 +232,168 @@ class OnlineMetadataTest {
         assertEquals("https://image.tmdb.org/t/p/w342/loki.jpg", info.posterUrl)
     }
 
+    private fun tvmazeAkas(name: String, akas: String) =
+        """{"id":7,"name":"$name","premiered":"2021-03-01","summary":"<p>x</p>","_embedded":{"akas":$akas}}"""
+
+    @Test
+    fun aTvMazeShowIsAcceptedByOneOfItsOtherNames() = runBlocking {
+        http.on("singlesearch/shows") { tvmazeAkas("Guardian: The Lonely and Great God", """[{"name":"Goblin"},{"name":"Dokkaebi"}]""") }
+        val info = (metadata(key = "").lookup(query("Goblin.S01E01.mkv")) as MetaResult.Found).info
+        assertEquals(MetaProvider.TvMaze, info.provider)
+        assertEquals("Guardian: The Lonely and Great God", info.title)
+        assertTrue("embed=akas" in http.requests.first { "singlesearch" in it.url }.url)
+    }
+
+    @Test
+    fun aTrailingCountryTagIsDroppedBeforeComparing() = runBlocking {
+        http.on("singlesearch/shows") { tvmazeAkas("Shameless (US)", "[]") }
+        val info = (metadata(key = "").lookup(query("Shameless.S01E01.mkv")) as MetaResult.Found).info
+        assertEquals("Shameless (US)", info.title)
+        assertEquals("Shameless", TvMazeApi.withoutCountryTag("Shameless (US)"))
+        assertEquals("Skins UK", TvMazeApi.withoutCountryTag("Skins UK"))
+        assertEquals("Skins Original Cast", TvMazeApi.withoutCountryTag("Skins Original Cast UK"))
+        assertEquals("This Is Us", TvMazeApi.withoutCountryTag("This Is Us"))
+        assertEquals("THIS IS US", TvMazeApi.withoutCountryTag("THIS IS US"))
+        assertEquals("Shameless US", TvMazeApi.withoutCountryTag("Shameless US"))
+        assertEquals("", TvMazeApi.withoutCountryTag(""))
+        assertEquals("   ", TvMazeApi.withoutCountryTag("   "))
+        assertEquals("US", TvMazeApi.withoutCountryTag("US"))
+        assertEquals("(US)", TvMazeApi.withoutCountryTag("(US)"))
+        assertEquals("Focus", TvMazeApi.withoutCountryTag("Focus"))
+    }
+
+    @Test
+    fun garbageOtherNamesFromTvMazeAreSafe() = runBlocking {
+        val huge = (1..500).joinToString(",", "[", "]") { """{"name":"Alias $it"}""" }
+        val cases = listOf(huge, "[]", "null", "\"akas\"", "[1,null,\"x\",[],{}]", """[{"name":null},{"name":""},{"name":"<html>junk</html>"}]""", "<html>nope</html>")
+        for (akas in cases) {
+            val local = FakeHttp()
+            local.on("singlesearch/shows") { tvmazeAkas("Harbour Notes", akas) }
+            val reply = TvMazeApi(local, RateLimiter(0, { clock }, { clock += it }), "test").show("Harbour Notes")
+            if (reply is MetaReply.Ok) {
+                val names = reply.value?.names.orEmpty()
+                assertTrue(names.size <= 2 * (TvMazeApi.MAX_AKAS + 1))
+                assertEquals("Harbour Notes", names.firstOrNull())
+            }
+        }
+        val htmlBody = FakeHttp().apply { on("singlesearch/shows") { "<html>blocked</html>" } }
+        assertTrue(TvMazeApi(htmlBody, RateLimiter(0, { clock }, { clock += it }), "test").show("x") is MetaReply.Failed)
+    }
+
+    private fun tvmazeBridge(premiered: String = "2021-03-01", externals: String = """{"thetvdb":71663,"imdb":"tt0096697"}""") =
+        """{"id":7,"name":"Harbour Notes","premiered":"$premiered","summary":"<p>x</p>","externals":$externals}"""
+
+    private val harbourTmdb = """{"id":555,"name":"Harbour Notes","original_name":"Harbour Notes","first_air_date":"2021-03-01",
+        "overview":"A town by the sea.","poster_path":"/hn.jpg","backdrop_path":"/hn-wide.jpg"}"""
+
+    @Test
+    fun aTvMazeMatchIsAnsweredByTmdbThroughItsImdbIdWithArtAndLogo() = runBlocking {
+        http.on("singlesearch/shows") { tvmazeBridge() }
+        http.on("find/tt0096697") { """{"movie_results":[],"tv_results":[{"id":555}]}""" }
+        http.on("tv/555/images") { """{"logos":[{"file_path":"/logo.png","iso_639_1":"en","width":500,"height":200,"aspect_ratio":2.5,"vote_average":5.0,"vote_count":3}]}""" }
+        http.on("tv/555") { harbourTmdb }
+        val online = metadata()
+        val info = (online.lookup(query("Harbour Notes S01E01.mp4")) as MetaResult.Found).info
+        assertEquals(MetaProvider.Tmdb, info.provider)
+        assertEquals("555", info.id)
+        assertEquals("https://image.tmdb.org/t/p/w780/hn-wide.jpg", info.backdropUrl)
+        assertNotNull(online.logo(info))
+        assertEquals(0, http.count("find/71663"))
+    }
+
+    @Test
+    fun theTvdbNumberBridgesWhenTvMazeListsNoImdbId() = runBlocking {
+        http.on("singlesearch/shows") { tvmazeBridge(externals = """{"thetvdb":71663,"imdb":null}""") }
+        http.on("find/71663") { """{"tv_results":[{"id":555}]}""" }
+        http.on("tv/555") { harbourTmdb }
+        val info = (metadata().lookup(query("Harbour Notes S01E01.mp4")) as MetaResult.Found).info
+        assertEquals(MetaProvider.Tmdb, info.provider)
+        assertTrue("external_source=tvdb_id" in http.requests.first { "find/" in it.url }.url)
+    }
+
+    @Test
+    fun aTvMazeMatchStaysWhenTmdbKnowsNoShowOrHasItFromAnotherYear() = runBlocking {
+        http.on("singlesearch/shows") { tvmazeBridge() }
+        http.on("find/") { """{"movie_results":[],"tv_results":[]}""" }
+        assertEquals(MetaProvider.TvMaze, (metadata().lookup(query("Harbour Notes S01E01.mp4")) as MetaResult.Found).info.provider)
+
+        http.requests.clear()
+        http.rules.clear()
+        http.on("singlesearch/shows") { tvmazeBridge() }
+        http.on("find/tt0096697") { """{"tv_results":[{"id":555}]}""" }
+        http.on("tv/555") { harbourTmdb.replace("2021-03-01", "2009-03-01") }
+        val again = metadata(cache = MetadataCache(File(dir, "cache2"), now = { clock }))
+        assertEquals(MetaProvider.TvMaze, (again.lookup(query("Harbour Notes S01E01.mp4")) as MetaResult.Found).info.provider)
+    }
+
+    @Test
+    fun garbageExternalsFromTvMazeAreNeverAsked() = runBlocking {
+        val garbage = listOf("null", "[]", """{"imdb":"not-an-id","thetvdb":"x"}""", """{"imdb":"tt1","thetvdb":-5}""", """{"imdb":"tt0096697/../../account","thetvdb":99999999999}""", "7", "\"<html>\"")
+        for (externals in garbage) {
+            val local = FakeHttp()
+            local.on("singlesearch/shows") { tvmazeBridge(externals = externals) }
+            val show = (TvMazeApi(local, RateLimiter(0, { clock }, { clock += it }), "test").show("Harbour Notes") as MetaReply.Ok).value
+            assertNull(externals, show?.imdbId)
+            assertNull(externals, show?.tvdbId)
+        }
+    }
+
+    @Test
+    fun aSubtitledTitleThatFindsNothingIsAskedByItsTitleAloneOnce() = runBlocking {
+        http.on("query=Harbour+Notes%3A") { """{"results":[]}""" }
+        http.on("search/tv") { harbourSearch }
+        val info = (metadata().lookup(query("Harbour Notes: The Long Tide S01E01.mkv")) as MetaResult.Found).info
+        assertEquals("Harbour Notes", info.title)
+        assertEquals(2, http.count("search/tv"))
+        val dashed = (metadata().lookup(query("Harbour Notes - The Long Tide S01E02.mkv")) as MetaResult.Found).info
+        assertEquals("555", dashed.id)
+    }
+
+    @Test
+    fun aSubtitleSearchNeverAsksAThirdTimeAndShortHeadsAreNotRetried() = runBlocking {
+        http.on("search/tv") { """{"results":[]}""" }
+        http.on("search/movie") { """{"results":[]}""" }
+        assertTrue(metadata().lookup(query("Harbour Notes: The Long Tide S01E01.mkv")) is MetaResult.NoMatch)
+        assertEquals(2, http.count("search/tv"))
+        http.requests.clear()
+        assertTrue(metadata().lookup(query("Tide: The Long Night S01E01.mkv")) is MetaResult.NoMatch)
+        assertEquals(1, http.count("search/tv"))
+        assertEquals(null, MetaMatch.titleBeforeSubtitle("Star: Wars"))
+        assertEquals(null, MetaMatch.titleBeforeSubtitle("Abcdefgh: Sequel"))
+        assertEquals("Harbour Notes", MetaMatch.titleBeforeSubtitle("Harbour Notes: Tides"))
+        assertEquals("Harbour Notes", MetaMatch.titleBeforeSubtitle("Harbour Notes - Tides"))
+        for (garbage in listOf("", ":", " : ", "Harbour Notes:", "Harbour Notes: ", "- - -", "a: b: c", "\u0000: \u0000", ": ".repeat(2000))) {
+            MetaMatch.titleBeforeSubtitle(garbage)
+        }
+    }
+
+    @Test
+    fun aTitleWithNoLogoAsksTwiceOnceAndNeverAgain() = runBlocking {
+        val show = MetaInfo(MetaProvider.Tmdb, "11", MetaKind.Show, "No Logo", 2024)
+        http.on("tv/11/images") { """{"logos":[]}""" }
+        val online = metadata()
+        assertEquals(null, online.logo(show))
+        assertEquals(null, online.logo(show))
+        assertEquals(2, http.count("tv/11/images"))
+    }
+
+    @Test
+    fun garbageInputsToTheNewTitleParsersAreSafe() {
+        for (g in listOf("", "A: ", ": B", ":", "::::::::", "a:b:c:d:e:f:g:h", "x".repeat(10_000), "Harbour Notes: ".repeat(2_000), "Harbour Notes - ".repeat(2_000))) {
+            val head = MetaMatch.titleBeforeSubtitle(g)
+            assertTrue(head == null || head.length <= g.length)
+            TvMazeApi.withoutCountryTag(g)
+        }
+        assertEquals(null, MetaMatch.titleBeforeSubtitle("A: "))
+        assertEquals(null, MetaMatch.titleBeforeSubtitle(": B"))
+        val base = MetaInfo(MetaProvider.Tmdb, "1", MetaKind.Show, "T")
+        for (bad in listOf("x1", "", "5", "a".repeat(500), "m l")) {
+            assertEquals(bad, "", MetaInfo.fromJson(base.toJson().put("original", bad))?.originalLanguage)
+        }
+        assertEquals("ml", MetaInfo.fromJson(base.copy(originalLanguage = "ml").toJson())?.originalLanguage)
+        assertEquals("", MetaInfo.fromJson(base.toJson().put("original", 12345))?.originalLanguage)
+    }
+
     @Test
     fun aSecondSeasonEpisodeFindsItsShowOnTvMazeToo() = runBlocking {
         http.on("singlesearch/shows") {
@@ -230,6 +418,28 @@ class OnlineMetadataTest {
         // Kept, so the next look costs nothing.
         assertEquals(MetaResult.NoMatch, online.lookup(q))
         assertEquals(1, http.count("search/movie"))
+    }
+
+    @Test
+    fun squashedWordsMatchAcrossApostrophesHyphensInitialsAndGluedNumbers() {
+        fun ok(a: String, b: String, year: Int? = null) = MetaMatch.accepts(a, year, listOf(b), year)
+        assertTrue(ok("Indias Got Latent", "India's Got Latent"))
+        assertTrue(ok("Indias Got Latent", "India\u2019s Got Latent"))
+        assertTrue(ok("Indias Got Latent", "India\u02BCs Got Latent"))
+        assertTrue(ok("The Queens Gambit", "The Queen's Gambit"))
+        assertTrue(ok("Spiderman No Way Home", "Spider-Man: No Way Home"))
+        assertTrue(ok("KGF Chapter 2", "K.G.F: Chapter 2"))
+        assertTrue(ok("Stree2", "Stree 2", 2024))
+        assertTrue(ok("dAmelie", "d'Amelie"))
+        assertFalse(ok("Indias Got Latent", "India's Got Talent"))
+        assertFalse(ok("A B", "AB"))
+        assertFalse(ok("Bat Man", "Batman"))
+        assertTrue("a year agreeing lowers the bar to 6", ok("Bat Man", "Batman", 1989))
+        assertFalse(ok("x".repeat(300), "y".repeat(300)))
+        assertFalse(ok("\uD83D\uDE00\uD83D\uDE00", "\uD83D\uDE00"))
+        val q = MetaQuery(title = "Indias Got Latent", kind = MetaKind.Show)
+        val c = MetaCandidate("1", listOf("India's Got Latent"), null, "", null, null)
+        assertEquals(16, MetaPick.score(q, c))
     }
 
     @Test
@@ -288,7 +498,7 @@ class OnlineMetadataTest {
 
     @Test
     fun aRefusedKeyTurnsTmdbOffButShowsStillComeFromTvMaze() = runBlocking {
-        http.on("themoviedb", code = 401) { """{"status_code":7,"status_message":"Invalid API key"}""" }
+        http.on("themoviedb", code = 401) { """{"status_code":7,"status_message":"Invalid API key: You must be granted a valid key.","success":false}""" }
         http.on("singlesearch/shows") { """{"id":9,"name":"Harbour Notes","premiered":"2021-01-01","summary":"By the sea."}""" }
         val online = metadata()
         assertEquals(MetaResult.Unavailable, online.lookup(query("Big.Buck.Bunny.2008.mkv")))
@@ -306,6 +516,20 @@ class OnlineMetadataTest {
         // The build's key is tried again after a day.
         online.setOwnKey("")
         assertEquals(TmdbState.AppKey, online.tmdbState())
+    }
+
+    @Test
+    fun aBlockPagesForbiddenIsNotARefusedKeyAndNothingIsKept() = runBlocking {
+        // A carrier's block page (Jio, 2026-12-07): a 403 in HTML, then the network lets TMDB through.
+        http.on("themoviedb", code = 403) { "<html><body>Blocked by your network</body></html>" }
+        val online = metadata()
+        assertEquals(MetaResult.Unavailable, online.lookup(query("Big.Buck.Bunny.2008.mkv")))
+        assertEquals(TmdbState.AppKey, online.tmdbState())
+        assertEquals("", online.store.now.refusedKey)
+        assertEquals(0L, online.cacheBytes())
+        http.rules.clear()
+        http.on("search/movie") { bunnySearch }
+        assertTrue(online.lookup(query("Big.Buck.Bunny.2008.mkv")) is MetaResult.Found)
     }
 
     @Test
@@ -436,7 +660,10 @@ class OnlineMetadataTest {
         http.on("search/movie") { bunnySearch.replace("A giant rabbit has had enough.", "Un conejo gigante.") }
         val info = (metadata(lang = "es").lookup(query("Big.Buck.Bunny.2008.mkv")) as MetaResult.Found).info
         assertEquals("Un conejo gigante.", info.overview)
-        assertEquals("es", info.language)
+        // Asked with a region, as TMDB wants: bare Spanish is es-MX here (the app's own es-419
+        // has no TMDB tag).
+        assertEquals("es-MX", info.language)
+        assertTrue(http.requests.all { "language=es-MX" in it.url || "language=" !in it.url })
         // The search, then the title in Spanish with its posters; no English call.
         assertEquals(2, http.requests.size)
         assertEquals(0, http.count("language=en-US"))
@@ -474,9 +701,8 @@ class OnlineMetadataTest {
         assertEquals("Le Fabuleux Destin d'Amélie Poulain", info.title)
         assertEquals("the overview the English search gave, with no third call", "At a tiny Parisian café...", info.overview)
         assertEquals("en-US", info.language)
-        // No Arabic poster: the best English or wordless one, not the badge or the banner,
-        // and not the French one TMDB itself would name.
-        assertEquals("https://image.tmdb.org/t/p/w342/en-top.jpg", info.posterUrl)
+        // T1.22: textless poster beats English and original-language posters, ignoring badges and banners.
+        assertEquals("https://image.tmdb.org/t/p/w342/none.jpg", info.posterUrl)
         val localized = http.requests.single { "movie/194" in it.url }.url
         assertTrue(localized, "append_to_response=images" in localized && "include_image_language=ar,en,null,fr" in localized)
         assertEquals(0, http.count("movie/194?language=en-US"))
@@ -504,11 +730,13 @@ class OnlineMetadataTest {
     }
 
     @Test
-    fun englishAsksOnceWithNoPosterCall() = runBlocking {
+    fun englishAlsoAsksImagesForTextlessFirstArt() = runBlocking {
         http.on("search/movie") { amelieSearchEn }
+        http.on("movie/194?language=en-US") { amelieLocalizedAr }
         val info = (metadata(lang = "en").lookup(query("Amelie.2001.mkv")) as MetaResult.Found).info
-        assertEquals("https://image.tmdb.org/t/p/w342/en-top.jpg", info.posterUrl)
-        assertEquals(1, http.requests.size)
+        assertEquals("https://image.tmdb.org/t/p/w342/none.jpg", info.posterUrl)
+        val localized = http.requests.single { "movie/194" in it.url }.url
+        assertTrue(localized, "append_to_response=images" in localized && "include_image_language=en,null,fr" in localized)
     }
 
     @Test
@@ -516,6 +744,25 @@ class OnlineMetadataTest {
         val q = query("Amelie.2001.mkv")
         assertEquals("Film|amelie|2001||||en-US", q.cacheKey("en-US"))
         assertEquals("Film|amelie|2001||||ar+en", q.cacheKey("ar"))
+    }
+
+    @Test
+    fun theFilesAudioLanguagesArePartOfTheKeyOnlyWhenThereAreSome() {
+        val tamil = MetaQuery(title = "Idiot", year = 2022, languages = listOf("ta"))
+        val hindi = tamil.copy(languages = listOf("hi"))
+        val none = tamil.copy(languages = emptyList())
+        assertEquals("Film|idiot|2022||||en-US|ta", tamil.cacheKey("en-US"))
+        assertEquals("Film|idiot|2022||||ar+en|hi", hindi.cacheKey("ar"))
+        assertEquals("Film|idiot|2022||||en-US", none.cacheKey("en-US"))
+        assertNotEquals(tamil.cacheKey("en-US"), hindi.cacheKey("en-US"))
+    }
+
+    @Test
+    fun audioLanguagesInAnyOrderShareOneKey() {
+        val a = MetaQuery(title = "Idiot", year = 2022, languages = listOf("ta", "hi"))
+        val b = a.copy(languages = listOf("hi", "ta"))
+        assertEquals("Film|idiot|2022||||en-US|hi-ta", a.cacheKey("en-US"))
+        assertEquals(a.cacheKey("en-US"), b.cacheKey("en-US"))
     }
 
     @Test
@@ -535,6 +782,25 @@ class OnlineMetadataTest {
         assertEquals("en-US", online.tmdbLanguage(""))
         assertEquals("ml", online.tmdbLanguage("ml"))
         assertEquals("pt-BR", online.tmdbLanguage("pt-BR"))
+    }
+
+    @Test
+    fun tmdbAlwaysGetsTheRegionalTag() {
+        val online = metadata()
+        // Bare Portuguese is Portugal's (Vaiana); Brazil's (Moana) needs the region.
+        assertEquals("pt-BR", online.tmdbLanguage("pt"))
+        assertEquals("pt-BR", online.tmdbLanguage("pt_br"))
+        assertEquals("pt-PT", online.tmdbLanguage("pt-PT"))
+        // TMDB has no es-419: the Latin American catalogue asks in Mexico's Spanish.
+        assertEquals("es-MX", online.tmdbLanguage("es-419"))
+        assertEquals("es-MX", online.tmdbLanguage("es"))
+        assertEquals("es-ES", online.tmdbLanguage("es-ES"))
+        assertEquals("zh-CN", online.tmdbLanguage("zh"))
+        assertEquals("zh-TW", online.tmdbLanguage("zh-Hant"))
+        assertEquals("zh-TW", online.tmdbLanguage("zh-TW"))
+        assertEquals("fr-CA", online.tmdbLanguage("fr_ca"))
+        assertEquals("de", online.tmdbLanguage("de"))
+        assertEquals("en-US", online.tmdbLanguage("en-GB"))
     }
 
     @Test
@@ -579,6 +845,444 @@ class OnlineMetadataTest {
         val info = (metadata().lookup(query("Scam 1992 (2020) Complete Hindi 720p WEB-DL.mkv")) as MetaResult.Found).info
         assertEquals(MetaKind.Show, info.kind)
         assertEquals("96648", info.id)
+    }
+
+    @Test
+    fun alternativeTitlesResolveTopTwoCandidatesOnPrimaryMissAndRejectWrongYears() = runBlocking {
+        http.on("search/tv") {
+            """{"results":[
+                {"id":67915,"name":"Guardian: The Lonely and Great God","original_name":"쓸쓸하고 찬란하神","first_air_date":"2016-12-02","original_language":"ko"},
+                {"id":2,"name":"Other Show","original_name":"Other Show","first_air_date":"2020-01-01","original_language":"en"}
+            ]}"""
+        }
+        http.on("tv/67915/alternative_titles") { """{"id":67915,"results":[{"iso_3166_1":"KR","title":"Goblin"}]}""" }
+        http.on("tv/67915/season/1/episode/1") { """{"name":"Episode 1","overview":"First."}""" }
+        val goblin = (metadata().lookup(query("Goblin.S01E01.720p.mkv")) as MetaResult.Found).info
+        assertEquals("67915", goblin.id)
+        assertEquals("Guardian: The Lonely and Great God", goblin.title)
+        assertEquals(1, http.count("alternative_titles"))
+
+        // An alias on a film of another year is skipped, and at most 2 alternative_titles calls run across 5 candidates.
+        http.requests.clear()
+        http.rules.clear()
+        http.on("search/movie") {
+            """{"results":[
+                {"id":10,"title":"Wrong Year","original_title":"Wrong Year","release_date":"2015-01-01"},
+                {"id":11,"title":"First Candidate","original_title":"First Candidate","release_date":"2024-01-01"},
+                {"id":12,"title":"Second Candidate","original_title":"Second Candidate","release_date":"2024-02-01"},
+                {"id":13,"title":"Third Candidate","original_title":"Third Candidate","release_date":"2024-03-01"}
+            ]}"""
+        }
+        http.on("movie/11/alternative_titles") { """{"id":11,"titles":[{"title":"Unrelated"}]}""" }
+        http.on("movie/12/alternative_titles") { """{"id":12,"titles":[{"title":"Unrelated Two"}]}""" }
+        http.on("movie/13/alternative_titles") { """{"id":13,"titles":[{"title":"Secret Alias"}]}""" }
+        http.on("search/tv") { """{"results":[]}""" }
+        val miss = metadata(cache = MetadataCache(File(dir, "alt-cap"), now = { clock })).lookup(query("Secret.Alias.2024.1080p.mkv"))
+        assertEquals(MetaResult.NoMatch, miss)
+        assertEquals("never more than 2 extra calls", 2, http.count("alternative_titles"))
+        assertEquals("wrong year candidate 10 never asked", 0, http.count("movie/10/alternative_titles"))
+    }
+
+    @Test
+    fun strippedLanguageWordRetriesWithLanguageAppendedOnMissOrFailedRuntimeConfidence() = runBlocking {
+        // Film whose title ends in "English", stripped by MediaName to "Johnny" + [en].
+        http.on("query=Johnny&") { """{"results":[]}""" }
+        http.on("query=Johnny+English") {
+            """{"results":[{"id":9486,"title":"Johnny English","original_title":"Johnny English","release_date":"2003-04-06","original_language":"en"}]}"""
+        }
+        val johnny = (metadata().lookup(query("Johnny.English.2003.1080p.BluRay.mkv")) as MetaResult.Found).info
+        assertEquals("9486", johnny.id)
+        assertEquals("Johnny English", johnny.title)
+
+        // Yearless film with container duration: "Johnny" (130 min) fails confidence for an 88 min file, retrying "Johnny English" (88 min).
+        http.requests.clear()
+        http.rules.clear()
+        http.on("query=Johnny&") {
+            """{"results":[{"id":500,"title":"Johnny","original_title":"Johnny","release_date":"2010-01-01","original_language":"en"}]}"""
+        }
+        http.on("movie/500") { """{"id":500,"title":"Johnny","runtime":130,"genres":[]}""" }
+        http.on("query=Johnny+English") {
+            """{"results":[{"id":9486,"title":"Johnny English","original_title":"Johnny English","release_date":"2003-04-06","original_language":"en"}]}"""
+        }
+        http.on("movie/9486") { """{"id":9486,"title":"Johnny English","runtime":88,"genres":[]}""" }
+        val online = metadata(cache = MetadataCache(File(dir, "lang-runtime"), now = { clock }))
+        val yearlessWithDur = query("Johnny.English.1080p.BluRay.mkv").copy(durationSec = 88 * 60)
+        val byQueryDur = (online.lookup(yearlessWithDur) as MetaResult.Found).info
+        assertEquals("9486", byQueryDur.id)
+
+        // Language-named show: bare search returns Hindi original, extra "<title> Tamil" search wins.
+        http.requests.clear()
+        http.rules.clear()
+        http.on("query=Bigg+Boss&") {
+            """{"results":[{"id":100,"name":"Bigg Boss","original_name":"Bigg Boss","first_air_date":"2006-11-03","original_language":"hi"}]}"""
+        }
+        http.on("query=Bigg+Boss+Tamil") {
+            """{"results":[{"id":200,"name":"Bigg Boss Tamil","original_name":"Bigg Boss Tamil","first_air_date":"2017-06-25","original_language":"ta"}]}"""
+        }
+        val bb = (metadata(cache = MetadataCache(File(dir, "bb-ta"), now = { clock })).lookup(query("Bigg.Boss.S08E01.Tamil.mkv").showOnly()) as MetaResult.Found).info
+        assertEquals("200", bb.id)
+        assertEquals("Bigg Boss Tamil", bb.title)
+    }
+
+    @Test
+    fun runtimeBackedYearlessFilmAcceptsSpellingVariantOnlyWhenRuntimeAgrees() = runBlocking {
+        http.on("search/movie") {
+            """{"results":[{"id":1122,"title":"Manjummel Boys","original_title":"Manjummel Boys","release_date":"2024-02-22","original_language":"ml"}]}"""
+        }
+        http.on("movie/1122") { """{"id":1122,"title":"Manjummel Boys","runtime":135}""" }
+        val online = metadata(cache = MetadataCache(File(dir, "spell-dur"), now = { clock }))
+        val base = query("Manjumel.Boys.Malayalam.1080p.WEB-DL.mkv")
+        assertEquals(MetaResult.NoMatch, online.lookup(base))
+        assertEquals(MetaResult.NoMatch, online.lookup(base.copy(durationSec = 70 * 60)))
+        val matched = online.lookup(base.copy(durationSec = 135 * 60))
+        assertEquals("1122", (matched as MetaResult.Found).info.id)
+    }
+
+    @Test
+    fun unconfiguredFanartDoesNotPersistNullLogoToDiskCache() = runBlocking {
+        var fanartConfigured = false
+        val routeHeaders = mapOf(TmdbRoute.ROUTE_HEADER to "1")
+        http.on("movie/10378/images") { """{"logos":[]}""" }
+        http.on("movie/10379/images") { """{"logos":[]}""" }
+        http.on("/tmdb/fanart", headers = routeHeaders) {
+            if (!fanartConfigured) {
+                """{"url":null,"configured":false}"""
+            } else {
+                """{"url":"https://assets.fanart.tv/fanart/movies/10378/hdmovielogo/bbb.png","configured":true}"""
+            }
+        }
+        val disk = MetadataCache(File(dir, "fanart-unconf"), now = { clock })
+        val online = metadata(cache = disk, metaProxy = "https://proxy.example/tmdb")
+        val film = MetaInfo(
+            provider = MetaProvider.Tmdb,
+            kind = MetaKind.Film,
+            id = "10378",
+            title = "Big Buck Bunny",
+            year = 2008,
+            overview = "",
+            posterUrl = null,
+            backdropUrl = null,
+        )
+
+        assertNull(online.logo(film))
+        assertNull("unconfigured fanart must not poison disk miss cache", disk.logo("logo4|Tmdb|Film|10378|en-US"))
+        assertNull("unconfigured fanart must not poison memory cache", online.peekLogo(film))
+
+        // Once FANART_API_KEY is configured on the server, a fresh restart sharing disk cache resolves immediately,
+        // and the live instance resolves after its 15-minute unconfigured pause passes.
+        fanartConfigured = true
+        val restarted = metadata(cache = disk, metaProxy = "https://proxy.example/tmdb")
+        assertEquals("https://assets.fanart.tv/fanart/movies/10378/hdmovielogo/bbb.png", restarted.logo(film))
+        clock += 16 * 60_000L
+        assertEquals("https://assets.fanart.tv/fanart/movies/10378/hdmovielogo/bbb.png", online.logo(film))
+
+        // Conversely, when fanart IS configured and definitively answers null, the miss is persisted to disk.
+        http.rules.clear()
+        http.on("movie/10379/images") { """{"logos":[]}""" }
+        http.on("/tmdb/fanart", headers = routeHeaders) { """{"url":null,"configured":true}""" }
+        val noLogoFilm = film.copy(id = "10379")
+        assertNull(online.logo(noLogoFilm))
+        assertEquals(LogoAnswer(null), disk.logo("logo4|Tmdb|Film|10379|en-US"))
+    }
+
+    @Test
+    fun edgeResolveBatchesUpToEightPerChatAndStaysSilentWhenDisabledOrPersonal() = runBlocking {
+        val routeHeaders = mapOf(TmdbRoute.ROUTE_HEADER to "1")
+        val resolveBodies = mutableListOf<com.tmplayer.json.JSONObject>()
+
+        http.rules += ({ r: HttpRequest -> r.url.endsWith("/tmdb/resolve") }) to { req: HttpRequest ->
+            val json = com.tmplayer.json.JSONObject(req.body ?: "{}")
+            synchronized(resolveBodies) { resolveBodies += json }
+            val items = json.getJSONArray("items")
+            val results = com.tmplayer.json.JSONArray()
+            for (i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
+                val name = item.optString("name")
+                results.put(
+                    com.tmplayer.json.JSONObject()
+                        .put("match", true)
+                        .put("provider", "tmdb")
+                        .put("id", (5000 + i).toString())
+                        .put("kind", "film")
+                        .put("title", "Resolved $name")
+                        .put("year", 2024)
+                        .put("poster", "/poster$i.jpg")
+                        .put("backdrop", "/backdrop$i.jpg")
+                        .put("overview", "Verified overview $i"),
+                )
+            }
+            HttpResponse(200, routeHeaders, com.tmplayer.json.JSONObject().put("results", results).toString().toByteArray())
+        }
+        http.on("search/movie") { """{"results":[]}""" }
+        http.on("search/tv") { """{"results":[]}""" }
+
+        // 1. MetaSettings.enabled = false makes ZERO network calls.
+        val disabled = metadata(enabled = false, metaProxy = "https://proxy.example/tmdb")
+        val offItem = com.tmplayer.data.MediaItem(
+            chatId = -1_001_234_567_890L,
+            messageId = 1L,
+            fileId = 1,
+            title = "Noisy.Title.2024.mkv",
+            sizeBytes = 100_000_000L,
+            durationSec = 5_400,
+            mimeType = "video/x-matroska",
+            thumbnailFileId = 0,
+            miniThumbnail = null,
+            date = 1,
+            fileName = "Noisy.Title.2024.mkv",
+        )
+        assertEquals(MetaResult.Off, disabled.lookup(offItem, chatTitle = "Harbour Channel", chatKind = com.tmplayer.data.ChatKind.Channel))
+        assertEquals(0, http.requests.size)
+
+        // 2. VID_ / IMG_ / WhatsApp Video camera clips make ZERO network calls.
+        val online = metadata(
+            cache = MetadataCache(File(dir, "resolve-batch"), now = { clock }),
+            metaProxy = "https://proxy.example/tmdb",
+        )
+        for (camera in listOf("VID_20241013_120000.mp4", "IMG_3936.MOV", "WhatsApp Video 2024-03-05 at 12.14.50.mp4")) {
+            val camItem = offItem.copy(fileName = camera, title = camera)
+            assertEquals(MetaResult.NoMatch, online.lookup(camItem, chatTitle = "Harbour Channel", chatKind = com.tmplayer.data.ChatKind.Channel))
+        }
+        assertEquals(0, http.count("/tmdb/resolve"))
+
+        // 3. 8 concurrent misses in the same chat coalesce into 1 single POST /tmdb/resolve of 8 items!
+        val chatA = -1_001_111_222_333L
+        val eightQueries = (1..8).map { idx ->
+            query("@ChannelSpam Noisy.Promo.Release.$idx.2024.1080p +91 98765 43210.mkv")
+                .withChat(chatA, "@ChannelSpam Cinema Vault", com.tmplayer.data.ChatKind.Channel)
+        }
+        val eightResults = coroutineScope {
+            eightQueries.map { q -> async { online.lookup(q) } }.map { it.await() }
+        }
+        assertEquals("8 concurrent misses in one chat must send 1 batch POST", 1, resolveBodies.size)
+        assertEquals(8, resolveBodies[0].getJSONArray("items").length())
+        // Verify PII was scrubbed before leaving the client!
+        val sentJson = resolveBodies[0].toString()
+        assertFalse(sentJson.contains("@ChannelSpam"))
+        assertFalse(sentJson.contains("98765"))
+        assertTrue(eightResults.all { it is MetaResult.Found })
+
+        // 4. 10 concurrent misses in another chat split into 8 + 2 (2 POSTs).
+        resolveBodies.clear()
+        val chatB = -1_002_222_333_444L
+        val tenQueries = (1..10).map { idx ->
+            query("Unmatched.BatchB.Item.$idx.2023.720p.mkv").withChat(chatB, "Second Channel")
+        }
+        val tenResults = coroutineScope {
+            tenQueries.map { q -> async { online.lookup(q) } }.map { it.await() }
+        }
+        assertEquals(2, resolveBodies.size)
+        val batchSizes = resolveBodies.map { it.getJSONArray("items").length() }.sorted()
+        assertEquals(listOf(2, 8), batchSizes)
+        assertTrue(tenResults.all { it is MetaResult.Found })
+
+        // 5. A follower coroutine cancelled during the coalescing window cancels its waiter and is omitted from the batch POST.
+        resolveBodies.clear()
+        val chatC = -1_003_333_444_555L
+        val qKeep1 = query("Unmatched.BatchC.KeepOne.2024.1080p.mkv").withChat(chatC, "Third Channel")
+        val qCancel = query("Unmatched.BatchC.CancelledFollower.2024.1080p.mkv").withChat(chatC, "Third Channel")
+        val qKeep2 = query("Unmatched.BatchC.KeepTwo.2024.1080p.mkv").withChat(chatC, "Third Channel")
+        coroutineScope {
+            val d1 = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { online.lookup(qKeep1) }
+            val dCancel = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { online.lookup(qCancel) }
+            val d2 = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { online.lookup(qKeep2) }
+            dCancel.cancel()
+            assertTrue(d1.await() is MetaResult.Found)
+            assertTrue(d2.await() is MetaResult.Found)
+        }
+        assertEquals(1, resolveBodies.size)
+        assertEquals(2, resolveBodies[0].getJSONArray("items").length())
+        assertFalse("cancelled follower must not be sent in batch", resolveBodies[0].toString().contains("CancelledFollower"))
+    }
+
+    @Test
+    fun edgeResolve503DoesNotPoisonDiskCacheAndRecoversAfterRetryAfter() = runBlocking {
+        var quotaExceeded = true
+        val routeHeaders = mapOf(TmdbRoute.ROUTE_HEADER to "1")
+        http.on("search/movie") { """{"results":[]}""" }
+        http.on("search/tv") { """{"results":[]}""" }
+        http.rules += ({ r: HttpRequest -> r.url.endsWith("/tmdb/resolve") }) to { _: HttpRequest ->
+            if (quotaExceeded) {
+                HttpResponse(
+                    code = 503,
+                    headers = routeHeaders + ("Retry-After" to "60") + ("Cache-Control" to "no-store"),
+                    body = """{"error":"ai quota"}""".toByteArray(),
+                )
+            } else {
+                HttpResponse(
+                    code = 200,
+                    headers = routeHeaders,
+                    body = """{"results":[{"match":true,"provider":"tmdb","id":"7744","kind":"film","title":"Harbour Dawn","year":2024,"poster":"/dawn.jpg","backdrop":null,"overview":"A coastal morning."}]}""".toByteArray(),
+                )
+            }
+        }
+
+        val disk = MetadataCache(File(dir, "resolve-503"), now = { clock })
+        val online = metadata(cache = disk, metaProxy = "https://proxy.example/tmdb")
+        val q = query("Noisy.Quota.Test.2024.1080p.mkv")
+
+        assertEquals(MetaResult.NoMatch, online.lookup(q))
+        assertEquals(1, http.count("/tmdb/resolve"))
+
+        // Disk cache MUST NOT be poisoned by a 503 Retry-After response!
+        val freshReader = metadata(cache = disk, metaProxy = "https://proxy.example/tmdb")
+        assertNull("503 from /tmdb/resolve must never persist a 7-day miss to disk", freshReader.cachedAnswer(q))
+
+        // During the 60s Retry-After pause, another lookup does not hammer /tmdb/resolve.
+        val second = query("Another.Noisy.Quota.2024.1080p.mkv")
+        assertEquals(MetaResult.NoMatch, online.lookup(second))
+        assertEquals("must stay paused during Retry-After", 1, http.count("/tmdb/resolve"))
+
+        // Advance past 60s Retry-After and lift quota: original query resolves and caches!
+        clock += 61_000L
+        quotaExceeded = false
+        val recovered = online.lookup(q)
+        assertTrue("expected Found after Retry-After, got $recovered", recovered is MetaResult.Found)
+        assertEquals("7744", (recovered as MetaResult.Found).info.id)
+        assertTrue(freshReader.cachedAnswer(q) is MetaResult.Found)
+    }
+
+    @Test
+    fun edgeResolveExcludesPrivateUserChatTitlesAndWorksKeylessForFdroid() = runBlocking {
+        val routeHeaders = mapOf(TmdbRoute.ROUTE_HEADER to "1")
+        val receivedPayloads = mutableListOf<String>()
+        http.on("tv/555/season/1") { """{"episodes":[{"episode_number":1,"name":"Pilot","overview":"First day."}]}""" }
+        http.rules += ({ r: HttpRequest -> r.url.endsWith("/tmdb/resolve") }) to { req: HttpRequest ->
+            val body = req.body.orEmpty()
+            receivedPayloads += body
+            HttpResponse(
+                code = 200,
+                headers = routeHeaders,
+                body = """{"results":[{"match":true,"provider":"tmdb","id":"555","kind":"show","title":"Harbour Notes","year":2022,"poster":"/harbour.jpg","backdrop":"/harbourWide.jpg","overview":"Coastal drama."}]}""".toByteArray(),
+            )
+        }
+
+        // Keyless F-Droid configuration (`key = ""` with `metaProxy` enabled)!
+        val fdroidOnline = metadata(
+            key = "",
+            cache = MetadataCache(File(dir, "resolve-fdroid"), now = { clock }),
+            metaProxy = "https://proxy.example/tmdb",
+        )
+
+        // 1:1 private user chat (`chatId > 0`, `ChatKind.Direct`): bare S01E01 NEVER sends private person's name!
+        val privateBare = com.tmplayer.data.MediaItem(
+            chatId = 987_654_321L,
+            messageId = 10L,
+            fileId = 1,
+            title = "S01E01.1080p.mkv",
+            sizeBytes = 200_000_000L,
+            durationSec = 2_700,
+            mimeType = "video/x-matroska",
+            thumbnailFileId = 0,
+            miniThumbnail = null,
+            date = 1,
+            fileName = "S01E01.1080p.mkv",
+        )
+        assertEquals(
+            MetaResult.NoMatch,
+            fdroidOnline.lookup(privateBare, chatTitle = "Alice Private", chatKind = com.tmplayer.data.ChatKind.Direct, showOnly = true),
+        )
+        assertEquals(0, receivedPayloads.size)
+
+        // Also when a named noisy file in a 1:1 private chat resolves via /tmdb/resolve, `chat` field MUST be omitted!
+        val privateNamed = privateBare.copy(messageId = 11L, fileName = "Noisy.Harbour.Notes.S01E01.mkv", title = "Noisy.Harbour.Notes.S01E01.mkv")
+        val namedFound = fdroidOnline.lookup(privateNamed, chatTitle = "Alice Private", chatKind = com.tmplayer.data.ChatKind.Direct, showOnly = true)
+        assertTrue(namedFound is MetaResult.Found)
+        assertEquals(1, receivedPayloads.size)
+        assertFalse("1:1 private chat title must never leave the device", receivedPayloads[0].contains("Alice"))
+        assertFalse(receivedPayloads[0].contains("\"chat\""))
+
+        // Public/broadcast channel (`chatId < -1_000_000_000_000L`, `ChatKind.Channel`): bare S01E01 includes scrubbed channel title!
+        receivedPayloads.clear()
+        val channelBare = privateBare.copy(chatId = -1_001_234_567_890L, messageId = 12L)
+        val channelFound = fdroidOnline.lookup(
+            channelBare,
+            chatTitle = "@HarbourOfficial Harbour Notes +91 98765 43210",
+            chatKind = com.tmplayer.data.ChatKind.Channel,
+            showOnly = true,
+        )
+        assertTrue("expected Found for channel bare S01E01 on F-Droid keyless build", channelFound is MetaResult.Found)
+        val info = (channelFound as MetaResult.Found).info
+        assertEquals("555", info.id)
+        assertEquals("https://image.tmdb.org/t/p/w342/harbour.jpg", info.posterUrl)
+        assertEquals(1, receivedPayloads.size)
+        assertTrue(receivedPayloads[0].contains("Harbour Notes"))
+        assertFalse(receivedPayloads[0].contains("@HarbourOfficial"))
+        assertFalse(receivedPayloads[0].contains("98765"))
+    }
+
+    @Test
+    fun t19ShowWithYearInTitleRetriesOnceOnMissWhileLaterSeasonYearStaysIntact() = runBlocking {
+        http.on("query=Scam&") { """{"results":[]}""" }
+        http.on("query=Scam+1992") {
+            """{"results":[{"id":9201,"name":"Scam 1992: The Harshad Mehta Story","original_name":"Scam 1992","first_air_date":"2020-10-09","poster_path":"/scam.jpg"}]}"""
+        }
+        val scam = (metadata().lookup(query("Scam.1992.S01E01.1080p.mkv")) as MetaResult.Found).info
+        assertEquals("9201", scam.id)
+
+        // Loki 2023 S02E01 matches on the primary search and never issues a "Loki 2023" search.
+        http.on("query=Loki&first_air_date_year=2023") { """{"results":[]}""" }
+        http.on("query=Loki&") {
+            """{"results":[{"id":84958,"name":"Loki","original_name":"Loki","first_air_date":"2021-06-09","poster_path":"/loki.jpg"}]}"""
+        }
+        val loki = (metadata().lookup(query("Loki.2023.S02E01.1080p.mkv")) as MetaResult.Found).info
+        assertEquals("84958", loki.id)
+        assertEquals(0, http.count("query=Loki+2023"))
+    }
+
+    @Test
+    fun t117SeasonNumberInTitleRetriesBaseShowWhenShowHasEnoughSeasons() = runBlocking {
+        http.on("query=Mirzapur+3") { """{"results":[]}""" }
+        http.on("query=Mirzapur&") {
+            """{"results":[{"id":84105,"name":"Mirzapur","original_name":"Mirzapur","first_air_date":"2018-11-16","poster_path":"/m.jpg"}]}"""
+        }
+        http.on("tv/84105?language=en-US&include_video_language=") {
+            """{"id":84105,"number_of_seasons":3,"seasons":[{"season_number":1,"episode_count":9},{"season_number":2,"episode_count":10},{"season_number":3,"episode_count":10}]}"""
+        }
+        http.on("tv/84105/season/3/episode/1") {
+            """{"name":"Tetua","overview":"Season 3 opener.","still_path":"/s3e1.jpg"}"""
+        }
+        val mirzapur = (metadata().lookup(query("Mirzapur 3 Episode 1.mkv")) as MetaResult.Found).info
+        assertEquals("84105", mirzapur.id)
+        assertEquals(3, mirzapur.episode?.season)
+        assertEquals(1, mirzapur.episode?.number)
+        assertEquals("Tetua", mirzapur.episode?.name)
+
+        // Ben 10 matches directly as "Ben 10" and stays S1E4.
+        http.on("query=Ben+10") {
+            """{"results":[{"id":4686,"name":"Ben 10","original_name":"Ben 10","first_air_date":"2005-12-27","poster_path":"/b10.jpg"}]}"""
+        }
+        http.on("tv/4686/season/1/episode/4") {
+            """{"name":"Permanent Retirement","overview":"","still_path":"/b10s1e4.jpg"}"""
+        }
+        val ben10 = (metadata().lookup(query("Ben 10 Episode 4.mkv")) as MetaResult.Found).info
+        assertEquals(1, ben10.episode?.season)
+        assertEquals(4, ben10.episode?.number)
+
+        // Parse time never splits "Stree 2".
+        assertEquals("Stree 2", com.tmplayer.data.MediaName.parse("Stree 2 2024.mkv").title)
+    }
+
+    @Test
+    fun t129MetaQueryUsesGroupInferredSeasonWhenUnique() {
+        val s2Siblings = listOf(
+            com.tmplayer.data.MediaName.parse("Indias.Got.Latent.S02E01.mkv"),
+            com.tmplayer.data.MediaName.parse("Indias.Got.Latent.S02E10.mkv"),
+        )
+        val inferred = MetaQuery.inferSeason(9, s2Siblings)
+        assertEquals(2, inferred)
+        val q = MetaQuery.of("Indias Got Latent Episode 9.mkv", inferredSeason = inferred)!!
+        assertEquals(2, q.season)
+        assertEquals(9, q.episode)
+
+        // Two seasons both covering episode 9 -> ambiguous -> stays season 1.
+        val ambiguous = s2Siblings + listOf(
+            com.tmplayer.data.MediaName.parse("Indias.Got.Latent.S01E01.mkv"),
+            com.tmplayer.data.MediaName.parse("Indias.Got.Latent.S01E10.mkv"),
+        )
+        assertNull(MetaQuery.inferSeason(9, ambiguous))
+        val fallback = MetaQuery.of("Indias Got Latent Episode 9.mkv", inferredSeason = MetaQuery.inferSeason(9, ambiguous))!!
+        assertEquals(1, fallback.season)
     }
 
     private companion object {

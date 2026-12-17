@@ -3,8 +3,12 @@
 // draws on a canvas laid over our `<video>`, which stays the one element the controls, resume,
 // the stall watch and the keys read: its properties and events are taken over for as long as
 // this engine runs (see [takeOver]) and given back on destroy.
-import type { MoviPlayer, PlayerState, SourceAdapter, AudioTrack } from 'movi-player/player'
-import type { TgFile } from '../stream/reader'
+import type { MoviPlayer, PlayerState, SourceAdapter, AudioTrack, SubtitleTrack } from 'movi-player/player'
+import type { MediaFile } from '../stream/reader'
+import { cueOverlay } from './cueoverlay'
+import { applyDelay, placeCues } from './cues'
+import { boostLevel } from './boost'
+import { moviVolume } from './extras'
 import { Unplayable, type Engine, type EngineEvents, type SoundTrack } from './engines'
 
 const debug = location.hostname === 'localhost' || location.hostname === '127.0.0.1'
@@ -19,7 +23,7 @@ class TgSource implements SourceAdapter {
     private position = 0
     private failure: Error | null = null
 
-    constructor(private readonly file: TgFile) {}
+    constructor(private readonly file: MediaFile) {}
 
     getSize() {
         return Promise.resolve(this.file.size)
@@ -106,7 +110,7 @@ export class MoviEngine implements Engine {
      * back or says the video needs the app); nothing is left behind then.
      */
     static async open(
-        file: TgFile,
+        file: MediaFile,
         video: HTMLVideoElement,
         at: number,
         events: EngineEvents,
@@ -148,6 +152,7 @@ export class MoviEngine implements Engine {
                 await settled(player, 20_000)
             }
             mark('at the start')
+            engine.embedSubtitles(video)
             engine.watchStart(file, events, v.codec)
             video.dispatchEvent(new Event('loadedmetadata'))
             video.dispatchEvent(new Event('durationchange'))
@@ -160,12 +165,64 @@ export class MoviEngine implements Engine {
     }
 
     private startWatch: ReturnType<typeof setInterval> | undefined
+    private embeddedOff: () => void = () => {}
+
+    /**
+     * The file's own text subtitles (SRT, ASS, WebVTT, mov_text) as text tracks of `video`, off until
+     * picked, so the Subtitles sheet, the delay, the look and the cue layer treat them like a file laid
+     * over the picture. A track's cues are read from movi the first time it is shown, one track at a time.
+     * Picture subtitles (PGS, DVB) cannot be drawn this way and are left out.
+     */
+    embedSubtitles(video: HTMLVideoElement) {
+        let tracks: SubtitleTrack[] = []
+        try {
+            tracks = this.player.getSubtitleTracks().filter((t) => t.subtitleType === 'text')
+        } catch (e) {
+            console.warn('[movi] subtitle tracks', e)
+        }
+        if (!tracks.length) return
+        const made = new Map<TextTrack, { id: number; loaded: boolean }>()
+        tracks.forEach((t, i) => {
+            const tt = video.addTextTrack('subtitles', t.label || `${i + 1}`, t.language && t.language !== 'und' ? t.language : '')
+            tt.mode = 'disabled'
+            made.set(tt, { id: t.id, loaded: false })
+        })
+        let busy: Promise<void> = Promise.resolve()
+        const read = async (tt: TextTrack, id: number) => {
+            try {
+                if (!(await this.player.selectSubtitleTrack(id))) return
+                const cues = await this.player.getAllSubtitleCues()
+                if (this.destroyed) return
+                for (const c of cues) {
+                    // ASS lines carry {\an8}-style overrides and \N breaks: the words only.
+                    const text = String(c.text ?? '').replace(/\{[^}]*\}/g, '').replace(/\\[Nn]/g, '\n').trim()
+                    if (text && c.end > c.start) tt.addCue(new VTTCue(c.start, c.end, text))
+                }
+                placeCues(video, false)
+                applyDelay(video)
+            } catch (e) {
+                console.warn('[movi] subtitle cues', e)
+            } finally {
+                // movi's own drawing stays off: the cue layer shows the track.
+                this.player.selectSubtitleTrack(null).catch(() => {})
+            }
+        }
+        const onChange = () => {
+            for (const [tt, state] of made) {
+                if (tt.mode !== 'showing' || state.loaded) continue
+                state.loaded = true
+                busy = busy.then(() => read(tt, state.id))
+            }
+        }
+        video.textTracks.addEventListener('change', onChange)
+        this.embeddedOff = () => video.textTracks.removeEventListener('change', onChange)
+    }
 
     /**
      * movi can open a file and then decode nothing (a codec its build lacks): no frame and no
      * movement for 10 s while no read is outstanding is said as "needs the app", never a spinner.
      */
-    watchStart(file: TgFile, events: EngineEvents, codec: string) {
+    watchStart(file: MediaFile, events: EngineEvents, codec: string) {
         let still = 0
         let last = -1
         this.startWatch = setInterval(() => {
@@ -197,6 +254,7 @@ export class MoviEngine implements Engine {
         if (this.destroyed) return
         this.destroyed = true
         clearInterval(this.startWatch)
+        this.embeddedOff()
         this.resize.disconnect()
         this.restore()
         try {
@@ -221,6 +279,15 @@ function takeOver(video: HTMLVideoElement, player: MoviPlayer, events: EngineEve
     let rate = 1
     let defaultRate = video.defaultPlaybackRate || 1
     let state: PlayerState = player.getState()
+    let level = Math.min(1, player.getVolume())
+    let boost = boostLevel()
+    const lift = () => {
+        try {
+            player.setStableAudio(boost > 1)
+        } catch {}
+        player.setVolume(moviVolume(level, boost))
+    }
+    if (boost > 1) lift()
 
     const own: PropertyDescriptorMap = {
         currentTime: {
@@ -277,10 +344,21 @@ function takeOver(video: HTMLVideoElement, player: MoviPlayer, events: EngineEve
         },
         volume: {
             configurable: true,
-            get: () => player.getVolume(),
+            get: () => level,
             set: (v: number) => {
-                player.setVolume(Math.max(0, Math.min(1, v)))
+                level = Math.max(0, Math.min(1, Number(v) || 0))
+                lift()
                 fire('volumechange')
+            },
+        },
+        // Volume boost (boost.ts): movi's own gain takes 0 to 2, and its stable audio is a limiter. The level the
+        // controls set times the boost, held to movi's 2, so the boost rises with the volume and never jumps.
+        tmBoost: {
+            configurable: true,
+            writable: true,
+            value: (next: number) => {
+                boost = Math.max(1, Math.min(2, Number(next) || 1))
+                lift()
             },
         },
         muted: {
@@ -345,33 +423,9 @@ function takeOver(video: HTMLVideoElement, player: MoviPlayer, events: EngineEve
     video.classList.add('movi-active')
     Object.defineProperties(video, own)
 
-    // Subtitles from a file: the element's own cue box does not run (its clock stays at 0), so the
-    // showing track's cues are drawn here, in the look the custom properties give `video::cue`.
-    const cues = document.createElement('div')
-    cues.className = 'movi-cues'
-    video.parentElement?.append(cues)
-    let shownCues = ''
-    const drawCues = () => {
-        const t = seekingTo ?? player.getCurrentTime()
-        const track = Array.from(video.textTracks).find((tt) => tt.mode === 'showing' && (tt.kind === 'subtitles' || tt.kind === 'captions'))
-        const active = track ? Array.from(track.cues ?? []).filter((c) => c.startTime <= t && t < c.endTime) : []
-        const key = active.map((c) => `${c.startTime}:${c.endTime}`).join('|')
-        if (key === shownCues) return
-        shownCues = key
-        // The look (size, colour, box, edge) is set on the element by Player.tsx.
-        for (const name of ['--cue-size', '--cue-colour', '--cue-box', '--cue-edge']) cues.style.setProperty(name, video.style.getPropertyValue(name))
-        cues.replaceChildren(
-            ...active.map((c) => {
-                const line = document.createElement('span')
-                line.className = 'movi-cue'
-                if (c instanceof VTTCue) line.append(c.getCueAsHTML())
-                return line
-            }),
-        )
-        const first = active[0]
-        const at = first instanceof VTTCue && typeof first.line === 'number' && !first.snapToLines ? first.line : 90
-        cues.style.paddingBottom = `${Math.max(0, 100 - at)}%`
-    }
+    // Subtitles from a file, drawn by the shared overlay (the element's own cue box does not run).
+    const overlay = cueOverlay(video, () => seekingTo ?? player.getCurrentTime())
+    const drawCues = overlay.draw
     const onTime = () => {
         if (seekingTo === null) fire('timeupdate')
         drawCues()
@@ -422,7 +476,7 @@ function takeOver(video: HTMLVideoElement, player: MoviPlayer, events: EngineEve
 
     return () => {
         clearInterval(slowWatch)
-        cues.remove()
+        overlay.remove()
         player.off('timeUpdate', onTime)
         player.off('stateChange', onState)
         player.off('durationChange', onDuration)

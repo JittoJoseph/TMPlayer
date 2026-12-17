@@ -25,6 +25,11 @@ data class OnlineAccount(
     /** Signed in once, then OpenSubtitles stopped taking the token. */
     val expired: Boolean = false,
     val includeMachine: Boolean = false,
+    /**
+     * Find subtitles for the viewer (U5): a video with none in their subtitle language gets the
+     * best match fetched by itself. Off until the viewer turns it on.
+     */
+    val suggest: Boolean = false,
     val subdlKey: String = "",
     val subdlRefused: Boolean = false,
     val rejectedKey: String = "",
@@ -41,6 +46,13 @@ data class OnlineAccount(
     val msoneState: MsoneState = MsoneState.Unknown,
     val msoneMessage: String = "",
     val msoneCheckedAt: Long = 0,
+    /**
+     * The base of the viewer's own SubMaker install, which holds a secret token in its path: kept
+     * here like the other keys, never logged or shown (see [SubMakerSecret]). Blank: not set.
+     */
+    val submakerBase: String = "",
+    /** The languages the viewer agreed to spend their own AI quota on, by name, lower case. */
+    val submakerAsked: Set<String> = emptySet(),
 ) {
     val msone: MsoneStatus get() = MsoneStatus(msoneState, msoneMessage.ifBlank { null }, msoneCheckedAt)
 
@@ -72,7 +84,7 @@ class OnlineSubtitlesStore(private val file: File) {
 
     private fun load(): OnlineAccount {
         val p = Properties()
-        runCatching { if (file.isFile) file.inputStream().use { p.load(it) } }
+        val _ = runCatching { if (file.isFile) file.inputStream().use { p.load(it) } }
         fun s(name: String) = p.getProperty(name).orEmpty()
         fun i(name: String, default: Int) = p.getProperty(name)?.toIntOrNull() ?: default
         fun l(name: String) = p.getProperty(name)?.toLongOrNull() ?: 0L
@@ -85,6 +97,7 @@ class OnlineSubtitlesStore(private val file: File) {
             resetAt = l("reset_at"),
             expired = s("expired") == "true",
             includeMachine = s("include_machine") == "true",
+            suggest = s("suggest") == "true",
             subdlKey = s("subdl_key"),
             subdlRefused = s("subdl_refused") == "true",
             rejectedKey = s("rejected_key"),
@@ -96,6 +109,8 @@ class OnlineSubtitlesStore(private val file: File) {
             msoneState = MsoneState.of(s("msone_state")),
             msoneMessage = s("msone_message").take(500),
             msoneCheckedAt = l("msone_checked_at"),
+            submakerBase = SubMakerUrl.normalize(s("submaker_base")).orEmpty(),
+            submakerAsked = s("submaker_asked").split('|').map { it.trim() }.filter { it.isNotEmpty() }.take(200).toSet(),
         )
     }
 
@@ -109,6 +124,7 @@ class OnlineSubtitlesStore(private val file: File) {
         p["reset_at"] = a.resetAt.toString()
         p["expired"] = a.expired.toString()
         p["include_machine"] = a.includeMachine.toString()
+        p["suggest"] = a.suggest.toString()
         p["subdl_key"] = a.subdlKey
         p["subdl_refused"] = a.subdlRefused.toString()
         p["rejected_key"] = a.rejectedKey
@@ -119,7 +135,9 @@ class OnlineSubtitlesStore(private val file: File) {
         p["msone_state"] = a.msoneState.name
         p["msone_message"] = a.msoneMessage
         p["msone_checked_at"] = a.msoneCheckedAt.toString()
-        runCatching {
+        p["submaker_base"] = a.submakerBase
+        p["submaker_asked"] = a.submakerAsked.joinToString("|")
+        val _ = runCatching {
             file.parentFile?.mkdirs()
             val temp = File(file.parentFile, file.name + ".tmp")
             temp.outputStream().use { p.store(it, null) }

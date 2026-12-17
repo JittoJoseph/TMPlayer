@@ -15,11 +15,9 @@ import com.tmplayer.data.DetailAction.Resume
 import com.tmplayer.data.DetailAction.SaveToDownloads
 import com.tmplayer.data.DetailAction.Share
 import com.tmplayer.data.DetailAction.StartOver
+import com.tmplayer.data.DetailAction.FixVideo
 import com.tmplayer.data.DetailAction.JoinCopies
-import com.tmplayer.data.DetailAction.Rename
 import com.tmplayer.data.DetailAction.SplitCopy
-import com.tmplayer.data.DetailAction.UseMatch
-import com.tmplayer.data.DetailAction.WrongMatch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -77,6 +75,29 @@ class DetailActionsTest {
     }
 
     @Test
+    fun `a default player other than TMPlayer keeps Play in TMPlayer right under Play`() {
+        val external = DetailActions.of(phoneGrid.copy(externalDefault = true))
+        assertEquals(listOf(Play, DetailAction.PlayInTmPlayer), external.take(2))
+        val resuming = DetailActions.of(phoneGrid.copy(externalDefault = true, resumeMs = 5_000))
+        assertEquals(listOf(Resume, StartOver, DetailAction.PlayInTmPlayer), resuming.take(3))
+        // With TMPlayer as the player there is no way back to offer.
+        assertFalse(DetailAction.PlayInTmPlayer in DetailActions.of(phoneGrid))
+    }
+
+    @Test
+    fun `another app can take a video still coming down only where it can be streamed`() {
+        val streaming = phoneGrid.copy(canStreamElsewhere = true)
+        val actions = DetailActions.of(streaming)
+        assertTrue(OpenElsewhere in actions)
+        // Sharing a file needs the whole file; a stream is not a file to send.
+        assertFalse(Share in actions)
+        assertFalse(OpenElsewhere in DetailActions.of(phoneGrid))
+        // Never for a chat that restricts saving, and never where nothing can be handed over.
+        assertFalse(OpenElsewhere in DetailActions.of(streaming.copy(canBeSaved = false)))
+        assertFalse(OpenElsewhere in DetailActions.of(streaming.copy(canHandOff = false)))
+    }
+
+    @Test
     fun `whole in the cache saves to Downloads rather than fetching`() {
         val actions = DetailActions.of(phoneGrid.copy(cached = true))
         assertTrue(SaveToDownloads in actions)
@@ -113,13 +134,26 @@ class DetailActionsTest {
     }
 
     @Test
-    fun `corrections come last, each with its undo, and none of them keeps a copy`() {
+    fun `corrections come last, Fix this video after Not the same video, and none of them keeps a copy`() {
         val base = DetailContext(canBeSaved = false, canCorrect = true)
-        assertEquals(listOf(Play, MarkWatched, Rename), DetailActions.of(base))
-        assertEquals(listOf(SplitCopy, WrongMatch, Rename), DetailActions.of(base.copy(grouped = true, matched = true)).takeLast(3))
-        assertEquals(listOf(JoinCopies, UseMatch, Rename), DetailActions.of(base.copy(separated = true, wrongMatch = true)).takeLast(3))
-        assertFalse(DetailActions.of(DetailContext(canBeSaved = true)).contains(Rename))
-        assertFalse(listOf(SplitCopy, JoinCopies, WrongMatch, UseMatch, Rename).any(DetailActions::keepsACopy))
+        assertEquals(listOf(Play, MarkWatched, FixVideo), DetailActions.of(base))
+        // One line whatever the match is: matched, turned down or never found.
+        assertEquals(listOf(SplitCopy, FixVideo), DetailActions.of(base.copy(grouped = true, matched = true)).takeLast(2))
+        assertEquals(listOf(JoinCopies, FixVideo), DetailActions.of(base.copy(separated = true, wrongMatch = true)).takeLast(2))
+        assertEquals(DetailActions.of(base.copy(matched = true)), DetailActions.of(base.copy(wrongMatch = true)))
+        assertFalse(DetailActions.of(DetailContext(canBeSaved = true)).contains(FixVideo))
+        assertFalse(listOf(SplitCopy, JoinCopies, FixVideo).any(DetailActions::keepsACopy))
+    }
+
+    @Test
+    fun `the report lives inside Fix this video, so an inbox adds no line of its own`() {
+        val base = DetailContext(canBeSaved = true, canCorrect = true)
+        assertEquals(DetailActions.of(base), DetailActions.of(base.copy(canReportTitle = true)))
+        assertEquals(1, DetailActions.of(base.copy(canReportTitle = true, matched = true, grouped = true)).count { it == FixVideo })
+        // Where nothing can be corrected (a screen that would not redraw), there is no sheet either.
+        assertFalse(DetailActions.of(DetailContext(canBeSaved = true, canReportTitle = true)).contains(FixVideo))
+        // It sends names, never a copy of the video: a chat that restricts saving still gets it.
+        assertTrue(DetailActions.of(base.copy(canBeSaved = false, canReportTitle = true)).contains(FixVideo))
     }
 
     @Test
@@ -143,5 +177,42 @@ class DetailActionsTest {
         val coming = DetailActions.of(phoneGrid.copy(downloading = true, copyInDownloads = true))
         assertTrue(CancelDownload in coming)
         assertFalse(InDownloads in coming)
+    }
+
+    @Test
+    fun `a named list sits under Watch later, for a restricted chat too, and only where the panel offers it`() {
+        assertEquals(listOf(Play, MarkWatched, AddWatchLater, DetailAction.AddToList), DetailActions.of(DetailContext(canBeSaved = false, watchLater = false, lists = true)))
+        assertFalse(DetailAction.AddToList in DetailActions.of(DetailContext(canBeSaved = true)))
+        assertFalse(DetailActions.keepsACopy(DetailAction.AddToList))
+    }
+
+    @Test
+    fun `Report is last, only where the platform reports, and in a restricted chat too`() {
+        assertFalse(DetailAction.Report in DetailActions.of(phoneGrid))
+        val actions = DetailActions.of(phoneGrid.copy(canReport = true, canCorrect = true))
+        assertEquals(DetailAction.Report, actions.last())
+        assertEquals(listOf(Play, MarkWatched, DetailAction.Report), DetailActions.of(phoneGrid.copy(canBeSaved = false, canReport = true)))
+        assertFalse(DetailActions.keepsACopy(DetailAction.Report))
+    }
+
+    @Test
+    fun `the demo keeps Report but leaves out Share, Open elsewhere, Save to gallery, Copy link and comments`() {
+        val full = phoneGrid.copy(inDownloads = true, canExport = true, comments = 3, canStreamElsewhere = true, canReport = true, canCorrect = true)
+        val real = DetailActions.of(full)
+        assertTrue(Share in real && OpenElsewhere in real && DetailAction.ExportCopy in real && DetailAction.CommentVideos in real)
+        val demo = DetailActions.of(full.copy(demo = true))
+        assertTrue(DetailAction.Report in demo)
+        assertFalse(FixVideo in demo)
+        assertTrue(FixVideo in DetailActions.of(full))
+        assertTrue(demo.none { it in setOf(Share, OpenElsewhere, DetailAction.ExportCopy, DetailAction.CommentVideos, DetailAction.CopyLink) })
+    }
+
+    @Test
+    fun `in the demo a saved clip has no Remove and one coming down offers Stop`() {
+        val saved = DetailActions.of(phoneGrid.copy(inDownloads = true, demo = true))
+        assertTrue(DetailAction.InDownloads in saved)
+        assertFalse(DetailAction.RemoveDownload in saved)
+        assertTrue(DetailAction.RemoveDownload in DetailActions.of(phoneGrid.copy(inDownloads = true)))
+        assertTrue(DetailAction.CancelDownload in DetailActions.of(phoneGrid.copy(downloading = true, demo = true)))
     }
 }

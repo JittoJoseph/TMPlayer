@@ -39,6 +39,7 @@ import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.TmMaterialTheme
 import com.tmplayer.ui.theme.Tone
 import org.jetbrains.skia.EncodedImageFormat
+import com.tmplayer.desktop.assumeShots
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -213,6 +214,7 @@ class SelectedAndEmptyShotsTest {
     /** The empty pages: half way through arriving, and at rest. */
     @Test
     fun emptyStatesDrawTheirPicture() {
+        assumeShots()
         val pages: List<Pair<String, @Composable () -> Unit>> = listOf(
             "no-videos" to { StateBox(UiState.Empty("No playable videos in this chat.")) {} },
             "no-match" to { StateBox(UiState.Empty("Nothing in this chat matches “lecture”.", icon = TmIcons.SearchRemove)) {} },
@@ -228,6 +230,8 @@ class SelectedAndEmptyShotsTest {
                     listOf(
                         com.tmplayer.data.ArchiveFile(1, 3, 3, "Lectures 2024.zip", 734_003_200, 0, com.tmplayer.data.ArchiveKind.Zip),
                         com.tmplayer.data.ArchiveFile(1, 2, 2, "Course.part2.rar", 2_000_000_000, 0, com.tmplayer.data.ArchiveKind.Rar, volume = true),
+                        com.tmplayer.data.ArchiveFile(1, 1, 1, "Season.1.1080p.7z", 400_000_000, 0, com.tmplayer.data.ArchiveKind.SevenZip, locked = true),
+                        com.tmplayer.data.ArchiveFile(1, 0, 0, "Collection.2160p.rar", 3_500_000_000, 0, com.tmplayer.data.ArchiveKind.Rar),
                     ),
                     noVideos = true,
                     onExplain = {},

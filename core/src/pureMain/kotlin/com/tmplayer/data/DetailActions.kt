@@ -12,6 +12,12 @@ enum class DetailAction {
     Resume,
     Play,
 
+    /**
+     * Plays in TMPlayer's own player although another app is the default player (PR4): the way
+     * back, offered whenever the Default player setting is not TMPlayer. See [DetailContext.externalDefault].
+     */
+    PlayInTmPlayer,
+
     /** From the first frame, forgetting the saved position. Only beside [Resume]. */
     StartOver,
     MarkWatched,
@@ -20,6 +26,9 @@ enum class DetailAction {
     /** Puts this one video on Watch later, without starring its chat. See [WatchLaterStore]. */
     AddWatchLater,
     RemoveWatchLater,
+
+    /** Puts the video in one of the viewer's named lists, or makes one ([NamedLists], HX43). */
+    AddToList,
 
     /**
      * Takes the video out of History: its saved place and its watched tick, every copy of it
@@ -55,20 +64,22 @@ enum class DetailAction {
     /** Undoes [SplitCopy]. */
     JoinCopies,
 
-    /** "Wrong match": the provider's poster and words go, the file's own name and picture stay. */
-    WrongMatch,
-
-    /** Undoes [WrongMatch]. */
-    UseMatch,
-
-    /** The title the viewer wants to see, which grouping reads too. */
-    Rename,
+    /**
+     * "Fix this video" (2026-12-05): one sheet for the name, the match (automatic, a TMDB title the
+     * viewer picks, or none) and an opt in report of the title to the developer ([VideoFix]). In
+     * place of the four lines it replaced: Rename, Wrong match (and its undo), Choose the right
+     * poster and Wrong title?. Offered wherever the panel takes corrections, also when nothing matched.
+     */
+    FixVideo,
 
     /** "Videos in the comments": the videos posted under a channel post (CP81). */
     CommentVideos,
 
     /** Copies the finished download out: the phone's gallery, or a folder on the desktop (CP82). */
     ExportCopy,
+
+    /** Reports the video's message to Telegram's moderators, with Telegram's own reasons (CP35 DM14). */
+    Report,
 }
 
 /** Everything [DetailActions.of] needs to know about the video and where the panel was opened. */
@@ -81,6 +92,8 @@ data class DetailContext(
     val finished: Boolean = false,
     /** On Watch later; null where the panel does not offer that list at all. */
     val watchLater: Boolean? = null,
+    /** The panel can put the video in a named list ([DetailAction.AddToList]). */
+    val lists: Boolean = false,
     /** In the Downloads folder. */
     val inDownloads: Boolean = false,
     /**
@@ -116,6 +129,19 @@ data class DetailContext(
     val canExport: Boolean = false,
     /** The panel can take the video out of History ([DetailAction.RemoveFromHistory]). */
     val canRemoveFromHistory: Boolean = false,
+    /** The Default player setting names another app or asks (PR4), so TMPlayer's own player is one line away. */
+    val externalDefault: Boolean = false,
+    /** Another app can be fed a video that is not all here, as a stream (the phone), so Open in another app need not wait for the whole file. */
+    val canStreamElsewhere: Boolean = false,
+    /** The build has a title inbox and the file has a name worth sending ([TitleReports.canReport]): "Fix this video" offers its report. */
+    val canReportTitle: Boolean = false,
+    /** The platform can report the video's message to Telegram ([DetailAction.Report]): Android, for a message of a chat. */
+    val canReport: Boolean = false,
+    /**
+     * The reviewer demo (CP35): its videos have no Telegram message, so Share, Open in another app,
+     * Save to gallery, Copy link and the comments are left out. Report stays and only says so.
+     */
+    val demo: Boolean = false,
 )
 
 object DetailActions {
@@ -128,9 +154,13 @@ object DetailActions {
         } else {
             add(DetailAction.Play)
         }
+        // Never locked into another app: the way back sits right under Play.
+        if (context.externalDefault) add(DetailAction.PlayInTmPlayer)
         add(if (context.finished) DetailAction.MarkUnwatched else DetailAction.MarkWatched)
         // Nothing is copied, only remembered, so a chat that restricts saving keeps this too.
         context.watchLater?.let { add(if (it) DetailAction.RemoveWatchLater else DetailAction.AddWatchLater) }
+        // A list keeps a name, never a copy: a restricted chat's video may go in one too.
+        if (context.lists) add(DetailAction.AddToList)
         when {
             // On the queue already: the one thing left to offer is taking it off again.
             context.downloading -> add(DetailAction.CancelDownload)
@@ -138,7 +168,8 @@ object DetailActions {
             // these two stay even when saving is now refused.
             context.inDownloads -> {
                 add(DetailAction.InDownloads)
-                add(DetailAction.RemoveDownload)
+                // The demo's saved clips are removed from its Downloads page, which has no index record to delete here.
+                if (!context.demo) add(DetailAction.RemoveDownload)
             }
             // Said, not offered again. No Remove here: that copy's own page is where it goes.
             context.copyInDownloads -> add(DetailAction.InDownloads)
@@ -147,15 +178,16 @@ object DetailActions {
             context.cached -> add(DetailAction.SaveToDownloads)
             else -> add(DetailAction.Download)
         }
-        // Both pass the file to somebody else's app, which is a copy leaving Telegram's hands, and
-        // only once the whole file is here: half a file opened elsewhere stops after two minutes.
+        // Both pass the file to somebody else's app, which is a copy leaving Telegram's hands. Share
+        // only once the whole file is here; Open in another app also for a video still coming down
+        // where the platform can stream it to the app (half a file handed over stops after two minutes).
         val whole = context.inDownloads || context.cached
-        if (context.canHandOff && context.canBeSaved && whole) {
-            add(DetailAction.Share)
-            add(DetailAction.OpenElsewhere)
+        if (context.canHandOff && context.canBeSaved && !context.demo) {
+            if (whole) add(DetailAction.Share)
+            if (whole || context.canStreamElsewhere) add(DetailAction.OpenElsewhere)
         }
-        if (context.canExport && KeepRules.mayExport(context.canBeSaved, context.inDownloads)) add(DetailAction.ExportCopy)
-        if (context.comments > 0) add(DetailAction.CommentVideos)
+        if (context.canExport && !context.demo && KeepRules.mayExport(context.canBeSaved, context.inDownloads)) add(DetailAction.ExportCopy)
+        if (context.comments > 0 && !context.demo) add(DetailAction.CommentVideos)
         if (context.outsideChat) add(DetailAction.OpenChat)
         // Only for a video part way through: a finished one leaves History by Mark as unwatched,
         // and two buttons doing the same would only ask which to press.
@@ -166,12 +198,13 @@ object DetailActions {
                 context.separated -> add(DetailAction.JoinCopies)
                 context.grouped -> add(DetailAction.SplitCopy)
             }
-            when {
-                context.wrongMatch -> add(DetailAction.UseMatch)
-                context.matched -> add(DetailAction.WrongMatch)
-            }
-            add(DetailAction.Rename)
+            // Wrong or missing posters are the common complaint, so it is there even when lookups
+            // found nothing: the sheet says plainly when they are off.
+            // The demo's clips have no online match, and no title to correct.
+            if (!context.demo) add(DetailAction.FixVideo)
         }
+        // At the very end: rarely wanted, and never the line a remote lands on by habit.
+        if (context.canReport) add(DetailAction.Report)
     }
 
     /** True for every action that makes or hands over a copy, which a restricted chat never gets. */

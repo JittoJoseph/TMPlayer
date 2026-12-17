@@ -15,11 +15,23 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import com.tmplayer.cast.AndroidAudioConverter
+import com.tmplayer.cast.AndroidDeviceHealth
+import com.tmplayer.cast.AndroidLinkSpeed
+import com.tmplayer.cast.LinkEstimator
+import com.tmplayer.cast.AndroidTranscodeAbility
+import com.tmplayer.cast.EngineTranscoder
+import com.tmplayer.cast.TranscodeAbility
+import com.tmplayer.cast.TranscodePlanner
+import com.tmplayer.cast.TranscodeProgress
+import com.tmplayer.cast.TranscodeSlot
+import com.tmplayer.cast.TranscodeStop
+import com.tmplayer.cast.TransformerEngine
 import com.tmplayer.cast.CastFormats
 import com.tmplayer.cast.CastLoadRequest
 import com.tmplayer.cast.CastPhase
 import com.tmplayer.cast.CastPlan
 import com.tmplayer.cast.CastReader
+import com.tmplayer.cast.CastRecovery
 import com.tmplayer.cast.CastRefusal
 import com.tmplayer.cast.CastRoute
 import com.tmplayer.cast.CastServer
@@ -53,7 +65,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.Locale
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * A video file's bytes for the cast server, read through the player's own Media3 data sources
@@ -69,19 +85,67 @@ class DataSourceCastSource(
     private val factory: DataSource.Factory,
     private val uri: Uri,
     override val length: Long,
+    private val readTimeoutMs: Long = CastRecovery.ATTEMPT_TIMEOUT_MS,
 ) : CastSource {
 
     override fun open(position: Long): CastReader {
         val source = factory.createDataSource()
-        source.open(DataSpec.Builder().setUri(uri).setPosition(position).build())
+        try {
+            timed { source.open(DataSpec.Builder().setUri(uri).setPosition(position).build()) }
+        } catch (e: Throwable) {
+            val _ = runCatching { source.close() }
+            throw e
+        }
         return object : CastReader {
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                val n = source.read(buffer, offset, length)
+                val n = timed { source.read(buffer, offset, length) }
                 return if (n == C.RESULT_END_OF_INPUT) -1 else n
             }
 
             override fun close() = source.close()
         }
+    }
+
+    private fun <T> timed(block: () -> T): T {
+        if (readTimeoutMs <= 0L) return block()
+        val caller = Thread.currentThread()
+        val guard = Any()
+        var done = false
+        var timedOut = false
+        val timer = watchdog.schedule({
+            synchronized(guard) {
+                if (!done) {
+                    timedOut = true
+                    caller.interrupt()
+                }
+            }
+        }, readTimeoutMs, TimeUnit.MILLISECONDS)
+        try {
+            return block()
+        } catch (e: InterruptedIOException) {
+            val byTimeout = synchronized(guard) {
+                done = true
+                timedOut
+            }
+            if (byTimeout) {
+                Thread.interrupted()
+                throw IOException("Cast read timed out after ${readTimeoutMs}ms", e)
+            }
+            throw e
+        } finally {
+            timer.cancel(false)
+            val clearInterrupt = synchronized(guard) {
+                done = true
+                timedOut
+            }
+            if (clearInterrupt) Thread.interrupted()
+        }
+    }
+
+    private companion object {
+        val watchdog: ScheduledExecutorService = ScheduledThreadPoolExecutor(1) { r ->
+            Thread(r, "cast-read-timeout").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
     }
 }
 
@@ -119,7 +183,7 @@ class PlayerCast(
         fun takeBack(positionMs: Long)
 
         /** The video's bytes and file name, or null before they are known. */
-        fun source(): Pair<CastSource, String>?
+        suspend fun source(): Pair<CastSource, String>?
 
         fun title(): String
         fun subtitleLine(): String
@@ -183,6 +247,24 @@ class PlayerCast(
     /** This phone turns sound into AAC (NextLib's FFmpeg decoders are there). */
     private var canConvert = false
 
+    /** What this phone transcodes with; null on a TV (never casts) or without an H.264 encoder. */
+    private var transcodeAbility: TranscodeAbility? = null
+
+    /**
+     * One transcode at a time, for a video the TV cannot play otherwise: Transformer on the
+     * phone's decoders and hardware encoders, stopped past the battery and heat limits.
+     */
+    private val transcodes = TranscodeSlot(
+        factory = { EngineTranscoder({ TransformerEngine(activity) }) },
+        health = AndroidDeviceHealth(activity)::read,
+    )
+
+    /**
+     * How fast the link to the TV is, for a transcode's bitrate: this phone's Wi-Fi rate until the
+     * cast server has timed the TV taking a file's bytes. Held steady between askings.
+     */
+    private val link = LinkEstimator(AndroidLinkSpeed(activity))
+
     /**
      * Codecs this TV was seen to turn away: an HLS soundtrack sent as it is that the receiver left
      * out of its track list (E-AC-3 on the Mi TV Stick). A fallback to the rewrap converts them.
@@ -222,6 +304,9 @@ class PlayerCast(
         root.addView(pickerView, ViewGroup.LayoutParams(0, 0))
         activity.lifecycleScope.launch { support.session.collect(::onSession) }
         activity.lifecycleScope.launch { support.remote.collect(::onRemote) }
+        activity.lifecycleScope.launch { transcodes.progress.collect(::onTranscode) }
+        // A transcode of an earlier run that died part way left nothing, but its folder goes anyway.
+        TransformerEngine.clearScratch(activity)
     }
 
     val connected: Boolean get() = support.session.value is CastSessionState.Connected
@@ -288,6 +373,7 @@ class PlayerCast(
         published = null
         place = CastPlace(startMs ?: 0L)
         device = connectedState.name
+        link.reset()
         view = CastView(CastPhase.Starting, lastKnownMs, true)
         refresh()
         composeView.visibility = View.VISIBLE
@@ -300,18 +386,21 @@ class PlayerCast(
                 source = src
                 name = file
                 canConvert = AndroidAudioConverter.available()
+                transcodeAbility = withContext(Dispatchers.IO) { AndroidTranscodeAbility.probe(activity) }
                 val p = withContext(Dispatchers.IO) { MediaProbe.of(src, file) }
                 probe = p
                 val preferred = hooks.audioLanguage()?.let { lang -> p.audio.firstOrNull { sameLanguage(it.language, lang) }?.number }
                 val caps = capsFor(connectedState.model)
-                val pl = support.adapt(CastFormats.plan(p, caps, preferred, canConvertAudio = canConvert, canTranscodeVideo = false))
+                val pl = support.adapt(CastFormats.plan(p, caps, preferred, canConvertAudio = canConvert, transcoder = transcodeAbility, linkKbps = link.estimate().kbps, receiverContainers = support.receiverContainers))
                 plan = pl
                 Log.i(TAG, "Plan for $file on ${connectedState.model}: $pl ($p)")
                 if (!pl.castable) {
                     throw IOException(
-                        when (pl.refusal) {
-                            CastRefusal.VideoCodec -> L.castCannotCastPicture
-                            CastRefusal.Resolution -> L.castPictureTooLarge
+                        when {
+                            // A phone with an encoder would have converted it: said why it cannot.
+                            transcodeAbility == null && AndroidTranscodeAbility.noEncoder && pl.refusal != CastRefusal.Pictures -> L.castTranscodeNoEncoderPhone
+                            pl.refusal == CastRefusal.VideoCodec -> L.castCannotCastPicture
+                            pl.refusal == CastRefusal.Resolution -> L.castPictureTooLarge
                             else -> L.castCannotCastContainer
                         },
                     )
@@ -356,13 +445,17 @@ class PlayerCast(
         val bind = LanAddress.forReceiver(state.address) ?: throw IOException(L.castConnectFailed(state.name))
         val access = support.serverAccess
         if (server?.running == true && serverBind == bind && serverDlna == (access != null)) return
-        runCatching { server?.stop() }
-        val s = if (access != null) CastServer(bind, allowed = access.allowed) else CastServer(bind)
+        val _ = runCatching { server?.stop() }
+        val s = if (access != null) {
+            CastServer(bind, allowed = access.allowed, meter = link.meter, onRequest = access.onRequest?.let { hear -> { from, _ -> hear(from) } })
+        } else {
+            CastServer(bind, meter = link.meter)
+        }
         s.start()
         server = s
         serverBind = bind
         serverDlna = access != null
-        streams = CastStreams(s, converterFactory = { AndroidAudioConverter() }, serving = access?.serving)
+        streams = CastStreams(s, converterFactory = { AndroidAudioConverter() }, serving = access?.serving, transcodes = transcodes)
     }
 
     /**
@@ -376,7 +469,7 @@ class PlayerCast(
         if (view.phase != CastPhase.Paused || s.idleMs() < limit) return
         Log.i(TAG, "Paused and untouched for ${s.idleMs() / 1000} s, closing the server")
         support.stopMedia()
-        runCatching { s.stop() }
+        val _ = runCatching { s.stop() }
         wantPlaying = false
         note = L.castIdleClosed
         refresh()
@@ -389,6 +482,12 @@ class PlayerCast(
             routeIndex++
         }
         throw IOException(failureText())
+    }
+
+    private fun retarget(r: CastRoute.Transcode, p: MediaProbe): CastRoute.Transcode {
+        val ability = transcodeAbility ?: return r
+        val caps = capsFor((support.session.value as? CastSessionState.Connected)?.model)
+        return TranscodePlanner.retarget(r, p, caps, ability, link.estimate().kbps, support.receiverContainers)
     }
 
     private suspend fun load(r: CastRoute, atMs: Long): Boolean {
@@ -410,6 +509,8 @@ class PlayerCast(
                     else r.copy(audioTrack = number?.takeIf { codec in CastFormats.MP4_AUDIO })
                 }
                 is CastRoute.ConvertAudio -> audio?.let { CastRoute.ConvertAudio(it) } ?: r
+                // Planned again with the link as it is now (it may have been measured since the cast began).
+                is CastRoute.Transcode -> retarget(r, p)
                 else -> r
             }
             val pub = withContext(Dispatchers.IO) { st.publish(src, p, chosen, atMs, name) }
@@ -434,6 +535,7 @@ class PlayerCast(
             published = pub
             route = chosen
             loadedAt = System.nanoTime()
+            if (chosen !is CastRoute.Transcode) transcodes.clear()
             mapper.loaded(SystemClock.elapsedRealtime(), wantPlaying)
             if (pub.hls) {
                 val renditions = pub.renditions
@@ -508,7 +610,7 @@ class PlayerCast(
         val model = (support.session.value as? CastSessionState.Connected)?.model
         val audioCodec = p.audio.firstOrNull { it.number == audio }?.codec
         return when {
-            r is CastRoute.TranscodeVideo -> L.castConvertingPhone
+            r is CastRoute.Transcode -> L.castConvertingPhone
             r is CastRoute.ConvertAudio -> L.castSoundConvertedPhone
             r is CastRoute.Hls && r.audio.isEmpty() && p.audio.isNotEmpty() -> L.castSilent
             r is CastRoute.Hls && hlsAudio?.converted == true -> L.castSoundConvertedPhone
@@ -551,10 +653,43 @@ class PlayerCast(
         }
         // The picker follows what the TV has on, whoever changed it.
         if (pub.hls) publishChoices()
-        if (view.phase == CastPhase.Ended && !endedReported) {
+        if (view.phase == CastPhase.Ended && !endedReported && !transcodeCut()) {
             endedReported = true
             hooks.onEnded()
         }
+    }
+
+    /** The TV's stream is a transcode that stopped before its end: an Ended from the TV is not the video's end. */
+    private fun transcodeCut(): Boolean = route is CastRoute.Transcode && transcodes.progress.value?.stop != null
+
+    /**
+     * A transcode stopped by itself (too hot, the battery low, a failure) or by Stop converting:
+     * the TV's player is stopped before it plays the cut stream to its end, and the screen says
+     * why, with Try again and Play here. A transcode replaced by a seek, or one the TV hung up on,
+     * says nothing.
+     */
+    private fun onTranscode(t: TranscodeProgress?) {
+        if (!casting || route !is CastRoute.Transcode) return
+        val text = when (t?.stop ?: return) {
+            TranscodeStop.Cancelled -> L.castTranscodeCancelled
+            TranscodeStop.TooHot -> L.castTranscodeTooHot
+            TranscodeStop.BatteryLow -> L.castTranscodeBatteryLow
+            TranscodeStop.NoEncoder -> L.castTranscodeNoEncoderPhone
+            TranscodeStop.Failed -> L.castTranscodeFailed
+            TranscodeStop.ReceiverGone -> return
+        }
+        Log.w(TAG, "Transcode stopped: ${t.stop} (${t.message})")
+        support.stopMedia()
+        wantPlaying = false
+        error = text
+        refresh()
+    }
+
+    /** Stop converting, from the progress card: the transcode and the TV's player stop. */
+    fun cancelConvert() {
+        if (!transcodes.running) return
+        support.stopMedia()
+        transcodes.cancel()
     }
 
     /**
@@ -620,9 +755,10 @@ class PlayerCast(
             muted = remote.muted,
             volumeFixed = remote.volumeFixed,
             hasAudioChoice = audioChoices.value.size > 1,
-            hasSubtitles = CAST_SUBTITLES,
+            hasSubtitles = com.tmplayer.cast.CastSubtitleNote.buttonStays(CAST_SUBTITLES, hasTextTracks(), hasLoadedSubtitleFiles()),
             subtitlesOn = if (pub?.hls == true) hlsText != null else activeSub != null,
             speed = if (remote.supportsRate) rate else null,
+            converting = transcodes.progress.value?.takeIf { route is CastRoute.Transcode || loading },
         )
     }
 
@@ -749,8 +885,16 @@ class PlayerCast(
         }
         audio = number
         publishChoices()
-        val codec = probe?.audio?.firstOrNull { it.number == number }?.codec
-        val next = if (codec != null && codec in CastFormats.MP4_AUDIO) CastRoute.Remux(number) else CastRoute.ConvertAudio(number)
+        val track = probe?.audio?.firstOrNull { it.number == number }
+        val codec = track?.codec
+        val p = probe
+        val ability = transcodeAbility
+        val next = when {
+            // A transcode goes on as one, its sound made for the new track.
+            r is CastRoute.Transcode && p != null && ability != null -> retarget(r.copy(audioTrack = number), p)
+            codec != null && codec in CastFormats.MP4_AUDIO -> CastRoute.Remux(number)
+            else -> CastRoute.ConvertAudio(number)
+        }
         val at = lastKnownMs
         activity.lifecycleScope.launch {
             if (!load(next, at)) {
@@ -817,9 +961,17 @@ class PlayerCast(
 
     fun playEpisode(item: MediaItem) = hooks.playEpisode(item)
 
-    /** Said over the subtitle picker when the file has text subtitles of its own that stay behind. */
+    private fun hasTextTracks() = probe?.text?.any { it.isText } == true
+
+    private fun hasLoadedSubtitleFiles() = runCatching { hooks.subtitleFiles().isNotEmpty() }.getOrDefault(false)
+
+    /**
+     * Said over the subtitle picker: that the file's own text subtitles stay behind, or, while
+     * casting goes without subtitles ([CAST_SUBTITLES] off), that none are sent, and then the
+     * picker offers no tracks (WP-82). See [com.tmplayer.cast.CastSubtitleNote].
+     */
     fun subtitlesInsideNote(): String? =
-        if (CAST_SUBTITLES && published?.hls != true && probe?.text?.any { it.isText } == true) L.castSubtitlesInside else null
+        com.tmplayer.cast.CastSubtitleNote.note(CAST_SUBTITLES, hasTextTracks(), hasLoadedSubtitleFiles(), published?.hls == true)
 
     val episodes: StateFlow<EpisodeSteps> get() = hooks.episodes
 
@@ -856,7 +1008,8 @@ class PlayerCast(
         casting = false
         starting?.cancel()
         ticker?.cancel()
-        runCatching { server?.stop() }
+        transcodes.clear()
+        val _ = runCatching { server?.stop() }
         server = null
         streams = null
         published = null
@@ -878,7 +1031,8 @@ class PlayerCast(
         if (casting && support.serverAccess != null && (mine == null || onTv == null || onTv == mine)) support.endSession()
         casting = false
         ticker?.cancel()
-        runCatching { server?.stop() }
+        transcodes.clear()
+        val _ = runCatching { server?.stop() }
         server = null
     }
 

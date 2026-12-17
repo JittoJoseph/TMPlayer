@@ -1,7 +1,8 @@
 // Worker only: turns Telegram messages into the page's plain items and remembers where each file's
 // bytes are, so the page can ask for them by key.
 import type { FileLocation, Message, tl } from '@mtcute/web'
-import type { PosterAsk, RawVideo, Video } from '../rules'
+import type { PosterAsk, RawPhoto, RawVideo, Video } from '../rules'
+import { restrictions, type Reasons } from './sensitive.ts'
 import type { FileRef, Storyboard, VideoCopy, VideoItem } from './types'
 
 /** Where a Telegram document's bytes are. */
@@ -49,11 +50,15 @@ function alternatives(msg: Message, media: tl.TypeMessageMedia | undefined): { c
     return { copies, storyboard: sprite && map ? { sprite, map } : null }
 }
 
+/** A ZIP's or a RAR's name, or one piece of a split one ("Name.1080p.zip.001"). A RAR set's volume ("Name.part1.rar") is not: its set is told by its own headers (mountZip). */
+const ZIP_NAME = /\.(?:zip|rar)(?:\.[^.]{0,8})?$/i
+const RAR_VOLUME = /\.part\d{1,4}\.rar$/i
+
 const VIDEO_NAME = /\.(mkv|mp4|m4v|mov|webm|avi|ts|m2ts|wmv|flv|3gp)$/i
 
 /** A message's video, posted as a video or as a file, or null. Restricted messages are skipped. */
 export function toItem(msg: Message): VideoItem | null {
-    if ((msg.raw as { restrictionReason?: unknown[] }).restrictionReason?.length) return null
+    if (restrictions((msg.raw as { restrictionReason?: Reasons }).restrictionReason).withheld) return null
     const m = msg.media
     if (!m || (m.type !== 'video' && m.type !== 'document')) return null
     if (m.type === 'video' && (m.isRound || m.isAnimation)) return null
@@ -63,8 +68,35 @@ export function toItem(msg: Message): VideoItem | null {
     return itemOf(msg, name || caption || 'Video', null)
 }
 
+/**
+ * A hash of the video's inline preview (Telegram's tiny stripped JPEG, the apps' miniThumbnail):
+ * identical bytes for an identical cover. Two FNV-1a lanes of 32 bits, as 16 hex digits. Null
+ * where the message has no preview.
+ */
+export function coverKey(m: { getThumbnail(type: string): { raw: unknown } | null }): string | null {
+    const raw = m.getThumbnail('i')?.raw as { bytes?: Uint8Array } | undefined
+    const bytes = raw?.bytes
+    if (!bytes || !bytes.length) return null
+    let a = 0x811c9dc5
+    let b = 0x01000193
+    for (const byte of bytes) {
+        a = Math.imul(a ^ byte, 0x01000193)
+        b = Math.imul(b ^ byte, 0x85ebca6b) ^ (b >>> 15)
+    }
+    return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0')
+}
+
 /** The page's item for a message already known to hold a video, under [title], its file noted. */
-export function itemOf(msg: Message, title: string, poster: PosterAsk | null | undefined, name?: string): VideoItem | null {
+export function itemOf(
+    msg: Message,
+    title: string,
+    poster: PosterAsk | null | undefined,
+    name?: string,
+    /** The album's photo message, when the rules say it is this video's picture (an uploader's own cover is not read here, so a photo beats Telegram's frame). */
+    albumPhoto?: Message | null,
+    /** The poster tile's resolution pill (the rules' tileTag), or null for none. */
+    tile?: string | null,
+): VideoItem | null {
     const m = msg.media
     if (!m || (m.type !== 'video' && m.type !== 'document')) return null
     const key = m.uniqueFileId
@@ -76,12 +108,15 @@ export function itemOf(msg: Message, title: string, poster: PosterAsk | null | u
         chatId: msg.chat.id,
         messageId: msg.id,
     })
-    const thumb = m.getThumbnail('m') ?? m.thumbnails[0] ?? null
+    const own = m.getThumbnail('m') ?? m.thumbnails[0] ?? null
+    const photo = albumPhoto ? photoThumb(albumPhoto) : null
+    const thumb = photo ?? own
     if (thumb) thumbnails.set(thumb.uniqueFileId, thumb)
     const raw = msg.raw._ === 'message' ? msg.raw : null
     return {
         key,
         size,
+        dc: m.dcId && m.dcId >= 1 && m.dcId <= 5 ? m.dcId : undefined,
         chatId: msg.chat.id,
         messageId: msg.id,
         duration: m.type === 'video' ? m.duration : 0,
@@ -90,10 +125,28 @@ export function itemOf(msg: Message, title: string, poster: PosterAsk | null | u
         chat: msg.chat.displayName,
         date: msg.date.getTime(),
         thumb: thumb?.uniqueFileId ?? null,
+        cover: coverKey(m),
+        fileName: m.fileName ?? undefined,
+        zip: (ZIP_NAME.test(m.fileName ?? '') && !RAR_VOLUME.test(m.fileName ?? '')) || undefined,
         ...alternatives(msg, raw?.media),
         canBeSaved: !raw?.noforwards && !chatProtects(msg),
+        ...(sensitiveOf(msg) ? { sensitive: true } : {}),
         poster: poster ?? null,
+        ...(tile ? { tile } : {}),
     }
+}
+
+/** Telegram's 18+ mark on the post or on its chat: the page blurs the video's pictures until the viewer shows them. */
+export function sensitiveOf(msg: Message): boolean {
+    const raw = msg.raw._ === 'message' ? msg.raw : null
+    return restrictions(raw?.restrictionReason).sensitive || restrictions((msg.chat.raw as { restrictionReason?: Reasons } | undefined)?.restrictionReason).sensitive
+}
+
+/** The forum topic a message was posted in, 0 for a chat with no topics or a message in General. */
+export function topicOf(msg: Message): number {
+    const raw = msg.raw._ === 'message' ? msg.raw : null
+    const reply = raw?.replyTo?._ === 'messageReplyHeader' ? raw.replyTo : null
+    return reply?.forumTopic ? (reply.replyToTopId ?? reply.replyToMsgId ?? 0) : 0
 }
 
 /**
@@ -105,7 +158,6 @@ export function rawOf(msg: Message, chatProtected: boolean): RawVideo | null {
     if (!m || (m.type !== 'video' && m.type !== 'document')) return null
     const raw = msg.raw._ === 'message' ? msg.raw : null
     const media = raw?.media?._ === 'messageMediaDocument' ? raw.media : null
-    const reply = raw?.replyTo?._ === 'messageReplyHeader' ? raw.replyTo : null
     return {
         chatId: msg.chat.id,
         messageId: msg.id,
@@ -118,12 +170,51 @@ export function rawOf(msg: Message, chatProtected: boolean): RawVideo | null {
         width: m.type === 'video' ? m.width : 0,
         height: m.type === 'video' ? m.height : 0,
         date: Math.floor(msg.date.getTime() / 1000),
-        topicId: reply?.forumTopic ? (reply.replyToTopId ?? reply.replyToMsgId ?? 0) : 0,
+        topicId: topicOf(msg),
         albumId: msg.groupedId ? msg.groupedId.toString() : null,
         canBeSaved: !chatProtected && !raw?.noforwards,
         selfDestructs: !!media?.ttlSeconds,
-        withheld: !!raw?.restrictionReason?.length || !!raw?.fromScheduled,
+        withheld: restrictions(raw?.restrictionReason).withheld || !!raw?.fromScheduled,
     }
+}
+
+/** The picture a photo message offers a card: its medium size, else its first. Null for a message that is not a photo. */
+function photoThumb(msg: Message) {
+    const m = msg.media
+    if (!m || m.type !== 'photo') return null
+    return m.getThumbnail('m') ?? m.thumbnails[0] ?? null
+}
+
+/**
+ * A photo of an album as the rules read one (WebRules' RawPhoto), or null for anything else: not a
+ * photo, not in an album, or withheld. Nothing is saved: the photo is drawn as a card's picture only.
+ */
+export function rawPhotoOf(msg: Message): RawPhoto | null {
+    const m = msg.media
+    if (!m || m.type !== 'photo' || !msg.groupedId) return null
+    const raw = msg.raw._ === 'message' ? msg.raw : null
+    if (restrictions(raw?.restrictionReason).withheld || raw?.fromScheduled) return null
+    return {
+        chatId: msg.chat.id,
+        messageId: msg.id,
+        albumId: msg.groupedId.toString(),
+        caption: msg.text || null,
+        hasPicture: !!photoThumb(msg),
+    }
+}
+
+/** The photos among `messages` for the rules, and the first photo message of each album (by album id) to draw as its videos' picture. */
+export function photosAmong(messages: Message[]): { photos: RawPhoto[]; byAlbum: Map<string, Message> } {
+    const photos: RawPhoto[] = []
+    const byAlbum = new Map<string, Message>()
+    for (const msg of messages) {
+        const raw = rawPhotoOf(msg)
+        if (!raw) continue
+        photos.push(raw)
+        const have = byAlbum.get(raw.albumId!)
+        if (raw.hasPicture && (!have || msg.id < have.id)) byAlbum.set(raw.albumId!, msg)
+    }
+    return { photos, byAlbum }
 }
 
 /** The message's chat has "restrict saving content" on. */

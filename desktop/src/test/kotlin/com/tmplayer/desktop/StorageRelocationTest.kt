@@ -23,7 +23,7 @@ class StorageRelocationTest {
     private val settings = SettingsStore(SettingsStore.openDataStore(File(tmp, "store/" + SettingsStore.FILE_NAME)))
     private val prefs = DesktopPrefs(File(tmp, "desktop.properties"))
     private val defaults = StorageLayout(File(tmp, "home/cache"), File(tmp, "home/Downloads/TMPlayer"), File(tmp, "home/updates"))
-    private val newRoot = File(tmp, "big")
+    private val newRoot = File(tmp, "big").apply { mkdirs() }
 
     private fun layout(root: File?): StorageLayout = if (root == null) defaults else {
         val base = File(root, "TMPlayer")
@@ -87,6 +87,28 @@ class StorageRelocationTest {
         assertFalse(defaults.downloadsDir.exists())
         assertTrue(File(newRoot, "TMPlayer/${StorageRelocationPlan.MARKER}").isFile)
         assertEquals(listOf("begin Relocate", "complete"), notes)
+    }
+
+    @Test
+    fun `other profiles' caches go with the old root but their downloads and the new layouts stay`() = runBlocking {
+        val other = StorageRelocation(
+            settings, prefs, host, ::layout, { notifier },
+            owner = { com.tmplayer.data.AccountStamp(0, null) },
+            mayAct = { true },
+            profileFolders = { listOf(null, "p2") },
+        )
+        val theirs = defaults.forProfile("p2")
+        File(theirs.cacheDir, "videos").mkdirs()
+        File(theirs.cacheDir, "videos/theirs.mp4").writeText("cache")
+        File(theirs.downloadsDir, "Saved.mkv").apply { parentFile.mkdirs() }.writeText("their download")
+        File(defaults.cacheDir, "videos").mkdirs()
+        File(defaults.cacheDir, "videos/mine.mp4").writeText("cache")
+
+        other.move(newRoot, moveDownloads = false)
+
+        assertFalse("their old cache is not kept: nothing could ever sweep it", theirs.cacheDir.exists())
+        assertFalse(defaults.cacheDir.exists())
+        assertTrue("their downloads are not a cache", File(theirs.downloadsDir, "Saved.mkv").isFile)
     }
 
     @Test

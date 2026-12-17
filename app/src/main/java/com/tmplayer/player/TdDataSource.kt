@@ -9,7 +9,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
-import androidx.media3.datasource.DataSourceException
 import dev.g000sha256.tdl.TdlClient
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.runBlocking
@@ -23,13 +22,15 @@ import java.io.InterruptedIOException
  * [streamType] knows it (`tdfile://<fileId>?type=video%2Fx-matroska`), which the source hands
  * the player as the stream's Content-Type.
  */
-fun tdFileUri(fileId: Int, type: String? = null): Uri {
+fun tdFileUri(fileId: Int, type: String? = null, canBeSaved: Boolean? = null): Uri {
     val builder = Uri.Builder().scheme("tdfile").authority(fileId.toString())
     if (type != null) builder.appendQueryParameter(TYPE_PARAM, type)
+    if (canBeSaved != null) builder.appendQueryParameter(SAVE_PARAM, if (canBeSaved) "1" else "0")
     return builder.build()
 }
 
 private const val TYPE_PARAM = "type"
+private const val SAVE_PARAM = "save"
 
 /**
  * The container type of a Telegram file for the player, from what Telegram says its type is and
@@ -102,11 +103,14 @@ class TdDataSource(td: TdlClient) : BaseDataSource(true) {
         aheadAt = -1L
 
         // Subscribed before the first getFile, so nothing arriving while it is in flight is
-        // missed: an update dropped there is a second of stall for no reason.
-        bytes.watch(fileId)
+        // missed; on a close/reopen hop during prepare(), reclaims the warm FileChannel and
+        // updateFile subscription without entering runBlocking or re-asking TDLib.
+        val canBeSaved = dataSpec.uri.getQueryParameter(SAVE_PARAM)?.let { it != "0" }
+        bytes.watch(fileId, canBeSaved)
 
-        val size = blocking(OPEN_TIMEOUT_MS) { bytes.lookUp() }
-        if (position > size) throw DataSourceException(C.RESULT_END_OF_INPUT)
+        val size = bytes.knownSizeOrNull() ?: blocking(OPEN_TIMEOUT_MS) { bytes.lookUp() }
+        // Not END_OF_INPUT (-1): Media3 reads the reason as the error code, which said "invalid error code".
+        ReadPastEnd.check(position, size, "file $fileId")
 
         bytesRemaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) {
             size - position
@@ -114,15 +118,21 @@ class TdDataSource(td: TdlClient) : BaseDataSource(true) {
             minOf(dataSpec.length, size - position)
         }
 
-        // A finished file needs nothing from TDLib, not even a download request, which would
-        // only re-enter its scheduler for bytes that are already sitting on disk.
-        if (!bytes.completed) blocking(OPEN_TIMEOUT_MS) { bytes.requestUnlessOnDisk(position) }
+        // A finished file, or a hop already satisfied by the active window or HotSliceCache,
+        // needs nothing from TDLib.
+        if (!bytes.completed && !bytes.satisfiedForOpen(position)) {
+            blocking(OPEN_TIMEOUT_MS) { bytes.requestUnlessOnDisk(position) }
+        }
 
         opened = true
         transferStarted(dataSpec)
         // Only a slow one is written down: the opens of a demuxer jumping to an index and back are
         // where a start's seconds can hide, and a fast open is not news.
-        val took = SystemClock.elapsedRealtime() - startedAt
+        val openedAt = SystemClock.elapsedRealtime()
+        val took = openedAt - startedAt
+        // Counted for the playback trace (L1): an open is a reopen or a seek, and its wait is TDLib's.
+        TdReadCounters.opened()
+        TdReadCounters.openWaited(startedAt, openedAt, fileId)
         if (took >= SLOW_LOG_MS) Log.i(LOG_TAG, "open of file $fileId at $position took $took ms")
         return bytesRemaining
     }
@@ -178,7 +188,13 @@ class TdDataSource(td: TdlClient) : BaseDataSource(true) {
     /** The slow path of a read: waits for bytes at [position], and says so when that took a while. */
     private fun awaitLogged(): Long {
         val startedAt = SystemClock.elapsedRealtime()
-        val available = blocking(READ_TIMEOUT_MS) { bytes.awaitBytesAt(position) }
+        // Counted while it goes on too: a read blocked through a whole stall is the stall (TMP-9USY).
+        TdReadCounters.waitBegan(startedAt)
+        val available = try {
+            blocking(READ_TIMEOUT_MS) { bytes.awaitBytesAt(position) }
+        } finally {
+            TdReadCounters.waitEnded(startedAt, SystemClock.elapsedRealtime(), bytes.fileId)
+        }
         val took = SystemClock.elapsedRealtime() - startedAt
         if (took >= SLOW_LOG_MS) Log.i(LOG_TAG, "waited $took ms for bytes at $position of file ${bytes.fileId}")
         return available

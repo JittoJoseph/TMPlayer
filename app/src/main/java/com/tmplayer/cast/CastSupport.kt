@@ -1,7 +1,9 @@
 package com.tmplayer.cast
 
 import android.content.Context
+import com.tmplayer.cast.dlna.ManualAddress
 import com.tmplayer.data.FormFactor
+import com.tmplayer.ui.components.SavedTv
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.net.InetAddress
@@ -98,6 +100,8 @@ class ServerAccess(
     val allowed: (InetAddress) -> Boolean,
     val serving: (CastResource) -> DlnaServing?,
     val idleLimitMs: Long,
+    /** Hears each request a client makes (the TV came for the video: it can reach this phone). */
+    val onRequest: ((InetAddress) -> Unit)? = null,
 )
 
 /**
@@ -117,6 +121,12 @@ interface CastSupport {
     /** What the connected receiver plays; null: not told, so the model name decides ([ReceiverCaps.forModel]). */
     val caps: ReceiverCaps? get() = null
 
+    /**
+     * The wrappers a DLNA TV says it plays (its Sink list), so a transcode is written as MPEG-TS
+     * for a TV that lists TS and not MP4; null for a Cast receiver, and when not told.
+     */
+    val receiverContainers: Set<Container>? get() = null
+
     /** For a DLNA receiver: the server's rules and headers. Null: a Cast receiver, the server as it always was. */
     val serverAccess: ServerAccess? get() = null
 
@@ -129,7 +139,13 @@ interface CastSupport {
     /** True while there is no Wi-Fi or Ethernet to find a TV on (mobile data alone): the picker says to join the TV's Wi-Fi. */
     val offLan: StateFlow<Boolean> get() = NO
 
-    /** Starts looking for receivers, for a picker that is open; [stopDiscovery] when it closes. */
+    /** TVs added by their address ("Add a TV by its address"); null where that has no meaning (Google Cast alone). */
+    val manualTvs: ManualTvs? get() = null
+
+    /**
+     * Starts looking for receivers, for a picker that is open or a screen's short search for its
+     * Cast button ([CastPresenceScan]); [stopDiscovery] when it closes. Counted: each start has its stop.
+     */
     fun startDiscovery()
     fun stopDiscovery()
 
@@ -153,6 +169,17 @@ interface CastSupport {
 
 private val NO = MutableStateFlow(false)
 
+/**
+ * The TVs the person added by their address, remembered across runs. [add] asks the TV who it is and
+ * blocks for a few seconds: call it off the main thread. A TV found is saved, listed at once, and
+ * kept in the list while discovery runs.
+ */
+interface ManualTvs {
+    val saved: StateFlow<List<SavedTv>>
+    fun add(address: String): ManualAddress.Outcome
+    fun remove(key: String)
+}
+
 /** The one [CastSupport] of the process, made on first use from the main thread. */
 object Cast {
     @Volatile
@@ -167,7 +194,10 @@ object Cast {
      * F-Droid build gets the Cast button for the first time.
      */
     private fun phoneSupport(context: Context): CastSupport {
-        val google = runCatching { CastBuild.create(context) }.getOrDefault(NoCastSupport)
+        val google = KeepAliveCastSupport(
+            runCatching { CastBuild.create(context) }.getOrDefault(NoCastSupport),
+            AndroidKeepAlive(context, CastKind.GoogleCast),
+        )
         val dlna = DlnaCastSupport.create(context)
         return MergedCastSupport(google, dlna)
     }

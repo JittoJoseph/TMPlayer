@@ -5,6 +5,8 @@ import com.tmplayer.cast.dlna.DlnaDevice
 import com.tmplayer.cast.dlna.DlnaDiscovery
 import com.tmplayer.cast.dlna.DlnaRenderer
 import com.tmplayer.cast.dlna.DlnaService
+import com.tmplayer.cast.dlna.ManualAddress
+import com.tmplayer.cast.dlna.ManualTvStore
 import com.tmplayer.cast.dlna.SoapResult
 import com.tmplayer.cast.dlna.SoapTransport
 import com.tmplayer.i18n.L
@@ -76,15 +78,22 @@ class DlnaCastSupportTest {
     private var listener: DlnaDiscovery.Listener? = null
     private val made = ArrayList<DlnaCastSupport>()
 
-    private fun support(script: Script, platform: Platform = Platform(), withVolume: Boolean = true): DlnaCastSupport {
+    private fun support(
+        script: Script,
+        platform: Platform = Platform(),
+        withVolume: Boolean = true,
+        sleep: (Long) -> Unit = { Thread.sleep(it) },
+        switches: kotlinx.coroutines.flow.Flow<Any?> = kotlinx.coroutines.flow.emptyFlow(),
+    ): DlnaCastSupport {
         val s = DlnaCastSupport(
             platform,
             discovery = { l ->
                 listener = l
                 DlnaDiscovery(l, interfaces = { emptyList() }, listenForNotify = false)
             },
-            rendererFor = { DlnaRenderer(it, script) },
+            rendererFor = { DlnaRenderer(it, script, sleep = sleep) },
             dispatcher = Dispatchers.Unconfined,
+            switches = switches,
         )
         made += s
         s.startDiscovery()
@@ -172,6 +181,33 @@ class DlnaCastSupportTest {
     }
 
     @Test
+    fun `a load the TV does not answer, or turns down with a code, names that step`() {
+        val quiet = Script(setUri = SoapResult.Failed("Read timed out"))
+        val s = support(quiet)
+        s.connect(id)
+        s.load(load()) { }
+        assertEquals(L.castFailedNoAnswer, s.refusal)
+        quiet.setUri = SoapResult.Fault(500, 718, "Invalid InstanceID")
+        s.load(load()) { }
+        assertEquals(L.castFailedRefusedCode(718), s.refusal)
+    }
+
+    @Test
+    fun `the server lets in the TV connected now, so moving the cast to another TV is not turned away`() {
+        val s = support(Script())
+        s.connect(id)
+        // The player makes its server once, with the access of the first TV.
+        val access = s.serverAccess!!
+        val other = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 51))
+        listener!!.onFound(DlnaDevice(device().description.copy(udn = "uuid:tv-2", friendlyName = "Bedroom TV"), other, "http://192.168.1.51/description.xml"))
+        s.connect(DlnaCastSupport.ID_PREFIX + "uuid:tv-2")
+        waitFor { (s.session.value as? CastSessionState.Connected)?.name == "Bedroom TV" }
+        assertTrue(access.allowed(other))
+        assertFalse(access.allowed(tv))
+        access.onRequest!!(other)
+    }
+
+    @Test
     fun `a TV that leaves Seek out says so`() {
         val s = support(Script(actions = "Play,Pause,Stop"))
         s.connect(id)
@@ -207,7 +243,9 @@ class DlnaCastSupportTest {
     fun `a TV that stops answering is lost, not ended`() {
         val platform = Platform()
         val script = Script()
-        val s = support(script, platform)
+        // The poll's back-off (1 s, 2 s, 4 s ...) runs at a fiftieth of its time: the rule is that a TV
+        // that stops answering is lost, not how long the real back-off takes.
+        val s = support(script, platform, sleep = { Thread.sleep(it / 50) })
         s.connect(id)
         s.load(load()) { }
         waitFor { s.remote.value.media != null }
@@ -230,6 +268,24 @@ class DlnaCastSupportTest {
     }
 
     @Test
+    fun `switching profiles ends the DLNA cast session`() {
+        val platform = Platform()
+        val script = Script()
+        val switches = kotlinx.coroutines.flow.MutableSharedFlow<Any?>(extraBufferCapacity = 1)
+        val s = support(script, platform, switches = switches)
+        s.connect(id)
+        s.load(load()) { }
+        assertTrue(s.session.value is CastSessionState.Connected)
+        assertNotNull(platform.keptFor)
+
+        switches.tryEmit("p2")
+        assertTrue(s.session.value is CastSessionState.Idle)
+        assertNull(platform.keptFor)
+        assertNull(s.serverAccess)
+        assertTrue("expected Stop on TV", "Stop" in script.calls)
+    }
+
+    @Test
     fun `plans for DLNA drop HLS`() {
         val s = support(Script())
         val plan = CastPlan(listOf(CastRoute.Hls(null, emptyList()), CastRoute.Direct("video/mp4")), audioTrack = null)
@@ -248,7 +304,18 @@ class DlnaCastSupportTest {
     @Test
     fun `the multicast lock is held only while a picker is open`() {
         val platform = Platform()
-        val s = support(Script(), platform)
+        // A live search (loopback), not the helper's empty interface list: with no network the search ends by
+        // itself on its own thread and releases the lock, which raced the first assertion on a loaded machine.
+        val lo = com.tmplayer.cast.LanAddress.Candidate("lo", InetAddress.getLoopbackAddress(), 8)
+        val s = DlnaCastSupport(
+            platform,
+            discovery = { l ->
+                DlnaDiscovery(l, interfaces = { listOf(lo) }, searchTarget = java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), 9), listenForNotify = false, allowLoopback = true)
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+        made += s
+        s.startDiscovery()
         assertEquals(1, platform.multicast)
         s.startDiscovery()
         assertEquals(1, platform.multicast)
@@ -281,5 +348,66 @@ class DlnaCastSupportTest {
         assertEquals(0, platform.multicast)
         waitFor(10_000) { Thread.getAllStackTraces().keys.none { it.isAlive && (it.name.startsWith("dlna-search") || it.name.startsWith("dlna-timer") || it.name.startsWith("dlna-fetch")) } }
         assertTrue((System.nanoTime() - closedAt) / 1_000_000 < 10_000)
+    }
+
+    @Test
+    fun `a live search stays on after a quiet spell and the lock is held until the picker closes`() {
+        val platform = Platform()
+        val lo = com.tmplayer.cast.LanAddress.Candidate("lo", InetAddress.getLoopbackAddress(), 8)
+        var real: DlnaDiscovery? = null
+        val s = DlnaCastSupport(
+            platform,
+            discovery = { l ->
+                DlnaDiscovery(
+                    l, interfaces = { listOf(lo) }, searchTarget = java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), 9),
+                    listenForNotify = false, allowLoopback = true, repeatMs = 100, quietStopMs = 200, giveUpMs = 300, live = true,
+                ).also { real = it }
+            },
+            dispatcher = Dispatchers.Unconfined,
+        )
+        made += s
+        s.startDiscovery()
+        waitFor { real?.isRunning == true }
+        Thread.sleep(1_200)
+        assertTrue("past the give-up time a live search still listens", real!!.isRunning)
+        assertEquals("and the lock is still held", 1, platform.multicast)
+        s.stopDiscovery()
+        assertFalse(real!!.isRunning)
+        assertEquals(0, platform.multicast)
+    }
+
+    private fun tempStore(): ManualTvStore {
+        val file = java.io.File.createTempFile("tvs", ".txt").also { it.delete(); it.deleteOnExit() }
+        return ManualTvStore(file)
+    }
+
+    @Test
+    fun `a TV added by its address is listed, remembered and can be removed`() {
+        val store = tempStore()
+        val platform = Platform()
+        val found = device()
+        val s = DlnaCastSupport(
+            platform, store = store,
+            resolve = { if (it == "192.168.1.50") ManualAddress.Outcome.Found(found.copy(manual = true)) else ManualAddress.Outcome.Silent(it) },
+            discovery = { l -> listener = l; DlnaDiscovery(l, interfaces = { emptyList() }, listenForNotify = false) },
+            dispatcher = Dispatchers.Unconfined,
+        )
+        made += s
+        s.startDiscovery()
+        val manual = s.manualTvs!!
+        assertTrue(manual.add("192.168.1.99") is ManualAddress.Outcome.Silent)
+        assertTrue("nothing answered: no row, nothing saved", s.devices.value.isEmpty() && manual.saved.value.isEmpty())
+        assertTrue(manual.add("192.168.1.50") is ManualAddress.Outcome.Found)
+        assertEquals(id, s.devices.value.single().id)
+        assertEquals("Living room TV", manual.saved.value.single().name)
+        assertEquals("a new run still has it", listOf("http://192.168.1.50/description.xml"), store.locations())
+        manual.remove("http://192.168.1.50/description.xml")
+        assertTrue(s.devices.value.isEmpty() && manual.saved.value.isEmpty() && store.locations().isEmpty())
+    }
+
+    @Test
+    fun `without a store there is no add a TV`() {
+        val s = DlnaCastSupport(Platform(), discovery = { DlnaDiscovery(it, interfaces = { emptyList() }, listenForNotify = false) }, dispatcher = Dispatchers.Unconfined)
+        assertNull(s.manualTvs)
     }
 }

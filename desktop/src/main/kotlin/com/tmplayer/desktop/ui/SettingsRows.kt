@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.settings.seekable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,9 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -65,6 +64,7 @@ import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -72,12 +72,16 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.tmplayer.ui.components.SettingIconChip
-import com.tmplayer.ui.components.SettingsSectionLabel
+import com.tmplayer.ui.components.SettingTile
+import com.tmplayer.ui.components.PressOutlinedButton
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
 import com.tmplayer.ui.theme.LocalDarkTheme
+import com.tmplayer.ui.theme.TileHue
 import com.tmplayer.ui.theme.Tone
+import com.tmplayer.ui.theme.headerTextColor
 
 /*
  * The pieces every settings page on the desktop is drawn from: the phone's row (an icon chip, the
@@ -116,6 +120,9 @@ internal fun Modifier.tracksKeyboardFocus(focus: KeyboardFocus): Modifier = this
         false
     }
 
+/** The hue of the page being drawn: a row of it that opens something takes this tile unless it names its own (U-D3). */
+internal val LocalPageHue = staticCompositionLocalOf<TileHue?> { null }
+
 /** True while [interactions] has focus and the keyboard put it there. */
 @Composable
 internal fun keyboardFocused(interactions: InteractionSource): Boolean {
@@ -139,9 +146,12 @@ internal fun Modifier.keyboardRing(interactions: InteractionSource, shape: Shape
  */
 @Composable
 internal fun Group(title: String) {
-    SettingsSectionLabel(
+    // Sentence case in the accent, above the card (UI refresh U-D3); a header falls back to the text colour where the accent misses AA.
+    Text(
         title,
-        Modifier.layoutId(SettingsPart.Label).padding(start = SETTING_INSET, end = SETTING_INSET, top = 16.dp),
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = headerTextColor(Tone.accent, Tone.background, Tone.text),
+        modifier = Modifier.layoutId(SettingsPart.Label).padding(start = SETTING_INSET, end = SETTING_INSET, top = 8.dp),
     )
 }
 
@@ -161,9 +171,14 @@ internal fun Setting(
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     iconTint: Color = Tone.accent,
+    /** A solid tile in this hue takes the chip's place; a [toggled] row has no chip at all (U-D3). */
+    hue: TileHue? = null,
     onClick: (() -> Unit)? = null,
     toggled: Boolean? = null,
+    /** The service the row is about: its badge takes the icon chip's place (HX93). */
+    service: com.tmplayer.ui.components.Service? = null,
     selected: Boolean = false,
+    detailMaxLines: Int = Int.MAX_VALUE,
     control: @Composable () -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
@@ -181,8 +196,9 @@ internal fun Setting(
     }
     Box(
         Modifier
-            .layoutId(SettingsPart.Row)
+            .layoutId(if (toggled != null && service == null) SettingsPart.PlainRow else SettingsPart.Row)
             .then(modifier)
+            .seekable(title)
             .fillMaxWidth()
             .padding(ROW_GAP)
             .clip(shape)
@@ -194,8 +210,8 @@ internal fun Setting(
         contentAlignment = Alignment.CenterStart,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (icon != null) {
-                SettingIconChip(icon, tint = iconTint)
+            if (icon != null && (toggled == null || service != null)) {
+                if (hue != null && service == null) SettingTile(icon, hue, enabled = onClick != null) else SettingIconChip(icon, tint = iconTint, service = service)
                 Spacer(Modifier.width(16.dp))
             }
             WordsAndControl(
@@ -206,6 +222,7 @@ internal fun Setting(
                     selected -> Tone.accent
                     else -> Tone.text
                 },
+                detailMaxLines = detailMaxLines,
                 control = control,
             )
         }
@@ -214,7 +231,7 @@ internal fun Setting(
 
 /** Hover, press, the open page and the keyboard's ring, on a row's own rounded shape. */
 @Composable
-private fun Modifier.rowStates(interactions: MutableInteractionSource, shape: Shape, selected: Boolean): Modifier {
+internal fun Modifier.rowStates(interactions: MutableInteractionSource, shape: Shape, selected: Boolean): Modifier {
     val hovered by interactions.collectIsHoveredAsState()
     val pressed by interactions.collectIsPressedAsState()
     val ring = keyboardFocused(interactions)
@@ -233,12 +250,26 @@ private fun Modifier.rowStates(interactions: MutableInteractionSource, shape: Sh
  * the title to a word a line, so there the control goes under the words instead.
  */
 @Composable
-private fun WordsAndControl(title: String, detail: String, titleColor: Color, control: @Composable () -> Unit) {
+private fun WordsAndControl(
+    title: String,
+    detail: String,
+    titleColor: Color,
+    detailMaxLines: Int = Int.MAX_VALUE,
+    control: @Composable () -> Unit,
+) {
     Layout(
         content = {
             Column {
                 Text(title, style = MaterialTheme.typography.bodyLarge, color = titleColor)
-                if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
+                if (detail.isNotEmpty()) {
+                    Text(
+                        detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Tone.muted,
+                        maxLines = detailMaxLines,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                }
             }
             Box { control() }
         },
@@ -290,9 +321,11 @@ internal fun Action(
     modifier: Modifier = Modifier,
     titleColor: Color = Color.Unspecified,
     iconTint: Color = Tone.accent,
+    hue: TileHue? = null,
     value: String? = null,
     end: RowEnd = RowEnd.Chevron,
     enabled: Boolean = true,
+    service: com.tmplayer.ui.components.Service? = null,
     onClick: () -> Unit,
 ) {
     Setting(
@@ -302,6 +335,8 @@ internal fun Action(
         modifier = modifier,
         icon = icon,
         iconTint = iconTint,
+        hue = hue ?: LocalPageHue.current.takeIf { end == RowEnd.Chevron },
+        service = service,
         onClick = if (enabled) onClick else null,
     ) { RowTail(value, end) }
 }
@@ -330,10 +365,13 @@ internal fun Toggle(
     checked: Boolean,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
+    service: com.tmplayer.ui.components.Service? = null,
+    /** False for a switch another party decides (the Telegram account): drawn off, taking no press. */
+    enabled: Boolean = true,
     onChange: (Boolean) -> Unit,
 ) {
-    Setting(title, detail, modifier = modifier, icon = icon, onClick = { onChange(!checked) }, toggled = checked) {
-        Switch(checked = checked, onCheckedChange = null)
+    Setting(title, detail, modifier = modifier, icon = icon, service = service, onClick = { if (enabled) onChange(!checked) }, toggled = checked) {
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
@@ -350,7 +388,7 @@ internal fun <T> Segments(choices: List<T>, selected: T, label: @Composable (T) 
                 shape = shape,
                 interactionSource = interactions,
                 modifier = Modifier.keyboardRing(interactions, shape),
-            ) { Text(label(choice)) }
+            ) { Text(label(choice), maxLines = 1) }
         }
     }
 }
@@ -385,7 +423,7 @@ internal fun Stepper(
 private fun RingIconButton(icon: ImageVector, description: String, enabled: Boolean, onClick: () -> Unit) {
     val interactions = remember { MutableInteractionSource() }
     BarTooltip(description, null) {
-        IconButton(
+        PressIconButton(
             onClick = onClick,
             enabled = enabled,
             interactionSource = interactions,
@@ -399,7 +437,7 @@ private fun RingIconButton(icon: ImageVector, description: String, enabled: Bool
 internal fun RowButton(label: String, enabled: Boolean = true, color: Color = Color.Unspecified, onClick: () -> Unit) {
     val interactions = remember { MutableInteractionSource() }
     val shape = ButtonDefaults.outlinedShape
-    OutlinedButton(
+    PressOutlinedButton(
         onClick = onClick,
         enabled = enabled,
         interactionSource = interactions,
@@ -408,7 +446,13 @@ internal fun RowButton(label: String, enabled: Boolean = true, color: Color = Co
 }
 
 /** What a child of a [SettingsColumn] is, which decides the gap above it and whether it is carded. */
-internal enum class SettingsPart { Label, Row }
+internal enum class SettingsPart {
+    Label,
+    Row,
+
+    /** A row with no chip (a switch): beside a row with one it is its own card, so the words do not zig-zag (D16). */
+    PlainRow,
+}
 
 /** How far a setting's words (or its chip) sit in from its card's edge, and the labels from the page's. */
 internal val SETTING_INSET = 16.dp
@@ -425,8 +469,8 @@ private const val CLICK_FOCUS_NANOS = 300_000_000L
 /**
  * The settings page's column: the children stacked as a [Column] would, with each run of
  * consecutive [Setting] rows drawn as one grouped card on [Tone.surface] (rounded to
- * [Corner.Large], dividers between the rows inset by [dividerStart] to where their words start,
- * and in daylight a hairline round the outside). A [Group] label gets room above it and sits 8 dp
+ * [Corner.Large], dividers between the rows inset by [dividerStart] (none by default: a line that started at
+ * the words and ran to the edge read as a broken border, user 2026-12-03, HX117), and in daylight a hairline round the outside). A [Group] label gets room above it and sits 8 dp
  * over its card; anything else (a note, the storage card, a progress line) sits 8 dp from its
  * neighbours and ends the card it follows.
  *
@@ -436,7 +480,7 @@ private const val CLICK_FOCUS_NANOS = 300_000_000L
 @Composable
 internal fun SettingsColumn(
     modifier: Modifier = Modifier,
-    dividerStart: Dp = SETTING_INSET,
+    dividerStart: Dp = 0.dp,
     content: @Composable () -> Unit,
 ) {
     val cards = remember { mutableStateOf(emptyList<SettingsCard>()) }
@@ -480,6 +524,8 @@ internal fun SettingsColumn(
         val kinds = measurables.map { it.layoutId as? SettingsPart }
         val gap = 8.dp.roundToPx()
         val labelGap = 16.dp.roundToPx()
+        val splitGap = 12.dp.roundToPx()
+        fun isRow(kind: SettingsPart?) = kind == SettingsPart.Row || kind == SettingsPart.PlainRow
         val ys = IntArray(placeables.size)
         val runs = mutableListOf<SettingsCard>()
         var y = 0
@@ -495,12 +541,14 @@ internal fun SettingsColumn(
             val previous = kinds.getOrNull(index - 1)
             if (index > 0) {
                 y += when {
-                    kind == SettingsPart.Row && previous == SettingsPart.Row -> 0
+                    isRow(kind) && kind == previous -> 0
+                    isRow(kind) && isRow(previous) -> splitGap
                     kind == SettingsPart.Label -> labelGap
                     else -> gap
                 }
             }
-            if (kind == SettingsPart.Row) {
+            if (isRow(kind)) {
+                if (isRow(previous) && kind != previous) closeRun(ys[index - 1] + placeables[index - 1].height)
                 if (runTop < 0) runTop = y else dividers += y
             } else {
                 if (index > 0) closeRun(ys[index - 1] + placeables[index - 1].height)

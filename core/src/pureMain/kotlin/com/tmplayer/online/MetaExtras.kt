@@ -14,7 +14,10 @@ data class MetaPerson(
     val photoUrl: String? = null,
 )
 
-/** A trailer on YouTube, the only site it is opened from. [key] is YouTube's video id. */
+/**
+ * A trailer on YouTube, the only site it is opened from. [key] is YouTube's video id, checked
+ * with [TrailerEmbed.isValidKey] wherever one is read (TMDB, AniList, the cache).
+ */
 data class MetaTrailer(val key: String) {
     /** Opens in the YouTube app where one is installed. */
     val appUri: String get() = "vnd.youtube:$key"
@@ -92,6 +95,18 @@ data class MetaExtras(
     val scoresAt: Long = 0,
     /** OMDb itself answered (not only Wikidata), so the page has IMDb's score if OMDb has one. */
     val scoresFromOmdb: Boolean = false,
+    /**
+     * The TMDB episode group whose split [seasonList] and [nextEpisode] follow ([SeasonSplit]): a
+     * show TMDB lists as one season that the group splits into several. Null for every other title.
+     */
+    val seasonGroup: String? = null,
+    /** TMDB's own seasons and next episode, kept beside a [seasonGroup] split for a chat numbered TMDB's way. */
+    val listedSeasons: List<MetaSeason> = emptyList(),
+    val listedNext: MetaAiring? = null,
+    /** The answer came with the show's episode groups, so a split was looked for; false in one kept from before. */
+    val groupsRead: Boolean = false,
+    /** Wikidata's P154 logo image on Wikimedia Commons (`Special:FilePath/...?width=500`), piggybacked on [scores]. */
+    val wikidataLogo: String? = null,
 ) {
     val isEmpty: Boolean
         get() = genres.isEmpty() && runtimeMin == null && seasons == null && rating == null && certification == null &&
@@ -112,12 +127,14 @@ data class MetaExtras(
             "similar",
             JSONArray(similar.map { JSONObject().put("provider", it.provider.name).put("kind", it.kind.name).put("id", it.id).put("title", it.title) }),
         )
-        .put("seasonList", JSONArray(seasonList.map { JSONObject().put("number", it.number).put("episodes", it.episodeCount).put("airDate", it.airDate.orEmpty()) }))
+        .put("seasonList", seasonsJson(seasonList))
         .apply {
-            nextEpisode?.let {
-                put("next", JSONObject().put("season", it.season).put("episode", it.episode).put("airDate", it.airDate).put("name", it.name))
-            }
+            nextEpisode?.let { put("next", airingJson(it)) }
+            listedNext?.let { put("listedNext", airingJson(it)) }
+            if (listedSeasons.isNotEmpty()) put("listedSeasons", seasonsJson(listedSeasons))
         }
+        .put("seasonGroup", seasonGroup.orEmpty())
+        .put("groupsRead", groupsRead)
         .put("ended", ended)
         .put("imdb", imdbId.orEmpty())
         .put("tvdb", tvdbId.orEmpty())
@@ -126,8 +143,15 @@ data class MetaExtras(
         .put("scoresAsked", scoresAsked)
         .put("scoresAt", scoresAt)
         .put("scoresFromOmdb", scoresFromOmdb)
+        .apply { if (!wikidataLogo.isNullOrBlank()) put("wikidataLogo", wikidataLogo) }
 
     companion object {
+        private fun seasonsJson(list: List<MetaSeason>) =
+            JSONArray(list.map { JSONObject().put("number", it.number).put("episodes", it.episodeCount).put("airDate", it.airDate.orEmpty()) })
+
+        private fun airingJson(it: MetaAiring) =
+            JSONObject().put("season", it.season).put("episode", it.episode).put("airDate", it.airDate).put("name", it.name)
+
         fun fromJson(json: JSONObject): MetaExtras? = runCatching {
             fun strings(name: String): List<String> {
                 val list = json.optJSONArray(name) ?: return emptyList()
@@ -137,6 +161,11 @@ data class MetaExtras(
                 val list = json.optJSONArray(name) ?: return emptyList()
                 return (0 until list.length()).mapNotNull { list.optJSONObject(it) }
             }
+            fun seasons(name: String) =
+                objects(name).map { MetaSeason(it.optInt("number"), it.optInt("episodes"), it.optString("airDate").ifBlank { null }) }.filter { it.number > 0 }
+            fun airing(name: String) = json.optJSONObject(name)?.let {
+                MetaAiring(it.optInt("season"), it.optInt("episode"), it.optString("airDate"), it.optString("name"))
+            }?.takeIf { it.airDate.isNotBlank() && it.season > 0 }
             MetaExtras(
                 genres = strings("genres"),
                 runtimeMin = json.optInt("runtime").takeIf { it > 0 },
@@ -146,17 +175,14 @@ data class MetaExtras(
                 directors = strings("directors"),
                 creators = strings("creators"),
                 cast = objects("cast").map { MetaPerson(it.optString("name"), it.optString("role"), it.optString("photo").ifBlank { null }) },
-                trailer = json.optString("trailer").ifBlank { null }?.let { MetaTrailer(it) },
+                trailer = json.optString("trailer").takeIf(TrailerEmbed::isValidKey)?.let { MetaTrailer(it) },
                 similar = objects("similar").mapNotNull {
                     runCatching {
                         MetaRef(MetaProvider.valueOf(it.getString("provider")), MetaKind.valueOf(it.getString("kind")), it.getString("id"), it.optString("title"))
                     }.getOrNull()
                 },
-                seasonList = objects("seasonList").map { MetaSeason(it.optInt("number"), it.optInt("episodes"), it.optString("airDate").ifBlank { null }) }
-                    .filter { it.number > 0 },
-                nextEpisode = json.optJSONObject("next")?.let {
-                    MetaAiring(it.optInt("season"), it.optInt("episode"), it.optString("airDate"), it.optString("name"))
-                }?.takeIf { it.airDate.isNotBlank() && it.season > 0 },
+                seasonList = seasons("seasonList"),
+                nextEpisode = airing("next"),
                 ended = json.optBoolean("ended"),
                 imdbId = json.optString("imdb").ifBlank { null },
                 tvdbId = json.optString("tvdb").ifBlank { null },
@@ -165,6 +191,11 @@ data class MetaExtras(
                 scoresAsked = json.optBoolean("scoresAsked"),
                 scoresAt = json.optLong("scoresAt"),
                 scoresFromOmdb = json.optBoolean("scoresFromOmdb"),
+                seasonGroup = json.optString("seasonGroup").ifBlank { null },
+                listedSeasons = seasons("listedSeasons"),
+                listedNext = airing("listedNext"),
+                groupsRead = json.optBoolean("groupsRead"),
+                wikidataLogo = json.optString("wikidataLogo").takeIf { it.startsWith("https://") },
             )
         }.getOrNull()
     }
@@ -236,7 +267,8 @@ object MetaRules {
 
     /**
      * The trailer to offer: YouTube only; a trailer before a teaser; an official one first; then
-     * one in the UI language, then English, then any; the newest of what is left.
+     * one in the UI language, then English, then any; the newest of what is left. A key that is
+     * not a YouTube id is outside data gone wrong and never offered.
      */
     fun trailer(videos: List<MetaVideo>, uiLanguage: String): MetaTrailer? {
         val ui = uiLanguage.substringBefore('-').lowercase()
@@ -249,7 +281,7 @@ object MetaRules {
             }
         }
         return videos
-            .filter { it.site.equals("YouTube", ignoreCase = true) && it.key.isNotBlank() }
+            .filter { it.site.equals("YouTube", ignoreCase = true) && TrailerEmbed.isValidKey(it.key) }
             .filter { it.type.equals("Trailer", ignoreCase = true) || it.type.equals("Teaser", ignoreCase = true) }
             .sortedWith(
                 compareBy<MetaVideo>({ if (it.type.equals("Trailer", ignoreCase = true)) 0 else 1 }, { if (it.official) 0 else 1 }, { languageRank(it) })
@@ -269,26 +301,34 @@ object MetaRules {
      */
     /**
      * The title logo to draw for a film or show from TMDB's `logos`: one in the UI language, else
-     * English, else one with no words, PNG only (an SVG would not decode), wide rather than tall
-     * (a logo set in a carousel's corner is a line of type), then by votes and width. Null when
-     * there is none worth drawing, and the carousel sets the name as text.
+     * English, else one with no words, else one in another language, the UI language's script first
+     * (an Indian film's logo is often only in `hi`, `te` or `ml`), wide (`>= 1.2`) before stacked
+     * (`0.75..1.19` fallback when no wide logo exists), PNG or CDN-rasterized SVG (`.svg` rewritten
+     * to `.png`), community-voted (`>= 3` votes) before single-vote uploads, then by average, vote
+     * count and width. Null when there is none worth drawing, and the carousel sets the name as text.
      */
     fun logo(logos: List<MetaPoster>, uiLanguage: String): MetaPoster? {
         val ui = uiLanguage.substringBefore('-').lowercase()
-        fun tier(p: MetaPoster): Int? {
+        fun langTier(p: MetaPoster): Int {
             val lang = p.language?.lowercase()?.takeIf { it.isNotBlank() && it != "xx" }
             return when {
                 lang != null && lang == ui -> 0
                 lang == "en" -> 1
                 lang == null -> 2
-                else -> null
+                latin(lang) == latin(ui) -> 3
+                else -> 4
             }
         }
         return logos
-            .filter { it.path.startsWith("/") && it.path.endsWith(".png", ignoreCase = true) && it.aspect >= LOGO_MIN_ASPECT && it.width >= LOGO_MIN_WIDTH }
-            .mapNotNull { p -> tier(p)?.let { it to p } }
+            .mapNotNull { p ->
+                if (p.width < LOGO_MIN_WIDTH || p.aspect.isNaN() || p.aspect < LOGO_STACKED_MIN_ASPECT) return@mapNotNull null
+                val png = logoPngPath(p.path) ?: return@mapNotNull null
+                val tier = if (p.aspect >= LOGO_MIN_ASPECT) langTier(p) else LOGO_LANGUAGES + langTier(p)
+                tier to if (png == p.path) p else p.copy(path = png)
+            }
             .sortedWith(
                 compareBy<Pair<Int, MetaPoster>> { it.first }
+                    .thenByDescending { it.second.voteCount >= LOGO_MIN_VOTES }
                     .thenByDescending { it.second.voteAverage }
                     .thenByDescending { it.second.voteCount }
                     .thenByDescending { it.second.width },
@@ -297,42 +337,123 @@ object MetaRules {
             ?.second
     }
 
-    /** A logo narrower than this for its height is a stacked badge that would tower over the buttons. */
+    private val LOGO_FILE = Regex("""^/[A-Za-z0-9_-]{1,64}\.(png|svg)$""", RegexOption.IGNORE_CASE)
+
+    /** Normalises a TMDB `.png` or `.svg` logo path to `.png` so TMDB's CDN serves rasterized PNG bytes. */
+    private fun logoPngPath(path: String): String? =
+        if (LOGO_FILE.matches(path)) path.dropLast(4) + ".png" else null
+
+    /**
+     * The languages asked of TMDB for logos, at most [LOGO_LANGUAGES]: the UI language, English,
+     * none, the title's original language and one language that shares its script or audience
+     * ([SIBLINGS]), so a Malayalam show's `ml` logo is asked for and a Tamil one's `ml` sibling too.
+     * Not the whole list of Indian languages: a long list was one slow call for every title.
+     */
+    fun logoLanguages(uiLanguage: String, original: String? = null): List<String> {
+        val ui = uiLanguage.substringBefore('-').lowercase()
+        val first = original?.substringBefore('-')?.lowercase()?.takeIf { it.length in 2..3 }
+        return listOfNotNull(ui, "en", "null", first, first?.let { SIBLINGS[it] })
+            .filter { it.isNotBlank() }.distinct().take(LOGO_LANGUAGES)
+    }
+
+    const val LOGO_LANGUAGES = 5
+
+    /** The language whose logos a title of the key is most often given instead (a shared script or a shared market). */
+    private val SIBLINGS = mapOf(
+        "hi" to "te", "te" to "ta", "ta" to "ml", "ml" to "ta", "kn" to "te", "mr" to "hi", "bn" to "hi", "pa" to "hi", "gu" to "hi",
+        "ne" to "hi", "ur" to "hi", "ja" to "ko", "ko" to "ja", "zh" to "ja", "cn" to "zh",
+    )
+
+    /** Whether [lang] is written in the Latin alphabet; the logo tiers prefer the UI language's script. */
+    private fun latin(lang: String): Boolean = lang !in NON_LATIN
+
+    private val NON_LATIN = setOf(
+        "hi", "te", "ta", "ml", "kn", "bn", "mr", "pa", "gu", "ur", "ne", "si", "ko", "ja", "zh", "cn", "th",
+        "ru", "uk", "bg", "sr", "el", "ar", "fa", "he", "hy", "ka",
+    )
+
+    /** Wide clearlogos sit at or above this aspect ratio; stacked marks (`0.75..1.19`) are fallback tier 5. */
     const val LOGO_MIN_ASPECT = 1.2
+    const val LOGO_STACKED_MIN_ASPECT = 0.75
+
+    /** Logos with at least this many votes outrank single-vote uploads in the same language tier. */
+    const val LOGO_MIN_VOTES = 3
 
     /** Smaller than this and a logo is soft at the carousel's size. */
     const val LOGO_MIN_WIDTH = 200
 
-    fun poster(posters: List<MetaPoster>, uiLanguage: String, original: String?): MetaPoster? {
+    /** Kind of TMDB art ranked by [art]: 2:3 posters or 16:9 backdrops. */
+    enum class ArtKind { Poster, Backdrop }
+
+    /**
+     * One art choice for every language (T1.22): textless (`null`/`xx`) first, then UI language,
+     * then English, then the title's [original] language. Within each tier, community vote count
+     * comes before vote average (averages under [ART_MIN_VOTES] votes are ignored), and widest
+     * wins a tie. Rejects wrong shapes (banners/squares for posters, tall/banner for backdrops)
+     * and thumbnails narrower than the kind's minimum width.
+     */
+    fun art(
+        items: List<MetaPoster>,
+        uiLanguage: String,
+        original: String?,
+        kind: ArtKind = ArtKind.Poster,
+    ): MetaPoster? {
         val ui = uiLanguage.substringBefore('-').lowercase()
         val first = original?.substringBefore('-')?.lowercase()?.takeIf { it.isNotBlank() }
+        val aspectRange = if (kind == ArtKind.Poster) POSTER_ASPECT else BACKDROP_ASPECT
+        val minWidth = if (kind == ArtKind.Poster) POSTER_MIN_WIDTH else BACKDROP_MIN_WIDTH
         fun tier(p: MetaPoster): Int? {
             val lang = p.language?.lowercase()?.takeIf { it.isNotBlank() && it != "xx" }
             return when {
-                lang != null && lang == ui -> 0
-                lang == null || lang == "en" -> 1
-                lang == first -> 2
+                lang == null -> 0
+                lang == ui -> 1
+                lang == "en" -> 2
+                lang == first -> 3
                 else -> null
             }
         }
-        return posters
-            .filter { it.path.startsWith("/") && it.aspect in POSTER_ASPECT && it.width >= POSTER_MIN_WIDTH }
-            .mapNotNull { p -> tier(p)?.let { it to p } }
-            .sortedWith(
-                compareBy<Pair<Int, MetaPoster>> { it.first }
-                    .thenByDescending { it.second.voteAverage }
-                    .thenByDescending { it.second.voteCount }
-                    .thenByDescending { it.second.width },
-            )
-            .firstOrNull()
-            ?.second
+        var bestTier = Int.MAX_VALUE
+        var best: MetaPoster? = null
+        for (p in items) {
+            if (!p.path.startsWith("/") || p.aspect.isNaN() || p.aspect !in aspectRange || p.width < minWidth) continue
+            val t = tier(p) ?: continue
+            if (best == null || isBetterArt(t, p, bestTier, best)) {
+                bestTier = t
+                best = p
+            }
+        }
+        return best
     }
+
+    private fun isBetterArt(t: Int, a: MetaPoster, bestTier: Int, b: MetaPoster): Boolean {
+        if (t != bestTier) return t < bestTier
+        if (a.voteCount != b.voteCount) return a.voteCount > b.voteCount
+        val avgA = if (a.voteCount >= ART_MIN_VOTES && !a.voteAverage.isNaN()) a.voteAverage else 0.0
+        val avgB = if (b.voteCount >= ART_MIN_VOTES && !b.voteAverage.isNaN()) b.voteAverage else 0.0
+        if (avgA != avgB) return avgA > avgB
+        return a.width > b.width
+    }
+
+    fun poster(posters: List<MetaPoster>, uiLanguage: String, original: String?): MetaPoster? =
+        art(posters, uiLanguage, original, ArtKind.Poster)
+
+    fun backdrop(backdrops: List<MetaPoster>, uiLanguage: String, original: String?): MetaPoster? =
+        art(backdrops, uiLanguage, original, ArtKind.Backdrop)
+
+    /** Averages with fewer votes than this are ignored when ranking art. */
+    const val ART_MIN_VOTES = 3
 
     /** Width over height a poster may have: 2:3 is 0.667, and TMDB takes 0.6 to 0.75 or so. */
     private val POSTER_ASPECT = 0.6..0.76
 
     /** Narrower than this and a poster is a thumbnail, softer than the tile it fills. */
     private const val POSTER_MIN_WIDTH = 300
+
+    /** Width over height a backdrop may have: 16:9 is 1.778, rejecting squares and wide banners. */
+    private val BACKDROP_ASPECT = 1.5..2.0
+
+    /** Narrower than this and a backdrop is too small to fill a hero. */
+    private const val BACKDROP_MIN_WIDTH = 500
 
     /**
      * "More like this", narrowed to what the viewer can play: each of [similar] that one of

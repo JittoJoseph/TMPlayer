@@ -19,7 +19,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -44,7 +43,10 @@ import androidx.compose.ui.unit.dp
 import com.tmplayer.data.Country
 import com.tmplayer.data.PhoneCountries
 import com.tmplayer.data.from
+import androidx.compose.ui.platform.testTag
+import com.tmplayer.ui.components.dpadLeavesFieldOnTv
 import com.tmplayer.ui.components.isTouch
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.theme.Tone
 
 /**
@@ -88,7 +90,7 @@ fun CountryPicker(
                 title = { Text(s.loginChooseCountry) },
                 navigationIcon = {
                     com.tmplayer.ui.components.IconTip(s.loginCloseCountryList, side = com.tmplayer.ui.components.TipSide.Below) {
-                        IconButton(onClick = onDismiss) {
+                        PressIconButton(onClick = onDismiss) {
                             Icon(
                                 TmIcons.ArrowBack,
                                 contentDescription = s.loginCloseCountryList,
@@ -116,18 +118,16 @@ fun CountryPicker(
                     // Two hundred rows filtered to none is a dead end, and clearing a field by
                     // holding backspace is a chore nobody should be set on a sign-in screen.
                     if (query.isNotEmpty()) {
-                        com.tmplayer.ui.components.IconTip(s.loginClearSearch) {
-                            IconButton(onClick = { query = "" }) {
-                                Icon(TmIcons.Close, contentDescription = s.loginClearSearch)
-                            }
-                        }
+                        com.tmplayer.ui.components.ClearButton(s.loginClearSearch, onClick = { query = "" })
                     }
                 },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 shape = MaterialTheme.shapes.medium,
                 modifier = column
                     .padding(horizontal = SIDE, vertical = 8.dp)
-                    .focusRequester(search),
+                    .focusRequester(search)
+                    .dpadLeavesFieldOnTv()
+                    .testTag(COUNTRY_SEARCH_TAG),
             )
 
             if (shown.isEmpty()) {
@@ -166,7 +166,7 @@ fun CountryPicker(
     // The keyboard is the point of this screen on a phone: two hundred rows are found by typing,
     // not by scrolling. A remote starts on the list instead, where Up reaches the search box.
     LaunchedEffect(Unit) {
-        runCatching { if (touch) search.requestFocus() else firstRow.requestFocus() }
+        val _ = runCatching { if (touch) search.requestFocus() else firstRow.requestFocus() }
     }
 }
 
@@ -175,11 +175,25 @@ private val SIDE = 16.dp
 /** A desktop window can be wide; past this the rows read as a table nobody can follow across. */
 private val PICKER_MAX_WIDTH = 640.dp
 
-/** The countries Telegram accepts numbers from, loaded once per pane. Empty until TDLib answers. */
+/**
+ * The countries Telegram accepts numbers from. Taken from the prefetch ([CountryPrefetch]) when it
+ * has them or is still getting them, so there is one `getCountries`; asked for here only when no
+ * prefetch could deliver. Empty until TDLib answers.
+ */
 @Composable
 fun rememberSignInCountries(): List<Country> {
-    val countries by androidx.compose.runtime.produceState(emptyList<Country>()) {
-        value = runCatching { PhoneCountries.from(com.tmplayer.data.Td.countries()) }.getOrDefault(emptyList())
+    val countries by androidx.compose.runtime.produceState(CountryPrefetch.state.value.countries) {
+        if (value.isEmpty()) {
+            CountryPrefetch.start()
+            CountryPrefetch.awaitFinished()
+            value = CountryPrefetch.state.value.countries
+        }
+        if (value.isEmpty()) {
+            value = runCatching { PhoneCountries.from(com.tmplayer.data.Td.countries()) }.getOrDefault(emptyList())
+        }
     }
     return countries
 }
+
+/** Test tag of the country picker's search box. */
+const val COUNTRY_SEARCH_TAG = "country-search"

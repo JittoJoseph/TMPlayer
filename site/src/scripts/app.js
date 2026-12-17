@@ -80,15 +80,40 @@ var tmT = (function () {
     { id: 'mac-dmg', label: tmT('kind_mac_dmg', 'macOS DMG'), test: /macos-arm64\.dmg$/i },
     { id: 'tv-webos', label: tmT('kind_lg_webos', 'LG webOS package'), test: /lg-webos\.ipk$/i },
     { id: 'tv-tizen', label: tmT('kind_samsung_tizen', 'Samsung Tizen package'), test: /samsung-tizen\.wgt$/i },
+    { id: 'ios-ipa', label: 'IPA', test: /\.ipa$/i },
     { id: 'sums', label: tmT('kind_checksums', 'Checksums'), test: /^sha256sums/i, quiet: true }
   ];
+
+  /* The iPhone and iPad app ships on its own release, tagged apple-vX.Y.Z (.github/workflows/
+     apple-release.yml), with only the IPA, its dSYMs and the checksums. It is never the page's
+     "latest release" nor one of the previous ones: the Android, TV and desktop files are not in it.
+     Its card takes the newest stable apple-v release, and a test version only when no stable one
+     is listed. GitHub lists releases newest first by creation date, so both halves keep that order. */
+  var APPLE_TAG = /^apple-v/i;
+  var APPLE_RELEASES = RELEASES_PAGE + '?q=apple-v&expanded=true';
+
+  function pickReleases(list) {
+    var published = (Array.isArray(list) ? list : []).filter(function (r) {
+      return r && !r.draft && typeof r.tag_name === 'string';
+    });
+    var apple = published.filter(function (r) { return APPLE_TAG.test(r.tag_name); });
+    var main = published.filter(function (r) { return !APPLE_TAG.test(r.tag_name); });
+    var stable = main.filter(function (r) { return !r.prerelease; });
+    var latest = stable.length ? stable[0] : (main[0] || null);
+    /* Test versions (GitHub pre-releases, vX.Y.Z-beta.N) stay off the page while any release is
+       listed: they are for people who opted in from the app, not for a first download. */
+    var rest = (stable.length ? stable : main).filter(function (r) { return r !== latest; }).slice(0, 6);
+    var appleStable = apple.filter(function (r) { return !r.prerelease; });
+    return { latest: latest, rest: rest, apple: appleStable[0] || apple[0] || null };
+  }
 
   var NAMES = {
     android: 'Android',
     'android-tv': 'Android TV',
     windows: 'Windows',
     macos: 'macOS',
-    linux: 'Linux'
+    linux: 'Linux',
+    ios: tmT('ios_name', 'iPhone and iPad')
   };
 
   var el = {
@@ -172,9 +197,8 @@ var tmT = (function () {
        there is no file of this system's to point it at. A Mac keeps it until the release says. */
     if (os !== 'macos' && !(os && document.getElementById(os))) { el.osBtn.hidden = true; }
     if (os === 'ios') {
-      el.osNote.textContent = tmT('os_note_ios_only', 'There is no iPhone or iPad app: open the web app (a beta) at web.tmplayer.org and add it to the home screen. The files below are for Android phones, Android TV and computers.');
+      el.osNote.textContent = tmT('os_note_ios', 'TMPlayer for iPhone and iPad is installed by sideloading: pick a way below. The other files on this page are for Android, Windows, Mac and Linux.');
       el.osNote.hidden = false;
-      return;
     }
     /* A Mac waits for the release only when the build did not know of a DMG: when it did, the
        card is in the page already, and the note and the first place are given now rather than
@@ -418,6 +442,20 @@ var tmT = (function () {
       return;
     }
 
+    /* The iPhone and iPad app is on its own release and installed by sideloading, so both buttons
+       open its card on the download page, in the reader's language, where the ways to install it
+       are; the version is left out, since the home page reads only the main release's feed. */
+    if (os === 'ios') {
+      var downloadsPage = document.querySelector('a[href$="/download/"]');
+      el.osBtn.href = '#ios';
+      el.osBtn.removeAttribute('title');
+      el.heroBtn.href = (downloadsPage ? downloadsPage.getAttribute('href') : '/download/') + '#ios';
+      el.heroBtn.removeAttribute('title');
+      el.heroLabel.textContent = tmT('download_for', 'Download for {os}', { os: NAMES.ios });
+      el.osLabel.textContent = el.heroLabel.textContent;
+      return;
+    }
+
     /* Windows leads with the PowerShell command, which installs without the SmartScreen prompt the
        unsigned MSI raises, so the button opens the steps rather than handing over the installer.
        The download page scrolls to its Windows card; the home page goes to the install steps in
@@ -447,9 +485,33 @@ var tmT = (function () {
 
     // No guess, or a guess this release has no file for: the download page.
     el.heroBtn.href = '/download/';
-    el.heroLabel.textContent = os === 'ios'
-      ? tmT('download_version_other_os', 'Download {version} for Android, Windows or Linux', { version: tag })
-      : tmT('download_version', 'Download {version}', { version: tag });
+    el.heroLabel.textContent = tmT('download_version', 'Download {version}', { version: tag });
+  }
+
+  /* The IPA row on the iPhone and iPad card, from the newest apple-v release. Its link goes to
+     github.com itself, not through the download mirror, whose path pattern takes only the v* tags
+     and the Android, TV and desktop files. Without an apple-v release in the list the row keeps its
+     link to the apple-v releases on GitHub. */
+  function renderIos(release) {
+    var row = document.querySelector('[data-ios-asset]');
+    if (!row || !release) { return; }
+    var asset = findAsset(release, row.getAttribute('data-ios-asset'));
+    var dl = row.querySelector('[data-dl]');
+    if (!asset) {
+      if (dl) { dl.href = release.html_url || APPLE_RELEASES; }
+      return;
+    }
+    if (dl && /^https:\/\/github\.com\//.test(String(asset.browser_download_url || ''))) {
+      dl.href = asset.browser_download_url;
+      dl.setAttribute('aria-label', tmT('download_file', 'Download {file}', { file: asset.name }));
+    }
+    var size = row.querySelector('[data-size]');
+    if (size) {
+      var bits = [formatSize(asset.size)];
+      if (asset.download_count) { bits.push(formatCount(asset.download_count)); }
+      size.textContent = bits.filter(Boolean).join(', ');
+    }
+    Array.prototype.forEach.call(row.querySelectorAll('[data-file]'), function (f) { f.textContent = asset.name; });
   }
 
   function renderLatest(release) {
@@ -628,20 +690,14 @@ var tmT = (function () {
     }).then(function (data) {
       if (!Array.isArray(data)) { throw new Error('shape'); }
 
-      var published = data.filter(function (r) { return r && !r.draft; });
-      if (published.length === 0) {
+      var picked = pickReleases(data);
+      renderIos(picked.apple);
+      if (!picked.latest) {
         noReleases();
         return;
       }
-
-      var stable = published.filter(function (r) { return !r.prerelease; });
-      var latest = stable.length ? stable[0] : published[0];
-      /* Test versions (GitHub pre-releases, vX.Y.Z-beta.N) stay off the page while any release is
-         listed: they are for people who opted in from the app, not for a first download. */
-      var rest = (stable.length ? stable : published).filter(function (r) { return r !== latest; }).slice(0, 6);
-
-      renderLatest(latest);
-      renderPrevious(rest);
+      renderLatest(picked.latest);
+      renderPrevious(picked.rest);
     }).catch(function (err) {
       clearTimeout(timer);
       var message = String((err && err.message) || '');
@@ -1094,6 +1150,18 @@ var tmT = (function () {
    the links on a second row, where they still work. */
 (function () {
   'use strict';
+
+  /* The More menu closes on a press elsewhere and on Escape (a native <details> only closes on its
+     own summary). */
+  var more = document.querySelector('[data-nav-more]');
+  if (more) {
+    document.addEventListener('click', function (event) {
+      if (more.open && !more.contains(event.target)) { more.open = false; }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && more.open) { more.open = false; more.firstElementChild.focus(); }
+    });
+  }
 
   var button = document.getElementById('menu-btn');
   var panel = document.getElementById('site-nav');
@@ -1551,103 +1619,55 @@ var tmT = (function () {
 })();
 
 
-/* The Buy Me a Coffee card (src/components/CoffeeCard.astro), a link straight to the page. It comes in
-   shortly after the page has loaded, so it is never part of the first paint, and then stays on screen
-   (user, 2026-10-20: shown always, no longer stepping aside for the footer or the page's own offer);
-   it is fixed, so it shifts nothing. The x hides it for this page view only: nothing is stored, so
-   the next page or a reload shows it again (user, 2026-10-18). */
+/* Region, as core SupportRegion decides it: India by the time zone or a language tagged -IN, nothing
+   asked of any server. Shared by the floating card and the support sheet (?sup-region=in|world forces it
+   for a test). */
+function tmIsIndia() {
+  var forced = /[?&]sup-region=(in|world)\b/.exec(location.search);
+  if (forced) { return forced[1] === 'in'; }
+  try {
+    var tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    if (/^Asia\/(Kolkata|Calcutta)$/.test(tz)) { return true; }
+  } catch (e) { /* no Intl: the languages decide */ }
+  var langs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ''];
+  for (var i = 0; i < langs.length; i++) { if (/-IN$/i.test(String(langs[i]))) { return true; } }
+  return false;
+}
+
+/* The downloads figure is final in the HTML as of the last site build. This asks the download
+   mirror for the live total (GitHub's count plus the mirror's own hits, cached 15 minutes at the
+   edge) and raises the figure to it, so the page follows the downloads between builds without a
+   rebuild. Never lowers it, and a failed or odd answer leaves the build's figure as it was. The
+   count-up below reads data-count-to when it runs, so it counts up to whichever figure is current. */
 (function () {
   'use strict';
 
-  var card = document.getElementById('bmc-float');
-  if (!card) { return; }
-  var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  var gone = false;
+  var node = document.querySelector('.stat-n[data-count-to]');
+  if (!node || typeof fetch !== 'function' || typeof Intl === 'undefined') { return; }
+  var fmt;
+  try {
+    fmt = new Intl.NumberFormat(document.documentElement.lang || 'en', { notation: 'compact', maximumFractionDigits: 1 });
+  } catch (e) { return; }
 
-  function show() {
-    if (gone) { return; }
-    card.hidden = false;
-    // One frame with the card in place and still transparent, so the slide and fade run.
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () { card.classList.add('is-on'); });
-    });
+  function refresh() {
+    fetch('https://tmplayer-download-mirror.dracu.workers.dev/total')
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (body) {
+        var n = body && Number(body.downloads);
+        var built = Number(node.getAttribute('data-count-to'));
+        if (!(n > built) || !isFinite(n)) { return; }
+        node.setAttribute('data-count-to', String(n));
+        var text = fmt.format(n);
+        var ghost = node.querySelector('.stat-ghost');
+        var live = node.querySelector('.stat-live');
+        if (ghost) { ghost.textContent = text; }
+        // Mid count-up the animation finishes on the new figure by itself.
+        if (live && !node.hasAttribute('data-counting')) { live.textContent = text; }
+      })
+      .catch(function () {});
   }
 
-  function whenLoaded() {
-    // Not the window's load event: on a slow page it comes only after the images, and the card
-    // then seemed to wait for the first scroll (user, 2026-11-03). The page being parsed is enough.
-    var go = function () { setTimeout(show, reduced ? 300 : 700); };
-    if (document.readyState !== 'loading') { go(); } else { document.addEventListener('DOMContentLoaded', go); }
-  }
-
-  card.querySelector('[data-bmc-hide]').addEventListener('click', function () {
-    gone = true;
-    card.classList.remove('is-on');
-    setTimeout(function () { card.hidden = true; }, reduced ? 200 : 450);
-    var main = document.getElementById('main');
-    if (main) {
-      main.setAttribute('tabindex', '-1');
-      main.focus({ preventScroll: true });
-    }
-  });
-
-  whenLoaded();
-})();
-
-/* The support popup (src/components/SupportPopup.astro): opens a few seconds after the page has
-   loaded, once per tab session. No close icon (user, 2026-11-03): "Maybe later" shows from the
-   start, dimmed for a few seconds; until then it, Esc and a click outside do nothing. The
-   pay buttons open the UPI and coffee dialogs above it, so it needs no handling here. */
-(function () {
-  'use strict';
-
-  var pop = document.getElementById('support-pop');
-  if (!pop || typeof pop.showModal !== 'function') { return; }
-  var KEY = 'tmp-support-pop';
-  try { if (sessionStorage.getItem(KEY)) { return; } } catch (e) { /* storage blocked: show it anyway */ }
-  var OPEN_AFTER = 3000;
-  var CLOSE_AFTER = 5000;
-  var ready = false;
-  var later = pop.querySelector('.support-pop-later');
-
-  function open() {
-    // Not over another dialog, and not while the page is in a background tab.
-    if (document.querySelector('dialog[open]') || document.hidden) { setTimeout(open, 3000); return; }
-    try { sessionStorage.setItem(KEY, '1'); } catch (e) { /* ignore */ }
-    pop.showModal();
-    setTimeout(function () {
-      ready = true;
-      later.disabled = false;
-    }, CLOSE_AFTER);
-  }
-
-  function close() {
-    if (!ready) { return; }
-    pop.close();
-  }
-
-  Array.prototype.forEach.call(pop.querySelectorAll('[data-pop-close]'), function (b) { b.addEventListener('click', close); });
-  // Esc is held back until "Maybe later" is live.
-  // Chrome lets a second Esc press close a dialog whose cancel was prevented, so a close before
-  // the control is ready opens it again.
-  pop.addEventListener('cancel', function (e) { if (!ready) { e.preventDefault(); } });
-  pop.addEventListener('close', function () { if (!ready) { pop.showModal(); } });
-  // A click on the backdrop closes it, once it may.
-  pop.addEventListener('click', function (e) { if (e.target === pop) { close(); } });
-
-  if (pop.hasAttribute('data-after-download')) {
-    // A direct visit to the download page: wait for the reader to start a download, once.
-    var armed = false;
-    document.addEventListener('click', function (e) {
-      var hit = e.target.closest && e.target.closest('a[data-dl], #os-download');
-      if (!hit || armed) { return; }
-      armed = true;
-      setTimeout(open, 4000);
-    });
-    return;
-  }
-  var go = function () { setTimeout(open, OPEN_AFTER); };
-  if (document.readyState === 'complete') { go(); } else { window.addEventListener('load', go); }
+  if (document.readyState === 'complete') { refresh(); } else { window.addEventListener('load', refresh); }
 })();
 
 /* The home page's stats row counts up once, as it comes into view (an IntersectionObserver, no
@@ -1667,18 +1687,19 @@ var tmT = (function () {
 
   function run(node) {
     var live = node.querySelector('.stat-live');
-    var to = Number(node.getAttribute('data-count-to'));
-    if (!live || !(to > 0)) { return; }
-    var done = live.textContent;
+    if (!live || !(Number(node.getAttribute('data-count-to')) > 0)) { return; }
     var start = null;
+    node.setAttribute('data-counting', '');
     var span = 1100;
     function frame(now) {
       if (start === null) { start = now; }
       var p = Math.min(1, (now - start) / span);
       // Ease out, so the figure slows into its final value.
       var eased = 1 - Math.pow(1 - p, 3);
-      live.textContent = p < 1 ? fmt.format(Math.round(to * eased)) : done;
-      if (p < 1) { requestAnimationFrame(frame); }
+      // Read each frame: the live total may arrive while this runs.
+      var to = Number(node.getAttribute('data-count-to'));
+      live.textContent = fmt.format(Math.round(to * eased));
+      if (p < 1) { requestAnimationFrame(frame); } else { node.removeAttribute('data-counting'); }
     }
     requestAnimationFrame(frame);
   }
@@ -1755,36 +1776,106 @@ var tmT = (function () {
 })();
 
 
-/* The header's hover pill, over 1080 px: one pill behind the page links that slides to the link
-   under the pointer and fades when the pointer leaves the bar. The boxes are read on the pointer's
-   arrival, never while the page is being built. Without it the links keep their own hover. */
+/* Glide: one highlight per group of links or buttons ([data-glide]) that slides from item to item
+   under the mouse and with keyboard or remote focus, and fades out when the pointer leaves the
+   group (an M3 state layer, drawn over the items so their own selected style shows through). The
+   items are the group's own links, buttons and summaries; data-glide="<selector>" names others,
+   and a group inside a group keeps its own. Layout is read only when the pointer reaches an item or
+   focus moves, in the next frame, never while the page is built. A finger draws nothing: a tap's
+   feedback is the item's own press. The stylesheet's Glide block holds the motion. */
 (function () {
   'use strict';
 
-  var nav = document.getElementById('site-nav');
-  if (!nav || !window.matchMedia || !nav.classList) { return; }
-  var wide = window.matchMedia('(min-width: 1081px)');
-  var pill = document.createElement('span');
-  pill.className = 'nav-pill';
-  pill.setAttribute('aria-hidden', 'true');
-  nav.insertBefore(pill, nav.firstChild);
+  var groups = document.querySelectorAll('[data-glide]');
+  if (!groups.length || !window.requestAnimationFrame) { return; }
+  var ITEMS = ':scope > a, :scope > button, :scope > details > summary, :scope > li > a, :scope > li > button';
 
-  function moveTo(link) {
-    if (!wide.matches) { return; }
-    nav.classList.add('has-pill');
-    pill.style.width = link.offsetWidth + 'px';
-    pill.style.height = link.offsetHeight + 'px';
-    pill.style.transform = 'translate(' + link.offsetLeft + 'px, ' + link.offsetTop + 'px)';
-    pill.classList.add('is-on');
+  function keyed(node) {
+    try { return node.matches(':focus-visible'); } catch (e) { return false; }
   }
 
-  Array.prototype.forEach.call(nav.querySelectorAll('a'), function (link) {
-    link.addEventListener('pointerenter', function (event) { if (event.pointerType === 'mouse') { moveTo(link); } });
-    link.addEventListener('focus', function () { moveTo(link); });
-  });
-  nav.addEventListener('pointerleave', function () { pill.classList.remove('is-on'); });
-  nav.addEventListener('focusout', function (event) {
-    if (!nav.contains(event.relatedTarget)) { pill.classList.remove('is-on'); }
+  Array.prototype.forEach.call(groups, function (group) {
+    var items;
+    try { items = Array.prototype.slice.call(group.querySelectorAll(group.getAttribute('data-glide') || ITEMS)); } catch (e) { return; }
+    if (!items.length) { return; }
+    var list = group.tagName === 'UL' || group.tagName === 'OL';
+    var ind = document.createElement(list ? 'li' : 'span');
+    ind.className = 'glide-ind';
+    ind.setAttribute('aria-hidden', 'true');
+    if (list) { ind.setAttribute('role', 'presentation'); }
+    // Last, so the items' :nth-child rules still count from the first item.
+    group.appendChild(ind);
+    group.classList.add('glide-live');
+    var target = null;
+    var shown = false;
+    var frame = 0;
+
+    function itemOf(node) {
+      for (; node && node !== group; node = node.parentNode) {
+        if (items.indexOf(node) >= 0) { return node; }
+      }
+      return null;
+    }
+
+    function draw() {
+      frame = 0;
+      if (!target) { return; }
+      var box = ind.offsetParent || group;
+      var b = box.getBoundingClientRect();
+      var r = target.getBoundingClientRect();
+      var radius = window.getComputedStyle(target).borderRadius;
+      var x = r.left - b.left - box.clientLeft + box.scrollLeft;
+      var y = r.top - b.top - box.clientTop + box.scrollTop;
+      // Arriving from nothing it appears in place; only a move between items slides.
+      if (!shown) { ind.classList.add('is-snap'); }
+      ind.style.width = r.width + 'px';
+      ind.style.height = r.height + 'px';
+      ind.style.transform = 'translate(' + x + 'px, ' + y + 'px)';
+      ind.style.setProperty('--glide-r', radius);
+      ind.setAttribute('data-pill', parseFloat(radius) * 2 >= r.height ? 'true' : 'false');
+      ind.classList.add('is-on');
+      if (!shown) {
+        shown = true;
+        requestAnimationFrame(function () { ind.classList.remove('is-snap'); });
+      }
+    }
+
+    function go(item) {
+      if (!item || (item === target && shown)) { return; }
+      target = item;
+      if (!frame) { frame = requestAnimationFrame(draw); }
+    }
+
+    function hide() {
+      target = null;
+      shown = false;
+      ind.classList.remove('is-on', 'is-press');
+    }
+
+    group.addEventListener('pointerover', function (event) {
+      if (event.pointerType === 'mouse') { go(itemOf(event.target)); }
+    });
+    group.addEventListener('pointerleave', function (event) {
+      if (event.pointerType !== 'mouse') { return; }
+      // Keyboard focus still in the group takes the highlight back.
+      var focused = itemOf(document.activeElement);
+      if (focused && keyed(focused)) { target = null; go(focused); } else { hide(); }
+    });
+    group.addEventListener('focusin', function (event) {
+      var item = itemOf(event.target);
+      if (item && keyed(item)) { go(item); }
+    });
+    group.addEventListener('focusout', function (event) {
+      if (!group.contains(event.relatedTarget) && !group.matches(':hover')) { hide(); }
+    });
+    // The press: a pill's highlight pulls its corners in with the item's own shape morph.
+    group.addEventListener('pointerdown', function (event) {
+      if (event.pointerType === 'mouse' && shown && itemOf(event.target) === target) { ind.classList.add('is-press'); }
+    });
+    function release() { ind.classList.remove('is-press'); }
+    group.addEventListener('pointerup', release);
+    group.addEventListener('pointercancel', release);
+    window.addEventListener('resize', function () { if (shown) { hide(); } }, { passive: true });
   });
 })();
 
@@ -1822,11 +1913,11 @@ var tmT = (function () {
   if (/Android/i.test(ua)) {
     os = /\b(TV|AFT[A-Z0-9]*|BRAVIA|SmartTV|GoogleTV|Chromecast|AndroidTV)\b/i.test(ua) ? 'android-tv' : 'android';
   } else if (/iPhone|iPad|iPod/i.test(ua)) {
-    os = null;
+    os = 'ios';
   } else if (/Win/i.test(platform) || /Windows/i.test(ua)) {
     os = 'windows';
   } else if (/Mac/i.test(platform) || /Macintosh/i.test(ua)) {
-    os = nav.maxTouchPoints > 1 ? null : 'macos';
+    os = nav.maxTouchPoints > 1 ? 'ios' : 'macos';
   } else if (/Linux|X11/i.test(platform + ' ' + ua) && !/CrOS/i.test(ua)) {
     os = 'linux';
   }
@@ -1929,7 +2020,7 @@ var tmT = (function () {
 })();
 
 /* Pay by UPI (UpiButton.astro, UpiDialog.astro, user 2026-11-01). The button is a real `upi://`
-   link, which a phone answers by opening GPay, PhonePe, Paytm or whichever UPI app is installed.
+   link, which a phone answers by opening PhonePe, Paytm or whichever UPI app is installed.
    Nothing on a computer or a television's browser answers it, and a phone cannot scan its own
    screen, so this opens the box with the QR and the ID to copy on every device. Where the pointer
    is not a finger the link is held back; on a touch device it is followed as well, so the UPI app
@@ -1972,4 +2063,411 @@ var tmT = (function () {
     if (opener && document.contains(opener)) { opener.focus(); }
     opener = null;
   });
+})();
+
+/* Pictures that move with the scroll (styles.css, "pictures move with the scroll"), for a browser
+   without view timelines; with them the stylesheet does it all and this returns at once. While a
+   box is on screen (an IntersectionObserver keeps the list), each scroll writes --sfx-p, its place
+   from 0 (entering at the bottom) to 1 (leaving at the top), at most once a frame. Layout is read
+   only then, never while the page is built: the first write waits for the load event. Nothing runs
+   while the page is still, and nothing at all under reduced motion. */
+(function () {
+  'use strict';
+
+  if (!window.CSS || !CSS.supports || CSS.supports('animation-timeline: view()')) { return; }
+  if (typeof IntersectionObserver !== 'function' || !window.matchMedia) { return; }
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) { return; }
+  var boxes = document.querySelectorAll('.clay-cut img, .sfx, .hdev-depth, .trust-shot .device');
+  if (!boxes.length) { return; }
+  var live = [];
+  var queued = false;
+  function write() {
+    queued = false;
+    var h = window.innerHeight;
+    live.forEach(function (box) {
+      var r = box.getBoundingClientRect();
+      var p = (h - r.top) / (h + r.height);
+      box.style.setProperty('--sfx-p', Math.min(1, Math.max(0, p)).toFixed(3));
+    });
+  }
+  function queue() {
+    if (!queued && live.length) { queued = true; requestAnimationFrame(write); }
+  }
+  var watch = new IntersectionObserver(function (entries) {
+    entries.forEach(function (entry) {
+      var at = live.indexOf(entry.target);
+      if (entry.isIntersecting && at < 0) { live.push(entry.target); }
+      if (!entry.isIntersecting && at >= 0) { live.splice(at, 1); }
+    });
+    queue();
+  });
+  function start() {
+    Array.prototype.forEach.call(boxes, function (box) { watch.observe(box); });
+    window.addEventListener('scroll', queue, { passive: true });
+    window.addEventListener('resize', queue, { passive: true });
+  }
+  if (document.readyState === 'complete') { start(); } else { window.addEventListener('load', start); }
+})();
+
+/* Support: the sheet, the slim cards and the download interstitial (support/SupportSheet.astro,
+   SupportDialog.astro, SupportSlim.astro; site refresh W3, 2026-12-07). The app's sponsor sheet on
+   the site, under the apps' rules (core SponsorPrompt): one ladder for every place, stored here
+   as tm-support = { step, until, never, gave, since }. Maybe later, Skip, Esc or a click outside
+   the dialog step it: no ask for 7 days, then 14, then 30, then none (only the support page and
+   the footer link stay). Don't ask again and "Yes, I supported" end the asks for good. Storage
+   that throws keeps the state for this page view only. Nothing is sent anywhere and nothing is
+   checked: the thank-you is the honour system, as in the apps.
+
+   The dialog opens only from a reader's own press: a download (the file goes ahead at once and
+   the dialog opens beside it, as VLC's and Blender's download pages thank and ask while the file
+   arrives) or a slim card's Sponsor. Focus lands on Skip, which is as large as the pay button;
+   no countdown, nothing disabled. Base.astro's head script reads the same state before the first
+   paint for the slim cards (html.sup-ask) and the floating card (html.sup-quiet). */
+(function () {
+  'use strict';
+
+  var sheets = document.querySelectorAll('[data-sup-sheet]');
+  var slims = document.querySelectorAll('[data-sup-slim]');
+  if (!sheets.length && !slims.length) { return; }
+
+  var KEY = 'tm-support';
+  var DAY = 86400000;
+  var root = document.documentElement;
+  var bot = /bot|crawl|spider|slurp|preview|lighthouse/i.test(navigator.userAgent || '');
+  var DAYS = [7, 14, 30];
+  var dialog = document.getElementById('sup-dialog');
+  var memory = null;
+  var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* ---- The ladder ---- */
+  function num(v) { var n = Number(v); return isFinite(n) && n > 0 ? n : 0; }
+  function clean(raw) {
+    var s = raw && typeof raw === 'object' ? raw : {};
+    var step = Math.floor(Number(s.step));
+    return {
+      step: step >= 0 && step <= DAYS.length ? step : 0,
+      until: num(s.until),
+      never: s.never === true,
+      gave: s.gave === true,
+      since: num(s.since)
+    };
+  }
+  function read() {
+    if (memory) { return clean(memory); }
+    try { return clean(JSON.parse(localStorage.getItem(KEY) || '{}')); } catch (e) { return clean(null); }
+  }
+  function write(s) {
+    try { localStorage.setItem(KEY, JSON.stringify(s)); memory = null; } catch (e) { memory = s; }
+    sync();
+  }
+  function canAsk(s, now) { return !bot && !s.never && !s.gave && s.step < DAYS.length && now >= s.until; }
+  function sync() {
+    var s = read();
+    root.classList.toggle('sup-quiet', s.never || s.gave);
+    root.classList.toggle('sup-ask', canAsk(s, Date.now()));
+  }
+  /* Maybe later: the days this step waits, or 0 once the ladder is done. */
+  function later() {
+    var s = read();
+    var prev = clean(s);
+    var days = DAYS[s.step] || 0;
+    if (days) { s.step += 1; s.until = Date.now() + days * DAY; }
+    write(s);
+    return { prev: prev, days: days };
+  }
+  function never() { var s = read(); s.never = true; write(s); }
+  function gave() { var s = read(); s.gave = true; s.never = false; if (!s.since) { s.since = Date.now(); } write(s); }
+
+  /* ---- Region: tmIsIndia(), defined once above the floating card ---- */
+  var region = tmIsIndia() ? 'in' : 'world';
+
+  function fill(template, vars) {
+    return String(template || '').replace(/\{(\w+)\}/g, function (all, k) {
+      return vars && Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : all;
+    });
+  }
+
+  /* The pay link with the amount: am=99.00 and cu=INR, as core's SponsorPrompt.upiLink. */
+  function upiLink(base, amount) {
+    var at = base.indexOf('?');
+    var head = at < 0 ? base : base.slice(0, at);
+    var parts = at < 0 ? [] : base.slice(at + 1).split('&').filter(function (p) { return p && !/^(am|cu)=/.test(p); });
+    if (amount > 0) { parts.push('am=' + amount.toFixed(2)); }
+    parts.push('cu=INR');
+    return head + '?' + parts.join('&');
+  }
+
+  /* ---- One sheet ---- */
+  function Sheet(el) {
+    var self = this;
+    var q = function (sel) { return el.querySelector(sel); };
+    var t = function (name, vars) { return fill(el.getAttribute('data-t-' + name), vars); };
+    var notches = String(el.getAttribute('data-notches') || '').split(',').map(Number);
+    var def = Number(el.getAttribute('data-default'));
+    var base = el.getAttribute('data-upi-base') || '';
+    var range = q('[data-sup-range]');
+    var value = q('[data-sup-value]');
+    var tag = q('[data-sup-tag]');
+    var upi = q('.sup-pay-upi');
+    var upiLabel = upi.querySelector('span');
+    var bmc = q('.sup-pay-bmc');
+    var alt = q('.sup-coffee-alt');
+    var cont = q('[data-sup-continue]');
+    var skip = q('[data-sup-skip]');
+    var note = q('[data-sup-note]');
+    var said = q('[data-sup-said]');
+    var already = q('[data-sup-already]');
+    var neverBtn = q('[data-sup-never]');
+    var dialogMode = el.getAttribute('data-sup-sheet') === 'dialog';
+    var rupees = function (n) { return t('rupees', { amount: n }); };
+
+    self.onAnswer = null;
+    el.setAttribute('data-region', region);
+
+    if (region === 'in') {
+      q('[data-sup-amount]').hidden = false;
+      bmc.hidden = true;
+      alt.hidden = false;
+    } else {
+      upi.hidden = true;
+      bmc.querySelector('span').textContent = t('bmc');
+      note.textContent = note.getAttribute('data-note-world');
+    }
+    if (neverBtn) { neverBtn.hidden = false; }
+
+    function setNotch(i) {
+      i = Math.max(0, Math.min(notches.length - 1, i));
+      var n = notches[i];
+      range.value = String(i);
+      value.textContent = n === 0 ? t('zero') : rupees(n);
+      tag.hidden = n !== def;
+      range.setAttribute('aria-valuetext', n === 0 ? t('zero') : t(n === def ? 'value-suggested' : 'value', { amount: n }));
+      Array.prototype.forEach.call(el.querySelectorAll('[data-sup-notch]'), function (b) {
+        b.classList.toggle('is-on', Number(b.getAttribute('data-sup-notch')) === i);
+      });
+      // At 0 nothing is asked: Continue stands where the pay button was (and Skip, in the dialog).
+      upi.hidden = n === 0;
+      cont.hidden = n !== 0;
+      if (skip) { skip.hidden = n === 0; }
+      note.hidden = n === 0;
+      upiLabel.textContent = t('amount', { amount: rupees(n) });
+      upi.setAttribute('href', upiLink(base, n));
+    }
+    if (region === 'in') {
+      range.addEventListener('input', function () { setNotch(Number(range.value)); });
+      Array.prototype.forEach.call(el.querySelectorAll('[data-sup-notch]'), function (b) {
+        b.addEventListener('click', function () { setNotch(Number(b.getAttribute('data-sup-notch'))); range.focus(); });
+      });
+    }
+
+    function heading(state) { return el.querySelector('[data-sup-state="' + state + '"] .sup-title'); }
+
+    self.state = function (name, focus) {
+      el.setAttribute('data-state', name);
+      Array.prototype.forEach.call(el.querySelectorAll('[data-sup-state]'), function (s) {
+        s.hidden = s.getAttribute('data-sup-state') !== name;
+      });
+      if (name === 'ask' && already) { already.hidden = read().gave; }
+      if (name === 'thanks') {
+        var since = read().since;
+        var line = q('[data-sup-since]');
+        var month = '';
+        try { month = since ? new Date(since).toLocaleDateString(tmLocale, { month: 'long', year: 'numeric' }) : ''; } catch (e) { month = ''; }
+        line.textContent = month ? t('since', { month: month }) : '';
+        line.hidden = !month;
+      }
+      var h = heading(name);
+      if (dialogMode && dialog && h) { dialog.setAttribute('aria-labelledby', h.id); }
+      if (focus && h && name !== 'ask') {
+        // Behind the UPI or coffee box the heading is inert: wait for that box to close.
+        var top = document.querySelector('dialog[open]:not(#sup-dialog)');
+        if (top) { top.addEventListener('close', function () { h.focus(); }, { once: true }); }
+        else { h.focus(); }
+      }
+    };
+
+    self.reset = function () {
+      said.textContent = '';
+      if (region === 'in') { setNotch(notches.indexOf(def)); }
+      self.state(read().gave && !dialogMode ? 'thanks' : 'ask', false);
+    };
+
+    function answer(kind) { if (self.onAnswer) { self.onAnswer(kind); } }
+
+    // A pay button: its own handlers open the UPI box or the coffee page; this turns the sheet to
+    // "Did it go through?" behind it, so it is there when the reader comes back.
+    [upi, bmc, alt].forEach(function (link) {
+      link.addEventListener('click', function (event) {
+        if (event.button !== 0) { return; }
+        if (link === upi) {
+          var open = document.querySelector('#upi-dialog [data-upi-open]');
+          if (open) { open.setAttribute('href', upi.getAttribute('href')); }
+        }
+        setTimeout(function () { self.state('return', true); }, 0);
+      });
+    });
+    cont.addEventListener('click', function () { answer('continue'); });
+    if (skip) { skip.addEventListener('click', function () { answer('skip'); }); }
+    if (neverBtn) { neverBtn.addEventListener('click', function () { answer('never'); }); }
+    if (already) {
+      already.addEventListener('click', function () { gave(); self.state('thanks', true); });
+    }
+    q('[data-sup-yes]').addEventListener('click', function () { gave(); self.state('thanks', true); answer('gave'); });
+    q('[data-sup-no]').addEventListener('click', function () {
+      if (dialogMode) { answer('skip'); return; }
+      self.state('ask', false);
+      said.textContent = t('no');
+      var h = heading('ask');
+      if (h) { h.setAttribute('tabindex', '-1'); h.focus(); }
+    });
+    var done = q('[data-sup-done]');
+    if (done) { done.addEventListener('click', function () { answer('done'); }); }
+    var again = q('[data-sup-again]');
+    if (again) {
+      again.addEventListener('click', function () {
+        self.state('ask', false);
+        var first = region === 'in' ? range : bmc;
+        first.focus();
+      });
+    }
+
+    self.reset();
+  }
+
+  /* ---- The page's own sheet (/support/) ---- */
+  Array.prototype.forEach.call(sheets, function (el) {
+    if (el.getAttribute('data-sup-sheet') !== 'page') { return; }
+    var page = new Sheet(el);
+    page.onAnswer = function (kind) {
+      if (kind !== 'continue') { return; }
+      // Nothing to pay at 0: the free ways to help are further down.
+      var star = document.getElementById('star');
+      if (!star) { return; }
+      star.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth' });
+      var h = star.querySelector('h2');
+      if (h) { h.setAttribute('tabindex', '-1'); h.focus({ preventScroll: true }); }
+    };
+  });
+
+  /* ---- The dialog ---- */
+  var inDialog = dialog && typeof dialog.showModal === 'function' ? dialog.querySelector('[data-sup-sheet]') : null;
+  var sheet = inDialog ? new Sheet(inDialog) : null;
+  var opener = null;
+  var answered = false;
+  var shown = false;
+
+  function openDialog(kind, from, retry) {
+    if (!sheet || dialog.open) { return; }
+    shown = true;
+    opener = from;
+    answered = false;
+    sheet.reset();
+    var download = kind === 'download';
+    Array.prototype.forEach.call(inDialog.querySelectorAll('[data-sup-download]'), function (n) { n.hidden = !download; });
+    var retryLink = inDialog.querySelector('[data-sup-retry]');
+    if (retryLink && retry) { retryLink.setAttribute('href', retry); }
+    var skip = inDialog.querySelector('[data-sup-skip]');
+    skip.textContent = skip.getAttribute(download ? 'data-label-download' : 'data-label-ask');
+    dialog.showModal();
+    if (!skip.hidden) { skip.focus(); }
+  }
+
+  if (sheet) {
+    sheet.onAnswer = function (kind) {
+      if (kind === 'gave') { answered = true; return; }
+      if (kind === 'never') { answered = true; never(); }
+      dialog.close();
+    };
+    // Skip, Esc, a click outside, Continue at 0 or Not this time: Maybe later, one step up the
+    // ladder. Someone who said they supported or asked never to be asked has already answered.
+    dialog.addEventListener('close', function () {
+      if (!answered && !read().gave) { later(); }
+      answered = true;
+      if (opener && document.contains(opener) && opener.offsetParent !== null) { opener.focus(); }
+      opener = null;
+    });
+    dialog.addEventListener('click', function (event) { if (event.target === dialog) { dialog.close(); } });
+
+    // A press on a download: the file goes ahead as it always did (nothing is prevented) and the
+    // dialog opens beside it, once per page view and only when the ladder allows an ask.
+    var FILE = /\/releases\/download\/|\/download\/v\d[^/]*\/|\.(apk|msi|exe|dmg|appimage|deb|rpm|ipa|ipk|wgt|tpk|zip|tar\.(gz|xz))([?#]|$)/i;
+    document.addEventListener('click', function (event) {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) { return; }
+      var link = event.target.closest ? event.target.closest('a[href]') : null;
+      if (!link || link.closest('dialog') || !FILE.test(link.href)) { return; }
+      if (shown || !canAsk(read(), Date.now())) { return; }
+      shown = true;
+      setTimeout(function () { openDialog('download', link, link.href); }, 0);
+    });
+  }
+
+  /* ---- The slim cards ---- */
+  Array.prototype.forEach.call(slims, function (card) {
+    var line = card.querySelector('[data-sup-slim-line]');
+    var first = line.textContent;
+    var ask = card.querySelector('[data-sup-slim-ask]');
+    var undoRow = card.querySelector('[data-sup-slim-undo]');
+    var undoBtn = undoRow.querySelector('button');
+    var laterBtn = card.querySelector('[data-sup-later]');
+    var openBtn = card.querySelector('[data-sup-open]');
+    var prev = null;
+    openBtn.addEventListener('click', function () {
+      // Without the dialog (an old browser) the support page is the sheet.
+      if (sheet) { openDialog('ask', openBtn, null); } else { location.href = '/support/'; }
+    });
+    laterBtn.addEventListener('click', function () {
+      var r = later();
+      prev = r.prev;
+      // This card keeps its place (sup-keep) with the answer in it; the others go quiet.
+      card.classList.add('sup-keep');
+      line.textContent = r.days
+        ? fill(card.getAttribute('data-t-later-days'), { days: r.days })
+        : card.getAttribute('data-t-later');
+      ask.hidden = true;
+      undoRow.hidden = false;
+      undoBtn.focus();
+    });
+    undoBtn.addEventListener('click', function () {
+      if (prev) { write(prev); }
+      prev = null;
+      line.textContent = first;
+      ask.hidden = false;
+      undoRow.hidden = true;
+      card.classList.remove('sup-keep');
+      laterBtn.focus();
+    });
+  });
+
+  sync();
+})();
+
+/* An article's "On this page" list (components/article/ArticlePage.astro) marks the section being
+   read: the last section whose top has passed a line a third of the way down the screen. Observed,
+   never measured on scroll, so it costs nothing while the reader scrolls. */
+(function () {
+  'use strict';
+
+  var toc = document.querySelector('[data-toc]');
+  if (!toc || typeof IntersectionObserver !== 'function') { return; }
+  var links = {};
+  Array.prototype.forEach.call(toc.querySelectorAll('a[href^="#"]'), function (a) {
+    links[a.getAttribute('href').slice(1)] = a;
+  });
+  var sections = Array.prototype.filter.call(document.querySelectorAll('.art-section[id]'), function (s) { return links[s.id]; });
+  if (!sections.length) { return; }
+  var reached = {};
+  function mark() {
+    var current = sections[0].id;
+    sections.forEach(function (s) { if (reached[s.id]) { current = s.id; } });
+    Object.keys(links).forEach(function (id) {
+      if (id === current) { links[id].setAttribute('aria-current', 'true'); } else { links[id].removeAttribute('aria-current'); }
+    });
+  }
+  var watch = new IntersectionObserver(function (entries) {
+    entries.forEach(function (entry) {
+      reached[entry.target.id] = entry.isIntersecting || entry.boundingClientRect.top < 0;
+    });
+    mark();
+  }, { rootMargin: '0px 0px -66% 0px' });
+  sections.forEach(function (s) { watch.observe(s); });
 })();

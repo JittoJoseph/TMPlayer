@@ -78,8 +78,8 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
         this.style = style
     }
     override suspend fun onlineTarget() = SubtitleTarget(
-        fileName = "The.Coast.S01E04.1080p.WEB.H264.mkv",
-        sizeBytes = 1_400_000_000,
+        fileName = "Coastal walk - Night Ferry.mp4",
+        sizeBytes = 140_000_000,
         hash = "8e245d9679d31e12",
         languages = OnlineSubtitles.languagesFor(null),
     )
@@ -103,7 +103,7 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
         findViewById<View>(R.id.status_overlay).visibility = View.GONE
         findViewById<FrameLayout>(R.id.playback_container).addView(
             ImageView(this).apply {
-                setImageResource(R.drawable.demo_coast)
+                setImageResource(R.drawable.promo_harbour_lines_backdrop)
                 scaleType = ImageView.ScaleType.CENTER_CROP
             },
         )
@@ -127,9 +127,23 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
             onPlayEpisode = {},
             onEpisodes = { openPromoEpisodes() },
         )
+        // The TV's wall clock reads the device's time, so a capture would carry whatever minute it
+        // was taken; this pins the controls' clock to 9:30, the time the Play shots' status bars
+        // show (Android's marketing time).
+        findViewById<android.widget.TextView>(R.id.controls_clock)?.let { clock ->
+            val pinned = "9:30"
+            clock.text = pinned
+            clock.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    if (s?.toString() != pinned) clock.text = pinned
+                }
+            })
+        }
         controls.setEpisodesAvailable(true)
-        controls.setTitle("The Coast", "S01E04 · Nature Channel · 1.4 GB")
-        controls.setEpisodes(demoEpisode(3), demoEpisode(5), L.playerPreviousUp("S01E03"), L.playerNextUp("S01E05"), "S01E03", "S01E05")
+        controls.setTitle("Coastal walk", "Part 4 · Outdoor Walks")
+        controls.setEpisodes(demoEpisode(3), demoEpisode(5), L.playerPreviousUp("Part 3"), L.playerNextUp("Part 5"), "Part 3", "Part 5")
         controls.timeoutMs = 0
         // `--ez trickplay true`: scrub thumbnails from a fake download of the first 1,520 seconds,
         // the same run the bar draws as buffered, so a D-pad scrub shows pictures up to there and
@@ -182,7 +196,7 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
                 "stutter" -> {
                     controls.hideNow()
                     feedback.offer(
-                        L.playerStutterOffer(quality = "720p", device = if (tv) "tv" else "phone"),
+                        L.playerStutterOffer(quality = "smaller copy", device = if (tv) "tv" else "phone"),
                         L.playerStutterSwitch,
                         holdMs = 60_000L,
                         focus = tv,
@@ -191,7 +205,7 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
                 "passed" -> {
                     controls.hideNow()
                     feedback.offer(
-                        L.playerSmootherCopyPlaying(quality = "720p", heavy = "1080p", device = if (tv) "tv" else "phone"),
+                        L.playerSmootherCopyPlaying(quality = "smaller copy", heavy = "original", device = if (tv) "tv" else "phone"),
                         L.commonChange,
                         holdMs = 60_000L,
                         focus = tv,
@@ -234,7 +248,7 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
                     onHide = {},
                     onPlay = {},
                 )
-                card.show("S01E05", 12)
+                card.show("Part 5", 12)
                 if (tv) card.play.requestFocus()
             }
             if (intent.getBooleanExtra("episodes", false)) openPromoEpisodes()
@@ -270,12 +284,12 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
         fun art(id: Int) = android.graphics.BitmapFactory.decodeResource(resources, id).asImageBitmap()
         val content = com.tmplayer.ui.player.LoaderContent(
             words = com.tmplayer.ui.player.LoaderWords(
-                title = "The Quiet Orbit",
-                line = "2024  ·  2h 6m",
+                title = "Trip to the coast",
+                line = "27m",
                 overview = com.tmplayer.promo.PromoCatalog.film("quiet_orbit").overview,
             ),
             backdrop = art(R.drawable.promo_quiet_orbit_backdrop),
-            poster = art(R.drawable.promo_quiet_orbit_poster),
+            poster = art(R.drawable.promo_quiet_orbit_backdrop),
         )
         findViewById<FrameLayout>(R.id.player_root).addView(
             androidx.compose.ui.platform.ComposeView(this).apply {
@@ -316,15 +330,15 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
 
     private fun coastEpisode(season: Int, number: Int) = MediaItem(
         chatId = 1, messageId = (season * 100 + number).toLong(), fileId = season * 100 + number,
-        title = "The Coast S0${season}E0$number ${coastNames[(number - 1 + (season - 1) * 3) % coastNames.size]}",
-        sizeBytes = 1_400_000_000, durationSec = 2634, mimeType = "video/x-matroska", thumbnailFileId = 0,
+        title = "Coastal walk - Part $number ${coastNames[(number - 1 + (season - 1) * 3) % coastNames.size]}",
+        sizeBytes = 140_000_000, durationSec = 2634, mimeType = "video/mp4", thumbnailFileId = 0,
         miniThumbnail = null, date = season * 100 + number,
-        fileName = "The.Coast.S0${season}E0$number.${coastNames[(number - 1 + (season - 1) * 3) % coastNames.size].replace(' ', '.')}.1080p.mkv",
+        fileName = "Coastal walk - Part $number - ${coastNames[(number - 1 + (season - 1) * 3) % coastNames.size]}.mp4",
     )
 
     private val promoPlaying: MediaItem by lazy {
-        val code = intent.getStringExtra("playing")?.uppercase() ?: "S01E04"
-        coast.firstOrNull { it.fileName.contains(".$code.") } ?: coast[3]
+        val part = intent.getStringExtra("playing") ?: "Part 4"
+        coast.firstOrNull { part in it.fileName } ?: coast[3]
     }
 
     private val promoEpisodes: PlayerEpisodes by lazy {
@@ -348,10 +362,11 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
         )
     }
 
-    private fun promoEpisodesState(): com.tmplayer.ui.player.EpisodesState {
+    private fun promoEpisodesState(): com.tmplayer.ui.player.EpisodesState? {
         val steps = com.tmplayer.data.EpisodeNeighbours.around(promoPlaying, coast)
+        val series = steps.series ?: return null
         return com.tmplayer.ui.player.EpisodesState(
-            series = steps.series!!,
+            series = series,
             playing = promoPlaying,
             previous = steps.previous,
             previousLabel = steps.previousTag?.let { L.playerPreviousUp(it.label) },
@@ -363,14 +378,18 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
         )
     }
 
-    private fun openPromoEpisodes() = promoEpisodes.open(promoEpisodesState())
+    private fun openPromoEpisodes() {
+        promoEpisodesState()?.let(promoEpisodes::open)
+    }
 
-    private fun refreshPromoEpisodes() = promoEpisodes.update(promoEpisodesState())
+    private fun refreshPromoEpisodes() {
+        promoEpisodesState()?.let(promoEpisodes::update)
+    }
 
     private fun demoEpisode(number: Int) = MediaItem(
-        chatId = 1, messageId = number.toLong(), fileId = number, title = "The Coast S01E0$number",
-        sizeBytes = 0, durationSec = 2634, mimeType = "video/x-matroska", thumbnailFileId = 0,
-        miniThumbnail = null, date = 0, fileName = "The.Coast.S01E0$number.mkv",
+        chatId = 1, messageId = number.toLong(), fileId = number, title = "Coastal walk - Part $number",
+        sizeBytes = 0, durationSec = 2634, mimeType = "video/mp4", thumbnailFileId = 0,
+        miniThumbnail = null, date = 0, fileName = "Coastal walk - Part $number.mp4",
     )
 
     /**
@@ -380,21 +399,22 @@ class PromoPlayerActivity : FragmentActivity(), TrackPickerHost {
      */
     private class PromoThumbnails(private val activity: FragmentActivity) : com.tmplayer.player.ScrubThumbnails {
         private val pictures = intArrayOf(
-            R.drawable.demo_coast, R.drawable.demo_forest, R.drawable.demo_workshop,
+            R.drawable.promo_harbour_lines_backdrop, R.drawable.demo_forest, R.drawable.demo_workshop,
             R.drawable.demo_kitchen, R.drawable.demo_birthday, R.drawable.demo_tutorial,
         )
         private val size = 1_400_000_000L
         private val duration = 2_634_000L
         private val spans = listOf(com.tmplayer.data.Trickplay.Span(0, size * 1_520_000 / duration))
 
-        override fun request(positionMs: Long, onFrame: (android.graphics.Bitmap?) -> Unit) {
+        override fun request(positionMs: Long, onFrame: (com.tmplayer.player.ScrubFrame?) -> Unit) {
             if (!com.tmplayer.data.Trickplay.covered(positionMs, duration, size, spans, complete = false)) {
                 onFrame(null)
                 return
             }
-            val slot = (com.tmplayer.data.Trickplay.bucketMs(positionMs) / com.tmplayer.data.Trickplay.STEP_MS).toInt()
+            val at = com.tmplayer.data.Trickplay.bucketMs(positionMs)
+            val slot = (at / com.tmplayer.data.Trickplay.STEP_MS).toInt()
             val bitmap = android.graphics.BitmapFactory.decodeResource(activity.resources, pictures[slot % pictures.size])
-            onFrame(bitmap)
+            onFrame(bitmap?.let { com.tmplayer.player.ScrubFrame(it, at, exact = true) })
         }
 
         override fun release() = Unit
@@ -454,7 +474,7 @@ private class PromoMoreHost(override val tv: Boolean) : com.tmplayer.player.Play
     private var shape = com.tmplayer.player.VideoScale.Fit
     private var speed = 1f
     private var boost = false
-    override fun title() = "The Coast S01E04"
+    override fun title() = "Coastal walk - Part 4"
     override fun sideways() = true
     override fun phoneEntries() = com.tmplayer.player.PlayerMenu.phoneEntries(
         pictureInPicture = true,
@@ -485,7 +505,7 @@ private class PromoMoreHost(override val tv: Boolean) : com.tmplayer.player.Play
     override fun chapter(): String? = null
     override fun watched() = false
     override fun bookmarks(): com.tmplayer.player.BookmarkSheetActions? = null
-    override fun playbackDetails() = "The Coast S01E04" to listOf("1920 x 1080, 23.976 fps", "Video codec: avc")
+    override fun playbackDetails() = "Coastal walk - Part 4" to listOf("1920 x 1080, 23.976 fps", "Video codec: avc")
     override fun onPhoneEntry(entry: com.tmplayer.player.PhoneMenuEntry) {
         if (entry == com.tmplayer.player.PhoneMenuEntry.VolumeBoost) boost = !boost
     }

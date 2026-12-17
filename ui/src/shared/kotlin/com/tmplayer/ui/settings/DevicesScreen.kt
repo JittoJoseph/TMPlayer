@@ -102,7 +102,7 @@ fun DevicesScreen(onClose: () -> Unit, modifier: Modifier = Modifier, preview: L
         if (preview == null) reload()
     }
     LaunchedEffect(sessions != null || error != null) {
-        if (form == DeviceForm.Tv) runCatching { firstFocus.requestFocus() }
+        if (form == DeviceForm.Tv) { val _ = runCatching { firstFocus.requestFocus() } }
     }
 
     val outer = when (form) {
@@ -152,7 +152,7 @@ fun DevicesScreen(onClose: () -> Unit, modifier: Modifier = Modifier, preview: L
                     if (asking == ALL) {
                         Confirm(
                             title = s.sessionsEndAllTitle,
-                            body = s.sessionsEndAllConfirm,
+                            body = if (others.isEmpty()) s.sessionsEndAllConfirm else s.sessionsEndAllConfirmDevices(AccountSessions.devicesLine(others, s)),
                             action = if (busy) s.sessionsEnding else s.sessionsEndAll,
                             onYes = { end(ALL, "") },
                             onNo = { asking = null },
@@ -259,7 +259,7 @@ internal fun Confirm(title: String, body: String, action: String, onYes: () -> U
             }
         }
     }
-    LaunchedEffect(Unit) { runCatching { cancel.requestFocus() } }
+    LaunchedEffect(Unit) { val _ = runCatching { cancel.requestFocus() } }
 }
 
 private fun iconOf(kind: AccountSession.Kind): ImageVector = when (kind) {

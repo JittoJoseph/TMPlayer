@@ -10,6 +10,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.CacheDrawScope
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
@@ -102,6 +104,30 @@ private class Edges(scope: CacheDrawScope, start: Dp, end: Dp, private val mask:
 }
 
 /**
+ * Melts the foot of a vertically scrolling list into [ground] while there is more below it, for a list
+ * that ends against something fixed (a row of filters, a field): without it the last line is cut
+ * through its middle by a hard edge (phone audit, 2026-11-25). [canScrollForward] is read where it is
+ * drawn, so the fade comes and goes without a recomposition; at the list's end nothing is drawn.
+ */
+fun Modifier.bottomFade(canScrollForward: () -> Boolean, height: Dp, ground: Color): Modifier = drawWithCache {
+    val fadePx = height.toPx()
+    val brush = Brush.verticalGradient(
+        0f to ground.copy(alpha = 0f), 1f to ground,
+        startY = size.height - fadePx, endY = size.height,
+    )
+    val at = Offset(0f, size.height - fadePx)
+    val box = Size(size.width, fadePx)
+    onDrawWithContent {
+        drawContent()
+        if (canScrollForward()) drawRect(brush, at, box)
+    }
+}
+
+/** [bottomFade] for a column that scrolls by a [ScrollState]; put it before `verticalScroll`, so it is drawn on the viewport and does not move with the content. */
+fun Modifier.bottomFade(state: androidx.compose.foundation.ScrollState, height: Dp, ground: Color): Modifier =
+    bottomFade({ state.canScrollForward }, height, ground)
+
+/**
  * Keeps a card that takes focus (the remote's or the keyboard's) inside a row's side margins rather
  * than at its very edge, where [edgeFade] would fade it: the row scrolls just far enough to stand
  * the card between [start] and [end] of the row's own edges.
@@ -128,4 +154,36 @@ fun WithinMargins(start: Dp, end: Dp, content: @Composable () -> Unit) {
         }
     }
     CompositionLocalProvider(LocalBringIntoViewSpec provides spec, content = content)
+}
+
+/**
+ * Soft top and bottom edges for a vertical list that stands on one plain colour, [ground]: the last [fade] of the
+ * viewport melts into the page instead of ending on a hard line through a heading or a card (TV, 2026-11-25: the
+ * "PRIVACY" heading cut through its letters at the foot of Settings). Each edge shows only while there is more to
+ * scroll to that way ([atTop], [atBottom], read where it is drawn), so a list at rest is whole. Drawn over the
+ * content, never an offscreen layer: a television redraws it with the list at no extra cost.
+ */
+fun Modifier.softVerticalEdges(
+    ground: Color,
+    fade: Dp = 24.dp,
+    atTop: () -> Boolean = { false },
+    atBottom: () -> Boolean = { false },
+): Modifier = drawWithContent {
+    drawContent()
+    val edge = fade.toPx().coerceAtMost(size.height / 2f)
+    if (edge <= 0f) return@drawWithContent
+    if (atTop()) {
+        drawRect(
+            Brush.verticalGradient(0f to ground, 1f to ground.copy(alpha = 0f), startY = 0f, endY = edge),
+            topLeft = Offset.Zero,
+            size = Size(size.width, edge),
+        )
+    }
+    if (atBottom()) {
+        drawRect(
+            Brush.verticalGradient(0f to ground.copy(alpha = 0f), 1f to ground, startY = size.height - edge, endY = size.height),
+            topLeft = Offset(0f, size.height - edge),
+            size = Size(size.width, edge),
+        )
+    }
 }

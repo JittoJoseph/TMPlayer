@@ -4,6 +4,7 @@ import com.tmplayer.platform.Background
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -178,7 +179,61 @@ object AppLockSession {
     }
 
     fun lock() {
+        val was = state.value
         state.value = false
+        if (was) for (each in listeners.value) { val _ = runCatching(each) }
+    }
+
+    // Pure Kotlin (no JDK here): the list is replaced whole, atomically.
+    private val listeners = MutableStateFlow<List<() -> Unit>>(emptyList())
+
+    /**
+     * Runs [block] each time an unlocked app is locked again (HX88: the open profile's PIN is
+     * asked again with the app's), wherever the lock happens, with or without a screen up.
+     */
+    fun onLock(block: () -> Unit) {
+        listeners.update { it + block }
+    }
+}
+
+/**
+ * Settings' own gate (the app lock's PIN given for this visit to Settings), process wide, so a
+ * rotation keeps it and a process that died asks again. What every account action behind the
+ * Settings PIN reads ([SignOutGate]), from Settings or from a menu outside it (the TV's bar over
+ * Downloads, the phone's account button), so no route trusts a gate that outlived its visit.
+ *
+ * A visit ends when Settings is left for anything but its own pages (About, Add chats), and when
+ * the app leaves the screen ([appLeft]), whatever the lock's options: with "ask when the app opens"
+ * off nothing else locks, and a phone left on a table must not keep Settings open.
+ */
+object SettingsUnlock {
+    private val state = MutableStateFlow(false)
+
+    val unlocked: StateFlow<Boolean> = state.asStateFlow()
+
+    fun unlock() {
+        state.value = true
+    }
+
+    fun lock() {
+        state.value = false
+    }
+
+    private val leaveListeners = MutableStateFlow<List<() -> Unit>>(emptyList())
+
+    /**
+     * The app's last window left the screen (not a rotation): Settings locks, and what was asked or
+     * answered for a PIN before it goes ([onAppLeft]).
+     */
+    fun appLeft() {
+        state.value = false
+        for (each in leaveListeners.value) { val _ = runCatching(each) }
+    }
+
+    /** Runs [block] each time the app leaves the screen; the returned function stops it. */
+    fun onAppLeft(block: () -> Unit): () -> Unit {
+        leaveListeners.update { it + block }
+        return { leaveListeners.update { list -> list - block } }
     }
 }
 

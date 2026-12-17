@@ -2,7 +2,8 @@
 // sizes: focus comes back to the item that was open after Back, after a menu and after a dialog.
 import { readFileSync } from 'node:fs'
 import { expect, test, type Page } from '@playwright/test'
-import { fakeCase } from './helpers'
+import { fakeCase, mockSplitShow, openTvSettingsPage } from './helpers'
+import { shotsDir, writeShots } from './shots'
 
 /** The layout set to TV and two chats starred, written where the app keeps them before it starts. */
 async function tv(page: Page) {
@@ -17,7 +18,7 @@ async function tv(page: Page) {
                 open.onsuccess = () => {
                     const tx = open.result.transaction('kv', 'readwrite')
                     const kv = tx.objectStore('kv')
-                    kv.put({ sizeMin: 0 }, 'settings')
+                    kv.put({ sizeMin: 0, sizeChosen: true }, 'settings')
                     kv.put({ chatId: -1001, time: 1 }, 'star:-1001')
                     kv.put({ chatId: -1002, time: 2 }, 'star:-1002')
                     tx.oncomplete = () => (open.result.close(), resolve())
@@ -44,6 +45,13 @@ const focused = (page: Page) =>
         return a ? `${a.classList[0] ?? a.tagName}|${a.getAttribute('href') ?? a.getAttribute('aria-label') ?? ''}` : ''
     })
 
+/** What has the focus, by its words when it has no label: a button of words has no `aria-label`. */
+const focusedText = (page: Page) =>
+    page.evaluate(() => {
+        const a = document.activeElement as HTMLElement | null
+        return a ? `${a.classList[0] ?? a.tagName}|${a.getAttribute('aria-label') ?? a.textContent?.trim() ?? ''}` : ''
+    })
+
 async function press(page: Page, key: string, times = 1) {
     for (let i = 0; i < times; i++) {
         await page.keyboard.press(key)
@@ -63,10 +71,14 @@ for (const size of [
             await tv(page)
         })
 
-        // The fake account's files are under 400 MB, so Home has no carousel and opens on its first card.
-        test('Home: no carousel to show opens on the first card, rows, OK opens the page on Play, Back returns to Play and then the card, Back goes to the bar', async ({ page }) => {
+        // 'mid' (the tests that open Home): the fake account's files say 100 MB, over the default 50 MB floor (this suite sets Any size, so it matters only for the carousel) and under the carousel's 400 MB, so Home has rows, no carousel and opens on its first card. The player's tests keep the real sizes, which its stream needs.
+        test('Home: no carousel to show opens on the first card, rows, OK opens the page on Play, Back returns to Play and then the card, Back goes to the bar', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
             await page.goto('/')
             await expect(page.locator('html')).toHaveAttribute('data-form', 'tv')
+            // The picture says who is signed in (WP-01): its accessible name, and the first name at rest beside it.
+            await expect(page.locator('.tv-picture')).toHaveAttribute('aria-label', 'Dana Test, open the account menu')
+            await expect(page.locator('.tv-picture-name')).toHaveText('Dana')
             await expect.poll(() => focused(page)).toContain('card|/video/')
             await expect(page.locator('.tv-hero')).toHaveCount(0)
             await press(page, 'ArrowDown', 2)
@@ -99,10 +111,12 @@ for (const size of [
             expect(await focused(page)).toBe('tv-tab|/')
         })
 
-        test('Chats and a chat: the bar keeps the remote, a chat opens on its first card, the sort menu and Back', async ({ page }) => {
+        test('Chats and a chat: the bar keeps the remote, a chat opens on its first card, the sort menu and Back', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
             await page.goto('/')
             await expect.poll(() => focused(page)).toContain('card|/video/')
-            await press(page, 'ArrowUp')
+            // The page's Refresh button (WP-40) is the first stop above the cards, the bar the next.
+            await press(page, 'ArrowUp', 2)
             await press(page, 'ArrowRight')
             await press(page, 'Enter')
             await expect(page).toHaveURL(/\/chats$/)
@@ -130,22 +144,203 @@ for (const size of [
             await expect.poll(() => focused(page)).toBe(row)
         })
 
-        test('Settings: a choice is made with OK, not by moving; Sign out asks, Back closes the question onto it', async ({ page }) => {
+        test('A card on a TV: a long OK opens its menu, and the Options button in the header names the card the remote left and opens the same menu', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
+            await page.goto('/chat/-1001')
+            await expect.poll(() => focused(page)).toContain('card|/video/-1001/')
+            // No card had the remote before this page: the button appears once one has it.
+            const options = page.locator('.options-button')
+            await expect(options).toHaveCount(1)
+            const name = await page.evaluate(() => (document.activeElement as HTMLElement).querySelector('.card-name')?.textContent ?? '')
+            expect(name.length).toBeGreaterThan(0)
+            // A held OK is the long press: the card's own menu (it opened nothing on a TV before).
+            await page.keyboard.down('Enter')
+            await page.waitForTimeout(800)
+            await page.keyboard.up('Enter')
+            await expect(page.locator('dialog.card-menu[open]')).toHaveCount(1)
+            await expect(page).toHaveURL(/\/chat\/-1001$/)
+            // The context key opens it the same way, and Back closes it onto the card.
+            await press(page, 'Backspace')
+            await expect(page.locator('dialog.card-menu[open]')).toHaveCount(0)
+            await expect.poll(() => focused(page)).toContain('card|/video/-1001/')
+            await page.keyboard.press('ContextMenu')
+            await expect(page.locator('dialog.card-menu[open]')).toHaveCount(1)
+            await press(page, 'Backspace')
+            await expect.poll(() => focused(page)).toContain('card|/video/-1001/')
+            // Up from the first card is Back; Right along Star, Sort reaches Options, which names the video.
+            await press(page, 'ArrowUp')
+            expect(await focused(page)).toBe('round-button|Back')
+            await press(page, 'ArrowRight', 3)
+            const label = await options.getAttribute('aria-label')
+            expect(label).toMatch(/^Options for /)
+            expect(label!.length).toBeLessThanOrEqual('Options for '.length + 24)
+            expect(await focused(page)).toBe(`round-button|${label}`)
+            // Its name is drawn in a tip while the remote is on it, and OK opens the card's menu.
+            expect(await options.evaluate((el) => getComputedStyle(el, '::after').opacity)).toBe('1')
+            await press(page, 'Enter')
+            await expect(page.locator('dialog.card-menu[open]')).toHaveCount(1)
+            await expect(page.locator('dialog.card-menu h2')).not.toBeEmpty()
+            // Back from it lands on the card, not on the button it was opened from.
+            await press(page, 'Backspace')
+            await expect(page.locator('dialog.card-menu[open]')).toHaveCount(0)
+            await expect.poll(() => focused(page)).toContain('card|/video/-1001/')
+        })
+
+        test('The bar on Chats with the longest name: picture, 120 dp name, tabs, Choose chats, fullscreen and the brand all fit, none over another', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
+            await page.goto('/chats')
+            await expect(page.locator('.tv-picture-name')).toHaveText('Dana')
+            // The widest first name the chip can hold: 64 letters, which the 120 dp cap cuts with an ellipsis.
+            await page.evaluate(() => {
+                const chip = document.querySelector('.tv-picture-name')
+                if (chip) chip.textContent = 'W'.repeat(64)
+            })
+            const boxes = await page.evaluate(() => {
+                const rect = (el: Element | null) => {
+                    const r = el?.getBoundingClientRect()
+                    return r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom } : null
+                }
+                const dp = innerWidth / 960
+                const tabs = [...document.querySelectorAll('.tv-tab')].map(rect)
+                const nav = document.querySelector('.tv-tabs') as HTMLElement | null
+                return {
+                    dp,
+                    width: innerWidth,
+                    picture: rect(document.querySelector('.tv-picture')),
+                    chip: rect(document.querySelector('.tv-picture-name')),
+                    tabs,
+                    navOverflows: nav ? nav.scrollWidth > nav.clientWidth + 1 : false,
+                    choose: rect(document.querySelector('.tv-choose')),
+                    fullscreen: rect(document.querySelector('.tv-fullscreen')),
+                    brand: rect(document.querySelector('.tv-brand')),
+                }
+            })
+            const { picture, chip, choose, brand, fullscreen } = boxes
+            expect(picture && chip && choose && brand && fullscreen).toBeTruthy()
+            expect(chip!.right - chip!.left).toBeLessThanOrEqual(120 * boxes.dp + 1)
+            // Left to right: picture, name, every tab, Choose chats, fullscreen, brand, each ending before the next starts.
+            const order = [picture, chip, ...boxes.tabs, choose, fullscreen, brand].filter(Boolean) as { left: number; right: number }[]
+            for (let i = 1; i < order.length; i++) expect(order[i].left, `item ${i} starts after item ${i - 1} ends`).toBeGreaterThanOrEqual(order[i - 1].right - 1)
+            expect(boxes.navOverflows).toBe(false)
+            expect(brand!.right).toBeLessThanOrEqual(boxes.width)
+        })
+
+        test('Choose chats: the bar holds a button on Chats only, OK opens the picker on its page, Back returns the remote to the button', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
             await page.goto('/')
             await expect.poll(() => focused(page)).toContain('card|/video/')
-            await press(page, 'ArrowUp')
+            // The page's Refresh button (WP-40) is the first stop above the cards, the bar the next.
+            await press(page, 'ArrowUp', 2)
+            await press(page, 'ArrowRight')
+            await press(page, 'Enter')
+            await expect(page).toHaveURL(/\/chats$/)
+            await expect.poll(() => focused(page)).toBe('tv-tab|/chats')
+            await press(page, 'ArrowRight')
+            expect(await focused(page)).toBe('choose-chats|/added-chats')
+            await expect(page.locator('.list-head .choose-chats')).toHaveCount(0)
+            await press(page, 'Enter')
+            await expect(page).toHaveURL(/\/added-chats$/)
+            // The picker takes the remote, not the bar.
+            await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest('.page'))).toBe(true)
+            await press(page, 'Backspace')
+            await expect(page).toHaveURL(/\/chats$/)
+            await expect.poll(() => focused(page)).toBe('choose-chats|/added-chats')
+            await press(page, 'ArrowLeft')
+            expect(await focused(page)).toBe('tv-tab|/chats')
+            // Home has none, and its first focus stays on the content.
+            await page.goto('/')
+            await expect.poll(() => focused(page)).toContain('card|/video/')
+            await expect(page.locator('.tv-bar .choose-chats')).toHaveCount(0)
+        })
+
+        test('Choose chats on 3,000 chats: the remote reaches Select all, the rows, a star and Done, OK ticks, and Back asks before it discards', async ({ page, context }) => {
+            // Chats picked (none yet), not All chats: with the switch on every tick is disabled (HX86).
+            await fakeCase(context, 'huge', 'picked')
+            await page.goto('/__e2e/sizes')
+            await page.evaluate(() => localStorage.setItem('tmplayer-layout', 'tv'))
+            await page.goto('/added-chats')
+            await expect(page.getByText('Has many videos').first()).toBeVisible({ timeout: 20_000 })
+            // The remote starts in the search field, as the apps' picker does.
+            await expect.poll(() => focusedText(page)).toBe('INPUT|Search chats')
+            // Down: Select all first in its line (the line's start is where Down lands), then the rows' ticks.
+            await press(page, 'ArrowDown')
+            expect(await focusedText(page)).toBe('link|Select all')
+            await press(page, 'ArrowRight')
+            expect(await focusedText(page)).toBe('history-tab|All')
+            await press(page, 'ArrowRight', 4)
+            expect(await focusedText(page)).toBe('history-tab|People')
+            await press(page, 'ArrowLeft', 5)
+            expect(await focusedText(page)).toBe('link|Select all')
+            await press(page, 'ArrowDown')
+            expect(await focusedText(page)).toBe('chat-tick|Saved Messages')
+            await press(page, 'ArrowDown')
+            const row = await focusedText(page)
+            expect(row).toMatch(/^chat-tick\|/)
+            // OK ticks the row.
+            await press(page, 'Enter')
+            await expect(page.locator('.select-count')).toHaveText('1 chat chosen')
+            // Right: the star, then Done, which floats at the foot and which no row lies beside.
+            await press(page, 'ArrowRight')
+            expect(await focusedText(page)).toMatch(/^icon-button\|/)
+            await press(page, 'ArrowRight')
+            expect(await focusedText(page)).toBe('primary|Done')
+            // Back to the star the remote came from, and on Right nothing moves off Done.
+            await press(page, 'ArrowRight')
+            expect(await focusedText(page)).toBe('primary|Done')
+            await press(page, 'ArrowLeft')
+            expect(await focusedText(page)).toMatch(/^icon-button\|/)
+            await press(page, 'ArrowLeft')
+            expect(await focusedText(page)).toBe(row)
+            // Back with a tick not saved asks first; Back again keeps the choice and returns the remote to the row.
+            await press(page, 'Backspace')
+            await expect(page.locator('dialog[open] h2')).toHaveText('Discard changes?')
+            await press(page, 'Backspace')
+            await expect(page.locator('dialog[open]')).toHaveCount(0)
+            await expect(page).toHaveURL(/\/added-chats$/)
+            expect(await focusedText(page)).toBe(row)
+            // Done saves and leaves.
+            await press(page, 'ArrowRight', 2)
+            expect(await focusedText(page)).toBe('primary|Done')
+            await press(page, 'Enter')
+            await expect(page).not.toHaveURL(/\/added-chats/)
+        })
+
+        test('Settings: a choice is made with OK, not by moving; Sign out asks, Back closes the question onto it', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
+            await page.goto('/')
+            await expect.poll(() => focused(page)).toContain('card|/video/')
+            // The page's Refresh button (WP-40) is the first stop above the cards, the bar the next.
+            await press(page, 'ArrowUp', 2)
             await press(page, 'ArrowLeft', 3)
             await press(page, 'Enter')
+            // OK on the picture opens the account's menu (WP-02); Settings is its row, one Down from the buttons.
+            await expect(page.locator('.tv-menu[role=menu]')).toHaveCount(1)
+            await press(page, 'ArrowDown')
+            expect(await focusedText(page)).toBe('tv-menu-row|Settings')
+            await press(page, 'Enter')
             await expect(page).toHaveURL(/\/settings$/)
+            await expect(page.locator('.tv-menu')).toHaveCount(0)
+            // The page opened with the remote on its first item; Up reaches the bar, on the picture (the page shown).
+            for (let i = 0; i < 6 && !(await focused(page)).includes('tv-picture'); i++) await press(page, 'ArrowUp')
             await expect.poll(() => focused(page)).toContain('tv-picture')
             // Down to the theme's choices (Chosen chats stands above them since HX27).
+            // Settings is a rail and a pane since WP-88: Appearance and language is the fifth page, the pane follows, Right enters it.
+            const railName = () => page.evaluate(() => (document.activeElement as HTMLElement | null)?.closest('.tv-rail') ? (document.activeElement as HTMLElement).innerText : '')
+            for (let i = 0; i < 14 && (await railName()) !== 'Appearance and language'; i++) await press(page, 'ArrowDown')
+            await page.waitForTimeout(300)
+            await press(page, 'ArrowRight')
             const onTheme = () => page.evaluate(() => (document.activeElement as HTMLInputElement | null)?.name === 'theme')
-            for (let i = 0; i < 6 && !(await onTheme()); i++) await press(page, 'ArrowDown')
+            for (let i = 0; i < 80 && !(await onTheme()); i++) await press(page, 'ArrowDown')
             expect(await onTheme()).toBe(true)
             await press(page, 'ArrowRight')
             expect(await page.evaluate(() => document.documentElement.dataset.theme ?? 'system')).toBe('system')
             await press(page, 'Enter')
             expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('dark')
+            // Sign out is in the Account page: back to the rail, up to it, into its pane.
+            await press(page, 'Backspace')
+            await press(page, 'ArrowUp', 4)
+            await page.waitForTimeout(300)
+            await press(page, 'ArrowRight')
             for (let i = 0; i < 30 && !(await focused(page)).includes('danger-button'); i++) await press(page, 'ArrowDown')
             expect(await focused(page)).toContain('danger-button')
             // Its icon beside the words, not on a line above them (the TV's Settings is not .set).
@@ -159,11 +354,78 @@ for (const size of [
             expect(await focused(page)).toContain('danger-button')
         })
 
+        test('Account menu: OK on the picture opens it on its first button, Right reaches Sign out, OK asks with Cancel focused, Back returns to Sign out, Back again closes the menu onto the picture', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
+            await page.goto('/')
+            await expect.poll(() => focused(page)).toContain('card|/video/')
+            // The page's Refresh button (WP-40) is the first stop above the cards, the bar the next.
+            await press(page, 'ArrowUp', 2)
+            await press(page, 'ArrowLeft', 3)
+            await expect.poll(() => focused(page)).toContain('tv-picture')
+            await press(page, 'Enter')
+            const menu = page.locator('.tv-menu[role=menu]')
+            await expect(menu).toHaveCount(1)
+            // The header says whose account it is, and the arrows stay inside the menu.
+            await expect(menu).toContainText('Dana Test')
+            expect(await focusedText(page)).toBe('tv-menu-button|Add account')
+            await press(page, 'ArrowRight')
+            expect(await focusedText(page)).toBe('tv-menu-button|Sign out')
+            await press(page, 'Enter')
+            await expect(page.locator('dialog[open]')).toHaveCount(1)
+            // The question names the account and has Cancel focused: a stray OK keeps everything.
+            await expect(page.locator('dialog[open]')).toContainText('Dana Test')
+            expect(await page.evaluate(() => document.activeElement?.textContent?.trim())).toBe('Cancel')
+            await press(page, 'Backspace')
+            await expect(page.locator('dialog[open]')).toHaveCount(0)
+            await expect(menu).toHaveCount(1)
+            expect(await focusedText(page)).toBe('tv-menu-button|Sign out')
+            await press(page, 'Backspace')
+            await expect(menu).toHaveCount(0)
+            await expect.poll(() => focused(page)).toContain('tv-picture')
+        })
+
+        test('Account menu: Down from Settings reaches the version line, OK copies it and says so, Up returns', async ({ page, context }) => {
+            await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+            await fakeCase(context, 'mid')
+            await page.goto('/')
+            await expect.poll(() => focused(page)).toContain('card|/video/')
+            // The page's Refresh button (WP-40) is the first stop above the cards, the bar the next.
+            await press(page, 'ArrowUp', 2)
+            await press(page, 'ArrowLeft', 3)
+            await expect.poll(() => focused(page)).toContain('tv-picture')
+            await press(page, 'Enter')
+            await expect(page.locator('.tv-menu[role=menu]')).toHaveCount(1)
+            await press(page, 'ArrowDown')
+            expect(await focusedText(page)).toBe('tv-menu-row|Settings')
+            await press(page, 'ArrowDown')
+            // The compact version (the TMPlayer icon and v1.28.7, or web); OK copies the full details line.
+            expect(await focusedText(page)).toMatch(/^tv-menu-row\|(v\d+\.\d+(\.\d+)?|web)$/)
+            // 14 dp text at least, on the 960 x 540 dp layout (--dp is 1 px per dp there).
+            const size = await page.evaluate(() => parseFloat(getComputedStyle(document.activeElement as HTMLElement).fontSize) / Math.min(innerWidth / 960, innerHeight / 540))
+            expect(size).toBeGreaterThanOrEqual(14)
+            await press(page, 'Enter')
+            await expect(page.locator('.tv-menu [data-version-line] .version-text')).toHaveText('Version details copied')
+            await expect(page.locator('.tv-menu [data-version-line] .version-text')).toHaveAttribute('aria-live', 'polite')
+            // The same row keeps the remote, and Up goes back to Settings.
+            expect(await focusedText(page)).toBe('tv-menu-row|Version details copied')
+            await press(page, 'ArrowUp')
+            expect(await focusedText(page)).toBe('tv-menu-row|Settings')
+        })
+
         test('Settings: choosing Desktop with the remote takes the TV bar and keys away at once', async ({ page }) => {
             await page.goto('/settings')
             await expect.poll(() => focused(page)).not.toBe('')
-            for (let i = 0; i < 6 && !(await focused(page)).startsWith('INPUT|'); i++) await press(page, 'ArrowDown')
-            await press(page, 'ArrowDown')
+            // The layout's choices are far down the page since WP-78 (Account, Playback and storage come first).
+            // Appearance and language is the fifth page of the rail (WP-88).
+            const railName = () => page.evaluate(() => (document.activeElement as HTMLElement | null)?.closest('.tv-rail') ? (document.activeElement as HTMLElement).innerText : '')
+            for (let i = 0; i < 14 && (await railName()) !== 'Appearance and language'; i++) await press(page, 'ArrowDown')
+            expect(await railName()).toBe('Appearance and language')
+            await page.waitForTimeout(300)
+            await press(page, 'ArrowRight')
+            const onLayout = () => page.evaluate(() => (document.activeElement as HTMLInputElement | null)?.name === 'layout')
+            // Language comes first on the page, a list of its own: the walk goes through it.
+            for (let i = 0; i < 80 && !(await onLayout()); i++) await press(page, 'ArrowDown')
+            expect(await onLayout()).toBe(true)
             for (let i = 0; i < 4 && (await page.evaluate(() => document.activeElement?.closest('label')?.textContent?.trim())) !== 'Desktop'; i++) await press(page, 'ArrowLeft')
             await press(page, 'Enter')
             await expect(page.locator('html')).toHaveAttribute('data-form', 'desktop')
@@ -358,11 +620,11 @@ for (const size of [
         test('Player: a file that needs the app puts the remote on its sheet, and Back leaves', async ({ page }) => {
             await page.goto('/chat/-1001')
             await expect.poll(() => focused(page)).toContain('card|/video/')
-            // Toward the WMV with the arrows, whatever the columns: the sponsored card after the third video breaks the first row.
+            // Toward the AVI whose picture is not converted (Microsoft Video 1) with the arrows, whatever the columns: the sponsored card after the third video breaks the first row.
             for (let i = 0; i < 30; i++) {
                 const way = await page.evaluate(() => {
                     const at = document.activeElement
-                    const goal = [...document.querySelectorAll('a.card')].find((c) => c.textContent?.includes('Windows Clip'))
+                    const goal = [...document.querySelectorAll('a.card')].find((c) => c.textContent?.includes('Odd Picture Clip'))
                     if (!at || !goal || at === goal) return ''
                     const f = at.getBoundingClientRect()
                     const g = goal.getBoundingClientRect()
@@ -373,14 +635,14 @@ for (const size of [
                 if (!way) break
                 await press(page, way)
             }
-            expect(await focused(page)).toBe('card|/video/-1001/11')
+            expect(await focused(page)).toBe('card|/video/-1001/13')
             await press(page, 'Enter')
             await expect.poll(() => focused(page)).toBe('detail-play|')
             await press(page, 'Enter')
             await expect(page.getByText('This video needs the TMPlayer app')).toBeVisible({ timeout: 30_000 })
             expect(await page.evaluate(() => !!document.activeElement?.closest('.pc-status'))).toBe(true)
             await press(page, 'Backspace')
-            await expect(page).toHaveURL(/\/video\/-1001\/11/)
+            await expect(page).toHaveURL(/\/video\/-1001\/13/)
         })
 
         test('Player: a paused picture with the row away stops the page\'s own timers', async ({ page }) => {
@@ -411,18 +673,23 @@ for (const size of [
             await page.keyboard.type('Clip')
             await expect(page).toHaveURL(/q=Clip/)
             await expect(page.locator('.card').first()).toBeVisible()
+            // The kind tabs and the top card sit above the results (7deb9ef34): Down from the field stops on the tabs, Down again goes on to the results.
             await press(page, 'ArrowDown')
-            expect(await focused(page)).toContain('card|/video/')
-            await press(page, 'ArrowUp')
+            expect(await focused(page)).toBe('history-tab|')
+            for (let i = 0; i < 4 && !(await focused(page)).includes('/video/'); i++) await press(page, 'ArrowDown')
+            expect(await focused(page)).toContain('/video/')
+            for (let i = 0; i < 6 && (await focused(page)) !== 'INPUT|Search videos and chats'; i++) await press(page, 'ArrowUp')
             expect(await focused(page)).toBe('INPUT|Search videos and chats')
             await press(page, 'ArrowUp')
             expect(await focused(page)).toBe('tv-tab|/search')
         })
 
-        test('A notice with buttons never takes the remote, but Up from the bar and Down from the foot reach it, and Back, Down or closing it gives the remote back (HX22)', async ({ page }) => {
+        test('A notice with buttons never takes the remote, but Up from the bar and Down from the foot reach it, and Back, Down or closing it gives the remote back (HX22)', async ({ page, context }) => {
+            await fakeCase(context, 'mid')
             await page.goto('/')
             await expect.poll(() => focused(page)).toContain('card|/video/')
-            await press(page, 'ArrowUp')
+            // The page's Refresh button (WP-40) is the first stop above the cards, the bar the next.
+            await press(page, 'ArrowUp', 2)
             await press(page, 'ArrowRight')
             await press(page, 'Enter')
             await expect.poll(() => focused(page)).toBe('tv-tab|/chats')
@@ -469,6 +736,7 @@ for (const size of [
         })
 
         test('A toast\'s Undo is reached from the bar, stays up while the remote is on it, and OK undoes (HX22)', async ({ page }) => {
+            test.setTimeout(45_000)
             await page.evaluate(
                 () =>
                     new Promise<void>((resolve, reject) => {
@@ -484,12 +752,21 @@ for (const size of [
             await page.goto('/settings')
             await expect.poll(() => focused(page)).not.toBe('')
             const on = () => page.evaluate(() => document.activeElement?.getAttribute('aria-labelledby') ?? '')
-            for (let i = 0; i < 40 && (await on()) !== 'history-label'; i++) await press(page, 'ArrowDown')
+            // Clear history is on the rail's Home and library page (WP-88): open it, then Down walks the pane to the button.
+            await openTvSettingsPage(page, 'home')
+            for (let i = 0; i < 60 && (await on()) !== 'history-label'; i++) await press(page, 'ArrowDown')
             expect(await on()).toBe('history-label')
+            await press(page, 'Enter')
+            // Clear history asks first (HX59): the question opens on Cancel, Right reaches the red button.
+            await expect(page.locator('dialog[open]')).toHaveCount(1)
+            await press(page, 'ArrowRight')
             await press(page, 'Enter')
             await expect(page.locator('.toast button')).toBeVisible()
             // The toast never takes the remote.
             expect(await on()).toBe('history-label')
+            // Back from the pane is the rail (WP-88), Back from the rail the bar.
+            await press(page, 'Backspace')
+            expect(await page.evaluate(() => !!document.activeElement?.closest('.tv-rail'))).toBe(true)
             await press(page, 'Backspace')
             const barItem = await focused(page)
             await press(page, 'ArrowUp')
@@ -629,7 +906,7 @@ for (const size of [
 
         test('Recently added: Right past the last card lands on See all, a card of the row\'s size, and OK opens the page, which reads on', async ({ page, context }) => {
             test.setTimeout(60_000)
-            await fakeCase(context, 'manyrecent')
+            await fakeCase(context, 'manyrecent', 'mid')
             await tv(page)
             await page.goto('/')
             await expect.poll(() => focused(page)).toContain('card|/video/')
@@ -701,6 +978,44 @@ for (const size of [
             const fresh = await box(page, '.qr-actions > .qr-refresh')
             expect(Math.abs(phone.height - fresh.height)).toBeLessThan(1)
             expect(Math.abs(mid(phone) - mid(fresh))).toBeLessThan(1)
+        })
+
+        // WB19: the series page on the TV. A missing episode is a dimmed row the remote stops on (and that wakes up there), an
+        // upcoming one is no control, so Up and Down move over it to the next row that is.
+        test('Series page: the remote walks the held and missing episodes, wakes a dimmed row on focus and passes the ones not aired', async ({ page, context }) => {
+            await fakeCase(context)
+            await tv(page)
+            await mockSplitShow(page, [], readFileSync(new URL('./media/thumb.jpg', import.meta.url)))
+            await page.goto('/chat/-1002')
+            await expect(page.locator('html')).toHaveAttribute('data-form', 'tv')
+            await page.locator('.card', { hasText: 'Harbour Notes' }).first().click()
+            await expect(page.locator('.episode.gap')).toHaveCount(22)
+            await page.locator('.season-chip.on').focus()
+            // Three held episodes (links), then the missing ones (buttons) from the fourth.
+            await press(page, 'ArrowDown', 3)
+            expect(await focused(page)).toMatch(/^episode\|\/watch\//)
+            await press(page, 'ArrowDown')
+            expect(await focused(page)).toBe('episode|Episode 4, not in this chat')
+            // Dimmed at rest, awake on focus: the words are at full strength while the row holds the remote.
+            expect(await page.evaluate(() => getComputedStyle(document.activeElement!.querySelector('.episode-text')!).opacity)).toBe('1')
+            expect(await page.evaluate(() => getComputedStyle(document.querySelector('button.episode.gap:not(:focus) .episode-text')!).opacity)).toBe('0.45')
+            // To the twenty-third (the last aired), one more Down: never onto a row not aired.
+            await press(page, 'ArrowDown', 19)
+            expect(await focused(page)).toBe('episode|Episode 23, not in this chat')
+            await press(page, 'ArrowDown')
+            expect(await page.evaluate(() => !!document.activeElement?.closest('.upcoming'))).toBe(false)
+            await press(page, 'ArrowUp')
+            expect(await focused(page)).toBe('episode|Episode 23, not in this chat')
+            // OK on a missing row asks where to find it, Back closes the card and the remote is back on the row.
+            await press(page, 'Enter')
+            await expect(page.locator('dialog[open]')).toContainText('is not in your chats yet')
+            await press(page, 'Escape')
+            await expect(page.locator('dialog[open]')).toHaveCount(0)
+            expect(await focused(page)).toBe('episode|Episode 23, not in this chat')
+            if (writeShots()) {
+                await page.evaluate(() => document.querySelector('.season-tabs')!.scrollIntoView())
+                await page.screenshot({ path: `${shotsDir('web-gaps/WB19')}/tv-${size.width}.png` })
+            }
         })
     })
 }

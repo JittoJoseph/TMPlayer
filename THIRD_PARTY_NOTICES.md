@@ -6,8 +6,9 @@ later version (GPL-3.0-or-later), with the additional permission for OpenSSL in
 components below. Their copyrights remain with their respective authors, and their licence terms
 continue to apply.
 
-The Android app (phone and TV) and the desktop app (Windows, Linux and macOS) ship different components,
-so each has its own section. Libraries both use are listed once, under "Shared".
+The Android app (phone and TV), the desktop app (Windows, Linux and macOS) and the iPhone and iPad
+app ship different components, so each has its own section. Libraries they share are listed once,
+under "Shared".
 
 ## Android
 
@@ -19,9 +20,13 @@ so each has its own section. Libraries both use are listed once, under "Shared".
 - Exact commit: `2dc77cd2d9352bc308aa26782f9c77a320df510b`
 
 The app's AAR is built from that source by `scripts/build-media3ext.sh`, with TMPlayer's patch
-`scripts/media3ext/tmplayer-decoders.patch` applied: it adds FFmpeg's mpeg4, msmpeg4v2,
-msmpeg4v3, vc1 and mjpeg video decoders to NextLib's `ffmpeg/setup.sh` and maps Media3's MPEG-4
-Part 2, DivX, Microsoft MPEG-4, VC-1 and Motion JPEG formats to them, and adds a light video mode
+`scripts/media3ext/tmplayer-decoders.patch` applied: it adds more of FFmpeg's LGPL decoders to NextLib's `ffmpeg/setup.sh`: video (MPEG-4 Part 2,
+Microsoft MPEG-4, VC-1, Motion JPEG, MPEG-1, WMV1 to WMV3, H.263, Flash video, Theora, DV, Sorenson
+SVQ1 and SVQ3, VP6, RealVideo 1 to 4, Cinepak, ProRes, FFV1, HuffYUV, Ut Video), audio (WMA
+family, MPEG audio layers 1 and 2, Cook, RealAudio, QCELP, GSM, SIPR, G.723.1, Siren, ATRAC3, Speex,
+WavPack, TTA, Monkey's Audio, Nellymoser, and the PCM and ADPCM families) and maps Media3's formats to them.
+FFmpeg stays LGPL v3 with no GPL and nothing non-free: 8 ADPCM decoders and AHX were skipped
+because FFmpeg builds them only with `--enable-gpl`. The patch also adds a light video mode
 to NextLib's JNI and Java glue (dav1d's frame threads, film grain left out and YV12 frames to the
 window, for the formats the app asks it for). The native codec libraries
 are built by that `ffmpeg/setup.sh` from these upstream sources:
@@ -38,9 +43,9 @@ are built by that `ffmpeg/setup.sh` from these upstream sources:
 
 The VP8 and VP9 decoders are FFmpeg's own; libvpx is no longer part of the build.
 
-The corresponding source is one archive, `nextlib-corresponding-source-1.11.1-0.16.0-tm2.tar.gz`,
+The corresponding source is one archive, `nextlib-corresponding-source-1.11.1-0.16.0-tm4.tar.gz`,
 linked as "nextlib source" from the notes of every TMPlayer release that carries this revision of
-the patched build (1.28.x carried the first, `-tm1`, without the light mode). It holds the exact NextLib 1.11.1-0.16.0 source and build scripts, TMPlayer's patch and
+the patched build (1.28.x carried the first, `-tm1`, without the light mode, and 1.28.2 the second, `-tm2`, without the wider decoder set). It holds the exact NextLib 1.11.1-0.16.0 source and build scripts, TMPlayer's patch and
 build script under `tmplayer/`, and the three upstream source archives above;
 `scripts/build-nextlib-source.sh` in this repository rebuilds it from permanent addresses and
 SHA-256 sums. Releases up to 1.27.x shipped NextLib's own AAR from Maven Central; their source is
@@ -48,7 +53,7 @@ SHA-256 sums. Releases up to 1.27.x shipped NextLib's own AAR from Maven Central
 
 ### TDLib with OpenSSL 1.1.1w
 
-tdl-coroutines' Android artifact (see "Shared") bundles TDLib 1.8.67 native libraries
+tdl-coroutines' Android artifact (see "Shared") bundles TDLib 1.8.70 native libraries
 (`libtdjsonjava.so`), which link OpenSSL 1.1.1w statically.
 
 - OpenSSL 1.1.1w: OpenSSL License and the original SSLeay License (dual licence):
@@ -62,11 +67,44 @@ Because the OpenSSL License is not compatible with the GPL, TMPlayer's own code 
 additional permission to be combined with it; see
 [LICENSE-OPENSSL-EXCEPTION.md](LICENSE-OPENSSL-EXCEPTION.md).
 
+### libVLC for Android 3.7.8 (only in a build made with `-PtmVlc=true`; no published build carries it)
+
+An optional second playback engine, off by default since 2026-12-12. It applies only to a build made
+with `-PtmVlc=true` (both release ABIs, armeabi-v7a and arm64-v8a); the F-Droid build never has it.
+No published TMPlayer release, preview or Play build carries libVLC from the next release on, and
+none of the text below applies to them.
+
+- Author: VideoLAN and the VLC authors
+- Artifact: `org.videolan.android:libvlc-all:3.7.8` from Maven Central, unmodified
+  (libVLC 3.0.25, `libvlc.so`, `libvlcjni.so`, `libc++_shared.so` and the Java binding)
+- Licence: the binding and libVLC are LGPL-2.1-or-later. The prebuilt `libvlc.so` links in
+  modules and libraries under GPL-2.0-or-later (among them x264, libdvdnav and libdvdread) and
+  others under LGPL, BSD and MIT terms, so the library as shipped is distributed under
+  GPL-2.0-or-later, which TMPlayer's GPL-3.0-or-later is compatible with.
+- Source: <https://code.videolan.org/videolan/libvlcjni/-/tree/3.7.8> and the VLC 3.0.25 tree it
+  builds, <https://code.videolan.org/videolan/vlc/-/tree/3.0.25>; the contribs' versions are in that
+  tree's `contrib/src/*/rules.mak`.
+
+Relinking (for a build made with the flag): TMPlayer loads libVLC as separate shared libraries by name and calls it only through
+its public Java binding, so a modified libVLC built from the source above can replace the three
+`.so` files in the APK (re-signed with your own key) without any change to TMPlayer. A build
+that carries libVLC links its corresponding source archive from its notes, as for NextLib.
+
+### libmpv on Android (not shipped; only behind `-PtmVlc=true`)
+
+Behind the same `-PtmVlc` flag the Android code has an mpv engine entry, which no build carries: no
+Android build includes libmpv. The prebuilt that was checked, `dev.jdtech.mpv:libmpv:1.1.0` (Maven Central,
+<https://github.com/jarnedemeulemeester/libmpv-android/tree/v1.1.0>, mpv 0.42.0 with FFmpeg built
+`--enable-gpl --enable-version3`, so GPL-3.0-or-later as shipped; arm64 libraries 16 KB aligned,
+about 27 MB), ships FFmpeg under the same library names as NextLib above, so it cannot share an
+APK with it. A build that adds libmpv gets its entry here, with its source link and the same
+relinking note as libVLC, before it ships.
+
 ### Android libraries
 
-- AndroidX Core, Activity, Compose, TV Material, Lifecycle, Media3 1.11.1, Leanback, Fragment and
+- AndroidX Core, Activity, Compose, TV Material, Lifecycle, Media3 1.11.1, Leanback, Fragment, Biometric and
   DataStore: Apache License 2.0: <https://github.com/androidx/androidx>
-- Sentry Android SDK 8.61.0 (crash reports, see the privacy page): MIT:
+- Sentry Android SDK 8.67.0 (crash reports, see the privacy page): MIT:
   <https://github.com/getsentry/sentry-java>
 - AndroidX MediaRouter 1.8.1 (casting to a TV): Apache License 2.0:
   <https://github.com/androidx/androidx>
@@ -74,12 +112,23 @@ additional permission to be combined with it; see
   published on GitHub only: the F-Droid build is made without it and has no Cast button. Google's
   own terms: <https://developers.google.com/terms>, with the Android Software Development Kit
   License for the Play services libraries: <https://developer.android.com/studio/terms>
-- Google Play services Auth API Phone 18.1.0 (SMS User Consent, which offers the sign in code from
+- Google Play services Auth API Phone 18.3.1 (SMS User Consent, which offers the sign in code from
   an SMS after the viewer allows it), in the APKs published on GitHub only, like the Cast
   framework above, and under the same Google terms
+- Google Play In-App Updates 2.1.0 (updates through Play), in the Google Play build only: the
+  GitHub, F-Droid and preview builds are made without it. No build contains the Play Billing Library. Google's terms: the Play Core Software Development Kit
+  Terms of Service <https://developer.android.com/guide/playcore#license> and the Android Software
+  Development Kit License <https://developer.android.com/studio/terms>
 - Android desugared library (`desugar_jdk_libs_nio`) 2.1.5, which brings newer Java APIs to
   Android 6 and 7: GNU General Public License version 2 with the Classpath Exception:
   <https://github.com/google/desugar_jdk_libs>
+
+### In-app APK installer (historical note)
+
+Earlier versions of TMPlayer's Android self-installer (`SelfInstaller.kt` and `SelfInstallRules.kt`,
+for sideloaded GitHub builds) followed design patterns from Morphe. Both files have been rewritten
+from scratch in a clean-room implementation against Android's public `PackageInstaller` SDK APIs,
+and the Google Play build (`-PtmPlay=true`) ships only a disabled stub with no self-installer code.
 
 ## Desktop (Windows, Linux and macOS)
 
@@ -125,7 +174,12 @@ they need:
 | libva | not shipped | 2.20.0 | MIT |
 | libxcb (dri3), libXext, libXfixes, libXpresent, libXrandr, libXrender, libXss | not shipped | Ubuntu 24.04 versions | MIT |
 
-The Windows libraries are MSYS2 UCRT64 packages and the Linux ones Ubuntu 24.04 packages; mpv,
+The Windows libraries are MSYS2 UCRT64 packages and the Linux ones Ubuntu 24.04 packages, except
+that the Linux build runs on glibc 2.35 (Ubuntu 22.04 and newer) and so carries rebuilt TDLib and
+mpv libraries: TDLib, libmpv, libass, libcrypto, libglib-2.0, libharfbuzz, libplacebo, libva and
+mediamp's libmediampv, built from the same sources on Ubuntu 22.04. Their recipes are under
+`natives/` and in `scripts/build-tdlib-linux.sh` and `scripts/build-mpv-linux-2-35.sh`
+(`natives/mpv-linux/README.md` has the corresponding source statement). mpv,
 FFmpeg and dav1d are built from source by mediamp. The corresponding source of every row, with the
 exact package versions, MSYS2's and Ubuntu's patches and mediamp's build scripts, is one archive,
 `mediamp-corresponding-source-0.5.2.tar.gz`, linked as "mediamp source" from every TMPlayer release's
@@ -163,11 +217,11 @@ linked as "mediamp macOS source" from the release notes.
 
 ### TDLib on the desktop
 
-tdl-coroutines' JVM artifact (see "Shared") bundles TDLib 1.8.67 for Windows, Linux and macOS. On Windows
-it ships OpenSSL 3.6.4 (`libcrypto-3-x64.dll`, `libssl-3-x64.dll`, Apache-2.0) and zlib (`z.dll`,
-Zlib) beside it; on Linux OpenSSL 3.0.13 (Apache-2.0) is linked into `libtdjsonjava.so`. On macOS
-it links OpenSSL 3 dynamically, so the macOS build carries `libcrypto.3.dylib` and `libssl.3.dylib`
-(Apache-2.0) in the app's resources: Homebrew's `openssl@3` bottle as installed on the Mac that
+tdl-coroutines' JVM artifact (see "Shared") bundles TDLib 1.8.70 for Windows, Linux and macOS. On Windows
+it ships OpenSSL 3.6.5 (`libcrypto-3-x64.dll`, `libssl-3-x64.dll`, Apache-2.0) and zlib (`z.dll`,
+Zlib) beside it; on Linux `libtdjsonjava.so` links the system's OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`, Apache-2.0) and zlib dynamically, and the bundled mpv runtime carries its own `libcrypto.so.3` (OpenSSL 3.0.13, Apache-2.0). On macOS
+it links OpenSSL 3.1.5 (Apache-2.0) statically, and the macOS build still carries `libcrypto.3.dylib` and `libssl.3.dylib`
+(Apache-2.0) in the app's resources, which tdl-coroutines 15.0.0 linked dynamically: Homebrew's `openssl@3` bottle as installed on the Mac that
 built that release, source at <https://github.com/openssl/openssl> and in Homebrew's formula.
 
 ### Java runtime
@@ -186,11 +240,39 @@ source at <https://github.com/adoptium/jdk21u>.
   licence): <https://github.com/java-native-access/jna>
 - dbus-java 5.2.2 (core and the native unix socket transport): MIT:
   <https://github.com/hypfvieh/dbus-java>
-- FileKit 0.16.0: MIT: <https://github.com/vinceglb/FileKit>
-- AppDirs 1.4.0: Apache License 2.0: <https://github.com/harawata/appdirs>
+- FileKit 0.17.1: MIT: <https://github.com/vinceglb/FileKit>
+- AppDirs 1.5.0: Apache License 2.0: <https://github.com/harawata/appdirs>
 - SLF4J 2.0.20 (no-operation binding): MIT: <https://github.com/qos-ch/slf4j>
-- Sentry Java SDK 8.61.0 (crash reports, off until turned on, see the privacy page): MIT:
+- Sentry Java SDK 8.67.0 (crash reports, off until turned on, see the privacy page): MIT:
   <https://github.com/getsentry/sentry-java>
+
+### In-app trailers on the desktop: JCEF and Chromium
+
+Bundled (the Java side only):
+
+- jcefmaven 146.0.10 (JCEF's loader and installer): Apache License 2.0:
+  <https://github.com/jcefmaven/jcefmaven>
+- JCEF, the Java Chromium Embedded Framework (jcef-api, commit d3de827): BSD-3-Clause:
+  <https://bitbucket.org/chromiumembedded/java-cef>
+- Apache Commons Compress 1.28.0, Commons IO 2.20.0, Commons Codec 1.19.0 and Commons Lang 3.18.0:
+  Apache License 2.0: <https://commons.apache.org/>
+- Gson 2.11.0 and Error Prone annotations 2.27.0: Apache License 2.0: <https://github.com/google/gson>
+
+Downloaded only when the viewer agrees, on their first trailer, from Maven Central
+(`me.friwi:jcef-natives-<system>`, built by <https://github.com/jcefmaven/jcefbuild>) and never
+shipped in an installer: the Chromium Embedded Framework 146.0.10 (BSD-3-Clause,
+<https://bitbucket.org/chromiumembedded/cef>) and Chromium 146.0.7680.179 (BSD-3-Clause, with the
+third-party licences listed in the `LICENSE.txt` and `README.txt` inside the download and at
+<https://source.chromium.org/chromium/chromium/src/+/main:LICENSE>). The trailer itself is
+YouTube's embedded player, loaded from youtube-nocookie.com only after the viewer presses a trailer.
+
+### xwayland-satellite (Linux desktop packages)
+
+The Linux tarball and AppImage carry xwayland-satellite 0.8.3 in `lib/satellite`, which the app starts
+on a fractional screen scale under sway and similar compositors so the window is drawn sharp. It is
+licensed MPL-2.0 (<https://www.mozilla.org/en-US/MPL/2.0/>) and unmodified; its source is at
+<https://github.com/Supreeeme/xwayland-satellite/tree/v0.8.3>, built by `scripts/build-xwayland-satellite-linux.sh`.
+The libxcb libraries beside it are MIT-licensed (X.Org).
 
 ### Fonts on the desktop
 
@@ -203,6 +285,16 @@ Font Name 'Source' (the CJK fonts), and The Noto Project Authors (the others):
 characters of each script; nothing else in them is changed. The full licence text with each
 copyright line travels beside the fonts as `fonts/OFL.txt` inside the app and as `OFL-Noto.txt`
 next to these notices in every desktop package.
+
+### Manrope (headings and text titles)
+
+Every client sets headings and the text title of a video without a logo in Manrope, weights 500 to
+800, cut to Latin, Latin Extended, Cyrillic, Greek and Vietnamese (other scripts use the system's
+face). SIL Open Font License 1.1, Copyright 2018 The Manrope Project Authors:
+<https://github.com/googlefonts/manrope>. The files are Google Fonts' variable Manrope with the
+weight axis fixed at each weight and the glyphs cut down; nothing else changed. The licence text is
+`OFL-Manrope.txt`: `assets/fonts/` in the Android app, `fonts/` inside the desktop app, in the iOS
+bundle's `assets/fonts/`, and the web player's `/licenses.txt`.
 
 ### Fonts for subtitles
 
@@ -230,23 +322,80 @@ or MPL-2.0 (Mediabunny and its coders, whose source ships in each npm package), 
   AAC coders (configured with only those coders, no GPL parts). They are separate files loaded
   only when a video needs them. Source: <https://ffmpeg.org/download.html>; how they are built:
   <https://github.com/Vanilagy/mediabunny/tree/main/packages>.
-- FFmpeg 9.0 (libavformat, libavcodec, libavutil): LGPL-2.1-or-later, in TMPlayer's own libav.js
-  6.10.9.0 build (0BSD-style wrapper, with emfiberthreads 1.3, 0BSD) that reads AVI files:
-  `webapp/public/libav/`, loaded only when an AVI plays, no GPL parts. Built by
-  `webapp/libav/build.sh`; every deploy serves the exact sources at `/libav/sources/`
-  (`webapp/libav/sources.sh`).
+- FFmpeg 9.0 (libavformat, libavcodec, libavutil, libswresample): LGPL-2.1-or-later, in TMPlayer's
+  own two libav.js 6.10.9.0 builds (0BSD-style wrapper, with emfiberthreads 1.3, 0BSD): the engine
+  build reads AVI, FLV, ASF/WMV, RealMedia and MPEG-PS and decodes the pictures and sound the
+  browser cannot, the sound build decodes AAC, MPEG audio, Opus, Vorbis and FLAC where the browser
+  cannot. `webapp/public/libav/`, loaded only when a video needs them, no GPL parts; every module
+  and its licence is in `webapp/licenses/libav-modules.txt`. Built by `webapp/libav/build.sh`;
+  every deploy serves the exact sources at `/libav/sources/` (`webapp/libav/sources.sh`).
 - Kotlin standard library: Apache-2.0, inside the app's rules compiled from `:core`.
+
+## iOS and iPadOS
+
+The iOS and iPadOS port started from TMPlayer for Apple by Pietro Giuseppe D'Amico
+(github.com/Killua99x/TMPlayer-for-apple, GPL-3.0). Its code in `iosApp/`, `ios/`, the `ios*` source
+sets of `core/` and `ui/` and `gradle/ios-*.gradle.kts`, and its changes to the shared code, are
+used under the GPL-3.0 and keep their notices (docs/IOS.md).
+
+The iPhone and iPad app, built from `iosApp/` and `:ios`, is distributed as an unsigned IPA from
+this repository's releases tagged `apple-v*`. Each release page links the source of that version and
+of MPVKit. The components below were read from the resolved packages and the built app
+(2026-11-13, by TMPlayer for Apple).
+
+- MPVKit 1.0.0 (<https://github.com/mpvkit/MPVKit/tree/1.0.0>), its `MPVKit` product only, never
+  `MPVKit-GPL`. It bundles libmpv and FFmpeg built without their GPL parts, and the libraries they
+  need:
+
+| Component | Version | Licence |
+|---|---|---|
+| mpv (libmpv) | 0.41.0 | LGPL-2.1-or-later (mpv's LGPL build) |
+| FFmpeg (libavcodec, libavformat, libavfilter, libavutil, libavdevice, libswresample, libswscale) | libavcodec 62.28.102 | LGPL-3.0-or-later (as built) |
+| libplacebo | 7.360.1 | LGPL-2.1-or-later |
+| GnuTLS | 3.8.11 | LGPL-2.1-or-later |
+| Nettle and Hogweed | as built by MPVKit 1.0.0 | LGPL-3.0-or-later or GPL-2.0-or-later |
+| GMP | as built by MPVKit 1.0.0 | LGPL-3.0-or-later or GPL-2.0-or-later |
+| OpenSSL (libssl, libcrypto) | 3.3.5 | Apache-2.0 |
+| libbluray | as built by MPVKit 1.0.0 | LGPL-2.1-or-later |
+| uchardet | as built by MPVKit 1.0.0 | MPL-1.1, GPL-2.0-or-later or LGPL-2.1-or-later |
+| FriBidi | as built by MPVKit 1.0.0 | LGPL-2.1-or-later |
+| libass | as built by MPVKit 1.0.0 | ISC |
+| FreeType | as built by MPVKit 1.0.0 | FTL or GPL-2.0-or-later, used under the FTL |
+| HarfBuzz | as built by MPVKit 1.0.0 | MIT |
+| libunibreak | as built by MPVKit 1.0.0 | Zlib |
+| Little CMS (lcms2) | as built by MPVKit 1.0.0 | MIT |
+| dav1d | as built by MPVKit 1.0.0 | BSD-2-Clause |
+| uavs3d | as built by MPVKit 1.0.0 | BSD-3-Clause |
+| libdovi (dovi_tool) | as built by MPVKit 1.0.0 | MIT |
+| LuaJIT | 2.1 | MIT |
+| shaderc | as built by MPVKit 1.0.0 | Apache-2.0 |
+| MoltenVK | as built by MPVKit 1.0.0 | Apache-2.0 |
+
+uavs3d: Copyright (c) 2018-2022 Peking University Shenzhen Graduate School, Peng Cheng
+Laboratory, and Guangdong Bohua UHD Innovation Corporation. All rights reserved. Its licence
+terms are at <https://github.com/uavs3/uavs3d/blob/master/LICENSE>.
+
+The LGPL libraries are dynamic frameworks inside the app bundle (its Frameworks folder), so each
+can be replaced by a build of one's own. The source of each is linked from MPVKit's page above, and
+the app's own source, with what it takes to build and sign it, is this repository (docs/IOS.md).
+
+- TDLib on iOS, built into the app through tdl-coroutines (see "Shared"), links OpenSSL 3.1.5
+  (Apache-2.0) and zlib 1.3.0.1 (Zlib).
+- Compose Multiplatform 1.12.2 for iOS, with Skiko and the Skia library it bundles: Apache License
+  2.0 (Compose and Skiko) and BSD-3-Clause (Skia): <https://github.com/JetBrains/compose-multiplatform>
+  and <https://github.com/JetBrains/skiko>.
+- The app icon is TMPlayer's own, made from the Android launcher icon by `iosApp/make-app-icon.py`.
 
 ## Shared
 
-### tdl-coroutines 15.0.0 and TDLib 1.8.67
+### tdl-coroutines 18.0.0 and TDLib 1.8.70
 
 - Author: Georgii Ippolitov and contributors
 - Licence: Apache License 2.0
-- Source: <https://github.com/g000sha256/tdl-coroutines/tree/15.0.0>
-- Exact commit: `1e21103b4204a9dae060b8f203a4fcc1388cdb3d`
-- TDLib 1.8.67: Boost Software License 1.0:
-  <https://github.com/tdlib/td/tree/bc9c263e2bfee06aaab41e82db51a103376030bc>
+- Source: <https://github.com/g000sha256/tdl-coroutines/tree/18.0.0>
+- Exact commit: `f05b53609447a902247201d6929aa2251d4fdadc`
+- TDLib 1.8.70: Boost Software License 1.0:
+  <https://github.com/tdlib/td/tree/23383aef218a3123f02b744bfa91bde21056a814>
 
 The exact tdl-coroutines and TDLib source revisions are linked here for reproducibility. Both are
 under permissive licences. The OpenSSL each platform links is listed in its own section above.
@@ -257,6 +406,7 @@ under permissive licences. The OpenSSL each platform links is listed in its own 
   <https://github.com/JetBrains/kotlin> and <https://github.com/Kotlin/kotlinx.coroutines>
 - ZXing Core 3.5.4: Apache License 2.0: <https://github.com/zxing/zxing/tree/zxing-3.5.4>
 - JetBrains annotations: Apache License 2.0: <https://github.com/JetBrains/java-annotations>
+- Region to calling code table (`DialCodes.kt`, generated by `scripts/dial-codes.py`): data from libphonenumber v8.13.50, Apache License 2.0: <https://github.com/google/libphonenumber/tree/v8.13.50>
 
 The Gradle wrapper scripts are provided under Apache License 2.0. Test-only dependencies are not
 packaged in any build.
@@ -273,14 +423,17 @@ and credited in About.
 - OMDb, the Open Movie Database (<https://www.omdbapi.com>): the IMDb, Rotten Tomatoes and
   Metacritic scores on a detail page, asked by IMDb id with the build's key or the viewer's own.
   OMDb's data is CC BY-NC 4.0 (<https://creativecommons.org/licenses/by-nc/4.0/>); TMPlayer is
-  free and non-commercial.
+  free to use, with optional support for the developer outside the Google Play build.
 - Wikidata (<https://www.wikidata.org>): the Rotten Tomatoes and Metacritic scores on a detail
-  page when OMDb cannot answer, asked by IMDb id on the Wikidata Query Service. Wikidata's data
-  is CC0 1.0 (<https://creativecommons.org/publicdomain/zero/1.0/>).
+  page when OMDb cannot answer, and a title's logo when TMDB and fanart.tv have none, asked by
+  IMDb id on the Wikidata Query Service. Wikidata's data is CC0 1.0
+  (<https://creativecommons.org/publicdomain/zero/1.0/>).
+- fanart.tv (<https://fanart.tv>): community title logos when TMDB has none, asked by TMDB or
+  TheTVDB id through TMPlayer's web helper with the project's key.
 
 ## Visual assets
 
-- Poppins fonts: SIL Open Font License 1.1. The full text is in `site/public/fonts/OFL-Poppins.txt`.
+- Google Sans Flex (the site, 2026-12-10) and Poppins (the social cards) fonts: SIL Open Font License 1.1. The full texts are in `site/public/fonts/OFL-GoogleSansFlex.txt` and `site/public/fonts/OFL-Poppins.txt`.
 - The player mark was adapted and recoloured from a player icon on SVG Repo
   (<https://www.svgrepo.com>), used under the licence that icon is published with there. SVG Repo
   is credited in the website footer and the README.
@@ -312,6 +465,14 @@ and credited in About.
   Tavizon, Athanasios Papazacharias and Jason Mavrommatis. Each photo's page and photographer are
   listed in `docs/promo-art/CREDITS.md`.
 
+- The demo mode's three sample videos (Google Play build only), 60 second re-encoded excerpts, are
+  from the Blender Foundation's open videos, CC BY 3.0
+  (<https://creativecommons.org/licenses/by/3.0/>): Big Buck Bunny, (c) 2008 Blender Foundation,
+  peach.blender.org; Sintel, (c) Blender Foundation, durian.blender.org; Tears of Steel, (CC)
+  Blender Foundation, mango.blender.org. The credit line is shown on each video's page and in the
+  player. The Sintel and Tears of Steel backdrops (`demo_clip_*_backdrop.webp`) are stills from those
+  videos, scaled down, under the same licence.
+
 ## Licence texts
 
 - GPL-3.0: <https://www.gnu.org/licenses/gpl-3.0.html> (also the `LICENSE` file)
@@ -326,6 +487,7 @@ and credited in About.
   <https://opensource.org/license/bsd-3-clause>
 - ISC: <https://opensource.org/license/isc-license-txt>
 - Zlib: <https://opensource.org/license/zlib>
+- MPL-1.1: <https://www.mozilla.org/en-US/MPL/1.1/>
 - FreeType Project License: <https://gitlab.freedesktop.org/freetype/freetype/-/blob/master/docs/FTL.TXT>
 - libpng: <http://www.libpng.org/pub/png/src/libpng-LICENSE.txt>
 - OpenSSL 1.1.1 (OpenSSL and SSLeay): <https://www.openssl.org/source/license-openssl-ssleay.txt>

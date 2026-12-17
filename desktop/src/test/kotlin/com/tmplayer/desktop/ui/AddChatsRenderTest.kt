@@ -7,7 +7,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performClick
@@ -29,6 +33,7 @@ import com.tmplayer.ui.theme.TmSchemes
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.EncodedImageFormat
 import org.jetbrains.skia.Image
+import com.tmplayer.desktop.assumeShots
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -37,7 +42,7 @@ import java.io.File
 
 /**
  * The Add chats picker (HX27) over a long account, in both themes: each frame has something on it
- * besides the ground, and only the rows on screen were counted. With TMPLAYER_SHOTS=<dir> the
+ * besides the ground, and no row shows a video count. With TMPLAYER_SHOTS=<dir> the
  * frames are written there.
  */
 @OptIn(ExperimentalTestApi::class)
@@ -48,6 +53,41 @@ class AddChatsRenderTest {
      * until a chat is ticked, and Back (Esc) calls the leave action instead of closing or asking
      * to discard.
      */
+    /** Nothing recommended and nothing ticked in the required choice: a way out, not a dead end (ON-4). */
+    @Test
+    fun `required mode with nothing recommended offers Continue without choosing`() = runComposeUiTest {
+        val model = AddChatsViewModel(write = {})
+        val back = BackStack()
+        var went = 0
+        setContent {
+            CompositionLocalProvider(LocalBackStack provides back) {
+                TmMaterialTheme(dark = true) {
+                    Box(Modifier.size(1280.dp, 900.dp)) {
+                        AddChatsScreen(
+                            chats = CHATS,
+                            listComplete = true,
+                            starred = emptySet(),
+                            model = model,
+                            onClose = {},
+                            required = true,
+                            onContinue = { went++ },
+                        )
+                    }
+                }
+            }
+        }
+        waitForIdle()
+        // Saved Messages is ticked for a fresh start (HX86): Done works and nothing else is offered
+        // until the viewer unticks it.
+        onNode(hasText("Choose at least one chat")).assertDoesNotExist()
+        onNode(hasText("Continue without choosing") and hasClickAction()).assertDoesNotExist()
+        onNode(hasText("Saved Messages") and hasClickAction()).performClick()
+        waitForIdle()
+        onNode(hasText("Choose at least one chat")).assertExists()
+        onNode(hasText("Continue without choosing") and hasClickAction()).performClick()
+        assertEquals(1, went)
+    }
+
     @Test
     fun `required mode has no Back, needs a tick and does not close on Back`() = runComposeUiTest {
         val model = AddChatsViewModel(write = {})
@@ -72,9 +112,13 @@ class AddChatsRenderTest {
             }
         }
         waitForIdle()
-        onNode(hasText("Choose chats to watch")).assertExists()
+        onNode(hasText("Which chats have your videos?")).assertExists()
         onNode(hasText("Back") and hasClickAction()).assertDoesNotExist()
-        // Nothing ticked: Done says what is missing and cannot be pressed.
+        // Saved Messages is ticked for a fresh start (HX86): Done works. Untick it and Done says what
+        // is missing and cannot be pressed.
+        onNode(hasText("Done") and hasClickAction()).assertExists()
+        onNode(hasText("Saved Messages") and hasClickAction()).performClick()
+        waitForIdle()
         onNode(hasText("Choose at least one chat")).assertExists()
         onNode(hasText("Choose at least one chat") and hasClickAction()).assertDoesNotExist()
         onNode(hasText("Done") and hasClickAction()).assertDoesNotExist()
@@ -91,6 +135,107 @@ class AddChatsRenderTest {
         // A tick makes Done pressable.
         onNode(hasText("Done") and hasClickAction()).assertExists()
         model.stop()
+    }
+
+    /**
+     * Telegram's folders are filter chips right after All (HX29): a click narrows the list to the
+     * folder's chats, "Add these" takes that folder only, a large one asks first, and a folder
+     * that could not be read says so with Try again.
+     */
+    @Test
+    fun `folder chips narrow the list and Add these takes that folder only`() = runComposeUiTest {
+        val model = AddChatsViewModel(write = {})
+        val inFolders = withFolders()
+        setContent {
+            TmMaterialTheme(dark = true) {
+                Box(Modifier.size(1280.dp, 900.dp)) {
+                    AddChatsScreen(chats = inFolders, listComplete = true, starred = emptySet(), model = model, onClose = {}, folders = FOLDERS)
+                }
+            }
+        }
+        waitForIdle()
+        onNode(hasText("Films") and hasClickAction()).assertExists()
+        onNode(hasText("Family") and hasClickAction()).assertExists()
+        // Telegram's own Channels folder is the Channels chip already: one of them, not two.
+        onAllNodes(hasText("Channels") and hasClickAction()).assertCountEquals(1)
+        onNode(hasText("Films") and hasClickAction()).performClick()
+        waitForIdle()
+        assertEquals(7, model.state.value.folder)
+        onNode(hasText("Harbour Notes") and hasClickAction()).assertExists()
+        onNode(hasText("Lantern Club") and hasClickAction()).assertDoesNotExist()
+        onNode(hasText("Add these 3 chats") and hasClickAction()).performClick()
+        waitForIdle()
+        assertEquals(setOf(200L, 201L, 203L, 204L), model.state.value.ticked)
+        onNode(hasText("Family") and hasClickAction()).performClick()
+        waitForIdle()
+        // Mira is in both folders and ticked already: she is not asked twice, and Films' other chats stay.
+        onNode(hasText("Add these 81 chats") and hasClickAction()).assertExists()
+        onNode(hasText("All") and hasClickAction()).performClick()
+        waitForIdle()
+        assertEquals(null, model.state.value.folder)
+        assertEquals(setOf(200L, 201L, 203L, 204L), model.state.value.ticked)
+        model.stop()
+    }
+
+    @Test
+    fun `a large folder asks before it is ticked`() = runComposeUiTest {
+        val model = AddChatsViewModel(write = {})
+        setContent {
+            TmMaterialTheme(dark = true) {
+                Box(Modifier.size(1280.dp, 900.dp)) {
+                    AddChatsScreen(chats = withFolders(), listComplete = true, starred = emptySet(), model = model, onClose = {}, folders = FOLDERS)
+                }
+            }
+        }
+        waitForIdle()
+        onNode(hasText("Family") and hasClickAction()).performClick()
+        waitForIdle()
+        onNode(hasText("Add these 81 chats") and hasClickAction()).performClick()
+        waitForIdle()
+        onNode(hasText("Select 81 chats?")).assertExists()
+        assertEquals("only Saved Messages is ticked before the answer", setOf(200L), model.state.value.ticked)
+        onNode(hasText("Select") and hasClickAction()).performClick()
+        waitForIdle()
+        assertEquals(82, model.state.value.ticked.size)
+        model.stop()
+    }
+
+    @Test
+    fun `a folder that could not be read is not empty, and Try again reads it again`() = runComposeUiTest {
+        val model = AddChatsViewModel(write = {})
+        var retried = 0
+        setContent {
+            TmMaterialTheme(dark = true) {
+                Box(Modifier.size(1280.dp, 900.dp)) {
+                    AddChatsScreen(
+                        chats = CHATS, listComplete = true, starred = emptySet(), model = model, onClose = {},
+                        folders = FOLDERS,
+                        folderStatus = com.tmplayer.ui.browse.FolderStatus(failed = setOf(7)),
+                        onRetryFolders = { retried++ },
+                    )
+                }
+            }
+        }
+        waitForIdle()
+        onNode(hasText("Films") and hasClickAction()).performClick()
+        waitForIdle()
+        onNode(hasText("This folder could not be read from Telegram. It is not empty.")).assertExists()
+        onNode(hasText("Try again") and hasClickAction()).performClick()
+        assertEquals(1, retried)
+        model.stop()
+    }
+
+    @Test
+    fun `the folder chips are drawn in both themes`() {
+        assumeShots()
+        for (dark in listOf(true, false)) {
+            val model = AddChatsViewModel()
+            model.folder(7)
+            shot("add-chats-folder-${theme(dark)}", 1366, 900, dark, model) {
+                AddChatsScreen(chats = withFolders(), listComplete = true, starred = emptySet(), model = model, onClose = {}, folders = FOLDERS)
+            }
+            model.stop()
+        }
     }
 
     /** A save that fails says so with Try again rather than sitting on the press for ever. */
@@ -134,7 +279,7 @@ class AddChatsRenderTest {
     }
 
     @Test
-    fun `the picker draws the bands and counts only what is on screen`() {
+    fun `the picker draws the bands and counts the head of the list`() {
         for (dark in listOf(true, false)) {
             val model = AddChatsViewModel(counts = Counts)
             shot("add-chats-${theme(dark)}", 1366, 900, dark, model) {
@@ -142,9 +287,29 @@ class AddChatsRenderTest {
             }
             val counted = model.state.value.counted
             assertTrue("the first row was counted", counted.containsKey(CHATS.first().id))
-            assertFalse("a row far below the window was not counted", counted.containsKey(CHATS.last().id))
             model.stop()
         }
+    }
+
+    /** T5: no row says how many videos a chat holds, and a Recommended row says why it is there in words. */
+    @Test
+    fun `rows show no video count and a recommended row says why`() = runComposeUiTest {
+        val model = AddChatsViewModel(counts = Counts, countsRest = false)
+        setContent {
+            TmMaterialTheme(dark = true) {
+                Box(Modifier.size(1280.dp, 900.dp)) {
+                    AddChatsScreen(chats = CHATS, listComplete = true, starred = emptySet(), model = model, onClose = {})
+                }
+            }
+        }
+        waitUntil(timeoutMillis = 10_000) { model.state.value.recommended.isNotEmpty() }
+        waitForIdle()
+        assertTrue(model.state.value.counted.isNotEmpty())
+        onAllNodes(hasText("Has many videos")).assertCountEquals(model.state.value.recommended.size)
+        onAllNodes(hasText("About ", substring = true)).assertCountEquals(0)
+        onAllNodes(hasText("1,000+", substring = true)).assertCountEquals(0)
+        onAllNodes(hasText("Could not count", substring = true)).assertCountEquals(0)
+        model.stop()
     }
 
     @Test
@@ -201,7 +366,73 @@ class AddChatsRenderTest {
 
     private fun theme(dark: Boolean) = if (dark) "dark" else "light"
 
+    /** Films holds three chats, Family eighty one (Mira is in both), and the rest are in none. */
+    private fun withFolders(): List<ChatSummary> = CHATS.map { chat ->
+        when (chat.id) {
+            201L, 203L -> chat.copy(folderIds = listOf(7))
+            204L -> chat.copy(folderIds = listOf(7, 8))
+            else -> if (chat.id in 2_001L..2_080L) chat.copy(folderIds = listOf(8)) else chat
+        }
+    }
+
+    /**
+     * The All chats switch on the desktop (HX86): a clickable row above the search that reads On or
+     * Off, the folder chips are greyed with the line "All chats is on" while it is on, a tick and
+     * Select all change nothing, Done works with nothing ticked, and off brings the ticks back.
+     */
+    @Test
+    fun `the All chats switch greys the folders and the ticks while on and gives them back off`() = runComposeUiTest {
+        val written = mutableListOf<com.tmplayer.data.AddedChoice>()
+        val model = AddChatsViewModel(write = {}, writeChoice = { written += it })
+        setContent {
+            TmMaterialTheme(dark = true) {
+                Box(Modifier.size(1280.dp, 900.dp)) {
+                    AddChatsScreen(chats = withFolders(), listComplete = true, starred = emptySet(), model = model, onClose = {}, folders = FOLDERS)
+                }
+            }
+        }
+        waitForIdle()
+        val switch = androidx.compose.ui.test.SemanticsMatcher("the All chats switch") { node ->
+            node.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.Text).orEmpty().any { it.text == "All chats" } &&
+                node.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.StateDescription) != null
+        }
+        onNode(switch).assertExists()
+        assertEquals("Off", onNode(switch).fetchSemanticsNode().config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.StateDescription))
+        onNode(hasText("Harbour Notes") and hasClickAction()).performClick()
+        waitForIdle()
+        assertEquals(setOf(200L, 201L), model.state.value.ticked)
+        onNode(switch).performClick()
+        waitForIdle()
+        assertEquals("On", onNode(switch).fetchSemanticsNode().config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.StateDescription))
+        // In the switch and in the foot: the line the greyed controls point at.
+        assertTrue(onAllNodes(hasText("All chats is on")).fetchSemanticsNodes().isNotEmpty())
+        // The folder chips take no press while it is on, and a tick or Select all changes nothing.
+        onNode(hasText("Films")).assertExists()
+        onNode(hasText("Films") and hasClickAction()).assertIsNotEnabled()
+        onNode(hasText("Mira") and hasClickAction()).assertDoesNotExist()
+        model.toggle(204L)
+        model.selectAll(setOf(205L, 206L))
+        assertEquals(setOf(200L, 201L), model.state.value.ticked)
+        onNode(switch).performClick()
+        waitForIdle()
+        assertEquals("the kept ticks are back", setOf(200L, 201L), model.state.value.ticked)
+        onNode(hasText("Films") and hasClickAction()).assertIsEnabled()
+        onNode(switch).performClick()
+        waitForIdle()
+        onNode(hasText("Done") and hasClickAction()).performClick()
+        waitUntil(timeoutMillis = 3_000) { written.isNotEmpty() }
+        assertEquals(com.tmplayer.data.AddedMode.All, written.single().mode)
+        assertEquals(listOf(200L, 201L), written.single().chats.map { it.id })
+        model.stop()
+    }
+
     private companion object {
+        val FOLDERS = listOf(
+            com.tmplayer.data.ChatFolderSummary(7, "Films", icon = "Custom"),
+            com.tmplayer.data.ChatFolderSummary(8, "Family", icon = "Custom"),
+            com.tmplayer.data.ChatFolderSummary(9, "Channels", icon = "Channels"),
+        )
+
         fun chat(id: Long, title: String, kind: ChatKind = ChatKind.Channel, archived: Boolean = false) =
             ChatSummary(id, title, miniThumbnail = null, photoFileId = 0, kind = kind, isArchived = archived)
 

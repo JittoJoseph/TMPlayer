@@ -7,9 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +31,7 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.tmplayer.ui.components.scrimDismiss
 import com.tmplayer.ui.components.LocalBottomChrome
 import com.tmplayer.ui.components.rememberLessMotion
 import com.tmplayer.ui.theme.FloatingTone
@@ -81,7 +81,7 @@ fun ModalPageHost(state: ShellState, content: @Composable () -> Unit) {
     // Focus back on the page the panel was opened from, once it has gone.
     var wasOpen by remember { mutableStateOf(false) }
     LaunchedEffect(open) {
-        if (wasOpen && !open && state.openChat == null && state.nowPlaying == null) {
+        if (wasOpen && !open && state.openChat == null && !state.playerUp) {
             androidx.compose.runtime.withFrameNanos { }
             state.focusPage()
         }
@@ -101,7 +101,7 @@ fun ModalPageHost(state: ShellState, content: @Composable () -> Unit) {
                 Modifier
                     .fillMaxSize()
                     .background(FloatingTone.scrim)
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { state.closeModal() },
+                    .scrimDismiss { state.closeModal() },
             )
             Surface(
                 shape = if (size.full) RoundedCornerShape(0.dp) else RoundedCornerShape(24.dp),
@@ -113,12 +113,21 @@ fun ModalPageHost(state: ShellState, content: @Composable () -> Unit) {
                     .height(size.height)
                     .focusRequester(entry)
                     // Tab and the arrows stay in the panel; a video on top takes the keys, so then focus may leave.
-                    .focusProperties { onExit = { if (state.nowPlaying == null) cancelFocusChange() } }
+                    .focusProperties { onExit = { if (!state.playerUp) cancelFocusChange() } }
                     .focusGroup(),
             ) {
                 // The pages clear the floating bar by this; the panel has no bar under it.
                 // The window's buttons would minimize, maximize or quit the app from inside a panel: it gets a close of its own.
                 val outer = LocalWindowChrome.current
+                // A panel that fills the window carries its own close in its header, so the window's three buttons (drawn on
+                // their own where the page under has no header) would stand beside it as a second, overlapping set. A
+                // centred card leaves the window's corner free, so they stay there.
+                if (size.full && outer != null) {
+                    DisposableEffect(outer) {
+                        outer.headers++
+                        onDispose { outer.headers-- }
+                    }
+                }
                 val panelChrome = remember(outer, state) {
                     outer?.let { WindowChrome(it.mode, null, null, {}, { state.closeModal() }, { false }, closeOnly = true) }
                 }
@@ -126,7 +135,7 @@ fun ModalPageHost(state: ShellState, content: @Composable () -> Unit) {
             }
             LaunchedEffect(Unit) {
                 androidx.compose.runtime.withFrameNanos { }
-                runCatching { entry.requestFocus(FocusDirection.Enter) }
+                val _ = runCatching { entry.requestFocus(FocusDirection.Enter) }
             }
         }
     }

@@ -4,6 +4,8 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -11,8 +13,8 @@ import java.nio.file.Files
 
 /**
  * The Buy Me a Coffee window and its notification: real use first (five finished videos, or three
- * days with one), never the first day, then one window every 14 days at most; a notification at
- * most every 30 days and never within a week of a window; "Don't show again" and the old
+ * days with one), never the first day, then one ask every 7 days at most, for every place alike; the
+ * notification is one ask under that clock; "Don't show again" and the old
  * "I already support" for good, the old ladder's last promise kept, counters that never count a
  * re-open within the hour twice, and the one switch that silences it all.
  */
@@ -27,12 +29,16 @@ class SupportReminderTest {
 
     @Before
     fun fresh() {
+        ChatGate.set(null)
+        Accounts.resetForTest(AccountBook(AccountStore(java.io.File(Files.createTempDirectory("gate").toFile(), Accounts.FILE_NAME))))
         SupportReminder.resetSession()
     }
 
     @After
     fun reset() {
-        SupportReminder.enabled = true
+        SupportReminder.asking = true
+        SupportReminder.links = true
+        SupportReminder.notify = true
         SupportReminder.forcedRung = 0
         SupportReminder.resetSession()
     }
@@ -58,6 +64,23 @@ class SupportReminderTest {
     )
 
     @Test
+    @Suppress("DEPRECATION")
+    fun `an intent naming the window opens it only where the notification may exist and no lock is on`() {
+        // Audit L1: MainActivity is exported, so any app can send the extra.
+        assertTrue(SupportReminder.mayOpenFromIntent())
+        // The Play build turns all three off (App reads BuildConfig.SUPPORT_ENABLED).
+        SupportReminder.enabled = false
+        assertFalse(SupportReminder.mayOpenFromIntent())
+        SupportReminder.enabled = true
+        // Each gate alone is enough to say no.
+        assertFalse(SupportReminder.mayOpenFromIntent(links = false))
+        assertFalse(SupportReminder.mayOpenFromIntent(notify = false))
+        assertFalse(SupportReminder.mayOpenFromIntent(asking = false))
+        assertFalse(SupportReminder.mayOpenFromIntent(SponsorGates(kidsLock = true)))
+        assertFalse(SupportReminder.mayOpenFromIntent(SponsorGates(pinProfile = true)))
+    }
+
+    @Test
     fun `the first window waits for five finished videos or three days of use`() {
         // Five videos on the second day: real use.
         assertTrue(SupportReminder.due(counters(days = 1, watches = 5), start))
@@ -80,12 +103,12 @@ class SupportReminderTest {
     }
 
     @Test
-    fun `later windows wait fourteen days each, for as long as it takes`() {
+    fun `later windows wait seven days each, for as long as it takes`() {
         val shownAt = start
         val after = counters(days = 60, snoozedUntil = SupportReminder.snoozedUntil(shownAt), askedAt = shownAt)
-        assertEquals(shownAt + 14 * day, after.snoozedUntil)
-        assertFalse(SupportReminder.due(after, shownAt + 14 * day - 1))
-        assertTrue(SupportReminder.due(after, shownAt + 14 * day))
+        assertEquals(shownAt + 7 * day, after.snoozedUntil)
+        assertFalse(SupportReminder.due(after, shownAt + 7 * day - 1))
+        assertTrue(SupportReminder.due(after, shownAt + 7 * day))
     }
 
     @Test
@@ -96,18 +119,37 @@ class SupportReminderTest {
         assertFalse(SupportReminder.due(counters(days = 900, asked = 3), start + 900 * day))
         // One or two cards of the ladder seen: the window takes over.
         assertTrue(SupportReminder.due(counters(days = 900, asked = 2), start + 900 * day))
-        assertFalse(SupportReminder.nudgeDue(counters(days = 400, never = true), start, switchOn = true))
-        assertFalse(SupportReminder.nudgeDue(counters(days = 400, asked = 3), start, switchOn = true))
+        assertFalse(SupportReminder.nudgeDue(counters(days = 400, never = true), start, switchOn = true, localHour = 12))
+        assertFalse(SupportReminder.nudgeDue(counters(days = 400, asked = 3), start, switchOn = true, localHour = 12))
     }
 
     @Test
-    fun `the switch turns it off, even when forced`() {
+    fun `the asking gate turns the window off, even when forced`() {
         SupportReminder.forcedRung = 2
         assertTrue(SupportReminder.due(SupportReminder.Counters(), start))
-        SupportReminder.enabled = false
+        SupportReminder.asking = false
         assertFalse(SupportReminder.due(SupportReminder.Counters(), start))
         assertFalse(SupportReminder.due(counters(days = 100, watches = 100), start))
-        assertFalse(SupportReminder.nudgeDue(counters(days = 100, watches = 100), start, switchOn = true))
+        assertFalse(SupportReminder.nudgeDue(counters(days = 100, watches = 100), start, switchOn = true, localHour = 12))
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun `the old single switch still turns all three gates together`() {
+        assertTrue(SupportReminder.enabled)
+        SupportReminder.enabled = false
+        assertFalse(SupportReminder.asking)
+        assertFalse(SupportReminder.links)
+        assertFalse(SupportReminder.notify)
+        assertFalse(SupportReminder.due(counters(), start))
+        SupportReminder.enabled = true
+        assertTrue(SupportReminder.asking && SupportReminder.links && SupportReminder.notify)
+        // The Play build: asking on, links and notification off. The window still asks, the notification not.
+        SupportReminder.links = false
+        SupportReminder.notify = false
+        assertFalse(SupportReminder.enabled)
+        assertTrue(SupportReminder.due(counters(), start))
+        assertFalse(SupportReminder.nudgeDue(counters(), start, switchOn = true, localHour = 12))
     }
 
     @Test
@@ -117,17 +159,20 @@ class SupportReminderTest {
     }
 
     @Test
-    fun `the notification waits for real use, thirty days between, a week after a window`() {
-        assertFalse(SupportReminder.nudgeDue(counters(days = 2, watches = 0), start, switchOn = true))
-        assertTrue(SupportReminder.nudgeDue(counters(), start, switchOn = true))
+    fun `the notification waits for real use, the shared clock and the daytime`() {
+        assertFalse(SupportReminder.nudgeDue(counters(days = 2, watches = 0), start, switchOn = true, localHour = 12))
+        assertTrue(SupportReminder.nudgeDue(counters(), start, switchOn = true, localHour = 12))
         // The Sponsor reminders switch off.
-        assertFalse(SupportReminder.nudgeDue(counters(), start, switchOn = false))
-        // Thirty days after the last one, not a moment sooner.
-        assertFalse(SupportReminder.nudgeDue(counters(nudgedAt = start - 30 * day + 1), start, switchOn = true))
-        assertTrue(SupportReminder.nudgeDue(counters(nudgedAt = start - 30 * day), start, switchOn = true))
-        // Not hard on the heels of the window.
-        assertFalse(SupportReminder.nudgeDue(counters(askedAt = start - 6 * day), start, switchOn = true))
-        assertTrue(SupportReminder.nudgeDue(counters(askedAt = start - 7 * day), start, switchOn = true))
+        assertFalse(SupportReminder.nudgeDue(counters(), start, switchOn = false, localHour = 12))
+        // One ask under the same clock: not before the snooze ends, whichever place started it.
+        val shown = counters(snoozedUntil = start + 7 * day, askedAt = start)
+        assertFalse(SupportReminder.nudgeDue(shown, start + 7 * day - 1, switchOn = true, localHour = 12))
+        assertTrue(SupportReminder.nudgeDue(shown, start + 7 * day, switchOn = true, localHour = 12))
+        // Quiet hours, 22:00 to 08:00 local.
+        assertFalse(SupportReminder.nudgeDue(counters(), start, switchOn = true, localHour = 22))
+        assertFalse(SupportReminder.nudgeDue(counters(), start, switchOn = true, localHour = 3))
+        assertTrue(SupportReminder.nudgeDue(counters(), start, switchOn = true, localHour = 8))
+        assertTrue(SupportReminder.nudgeDue(counters(), start, switchOn = true, localHour = 21))
     }
 
     @Test
@@ -137,35 +182,38 @@ class SupportReminderTest {
         // The first day: four finished videos, nothing yet.
         repeat(4) { settings.noteSupportCompleted("1_$it", start + it * 2 * hour) }
         assertFalse(SupportReminder.claim(settings, start + 20 * hour))
-        // The fifth on day 2: the window. Shown means asked, and the next waits 14 days.
+        // The fifth on day 2: the window. Shown means asked, and the next waits 7 days.
         settings.noteSupportCompleted("1_9", start + day + hour)
         val first = start + day + 2 * hour
         assertTrue(SupportReminder.claim(settings, first))
         val after = settings.supportCountersNow()
         assertEquals(1, after.windows)
         assertEquals(first, after.askedAt)
-        assertEquals(first + 14 * day, after.snoozedUntil)
+        assertEquals(first + 7 * day, after.snoozedUntil)
         // Not again in the same run of the app, whatever the day.
         assertFalse(SupportReminder.claim(settings, first + 60 * day))
 
-        // A new run inside the gap: no. Fourteen days on: the second window.
+        // A new run inside the gap: no. Seven days on: the second window.
         SupportReminder.resetSession()
-        assertFalse(SupportReminder.claim(settings, first + 14 * day - 1))
-        assertTrue(SupportReminder.claim(settings, first + 14 * day))
+        assertFalse(SupportReminder.claim(settings, first + 7 * day - 1))
+        assertTrue(SupportReminder.claim(settings, first + 7 * day))
         assertEquals(2, settings.supportCountersNow().windows)
 
-        // The notification: not within a week of that window, then once, then not for 30 days.
-        val second = first + 14 * day
-        assertFalse(SupportReminder.claimNudge(settings, second + 6 * day))
-        assertTrue(SupportReminder.claimNudge(settings, second + 7 * day))
-        assertFalse(SupportReminder.claimNudge(settings, second + 7 * day + 29 * day))
-        assertTrue(SupportReminder.claimNudge(settings, second + 7 * day + 30 * day))
+        // The notification is one ask under the same clock: not within a week of that window,
+        // and after it the next ask waits a week again, whichever place it is.
+        val second = first + 7 * day
+        assertFalse(SupportReminder.claimNudge(settings, second + 6 * day, localHour = 12))
+        assertFalse(SupportReminder.claimNudge(settings, second + 7 * day, localHour = 23))
+        assertTrue(SupportReminder.claimNudge(settings, second + 7 * day, localHour = 12))
+        SupportReminder.resetSession()
+        assertFalse(SupportReminder.claim(settings, second + 14 * day - 1))
+        assertTrue(SupportReminder.claim(settings, second + 14 * day))
 
         // Don't show again: nothing more of either, ever.
         settings.markSupportNever()
         SupportReminder.resetSession()
         assertFalse(SupportReminder.claim(settings, second + 2000 * day))
-        assertFalse(SupportReminder.claimNudge(settings, second + 2000 * day))
+        assertFalse(SupportReminder.claimNudge(settings, second + 2000 * day, localHour = 12))
     }
 
     @Test
@@ -177,7 +225,7 @@ class SupportReminderTest {
         settings.setSponsorReminders(false)
         settings.clearEverything()
         assertFalse(settings.sponsorRemindersNow())
-        assertFalse(SupportReminder.claimNudge(settings, start + 400 * day))
+        assertFalse(SupportReminder.claimNudge(settings, start + 400 * day, localHour = 12))
     }
 
     @Test
@@ -296,5 +344,45 @@ class SupportReminderTest {
         assertFalse(SupportReminder.takeMoment(System.currentTimeMillis()))
         watched.markWatched(record)
         assertTrue(SupportReminder.takeMoment(System.currentTimeMillis()))
+    }
+
+    /** A profile whose reminder would otherwise be due. */
+    private suspend fun dueStore(): SettingsStore {
+        val store = SettingsStore(SettingsStore.openDataStore(Files.createTempDirectory("tm-gates").resolve(SettingsStore.FILE_NAME).toFile()))
+        store.noteSupportFirstSeen(start - 20 * day)
+        repeat(9) { store.noteSupportCompleted("g$it", start - (9 - it) * 2 * day) }
+        return store
+    }
+
+    @Test
+    fun `a kids profile, a PIN profile and an unread lock get no reminder`() = runBlocking {
+        ChatGate.set(setOf(1L))
+        assertNull("kids lock", SupportReminder.claimNudgeRung(dueStore(), start, localHour = 12))
+
+        ChatGate.set(null)
+        val own = AccountBook(AccountStore(java.io.File(Files.createTempDirectory("pin").toFile(), Accounts.FILE_NAME)))
+        Accounts.resetForTest(own)
+        own.update { it.replace(ProfilePin.set(it.active!!, "1234")!!) }
+        assertNull("PIN profile", SupportReminder.claimNudgeRung(dueStore(), start, localHour = 12))
+
+        Accounts.resetForTest(AccountBook(AccountStore(java.io.File(Files.createTempDirectory("plain").toFile(), Accounts.FILE_NAME))))
+        ChatGate.unreadForTest()
+        assertNull("lock not read yet", SupportReminder.claimNudgeRung(dueStore(), start, localHour = 12))
+
+        ChatGate.set(null)
+        assertNotNull("an ordinary profile still gets it", SupportReminder.claimNudgeRung(dueStore(), start, localHour = 12))
+    }
+
+    @Test
+    fun `a notification link opens only for an ordinary read profile`() = runBlocking {
+        assertTrue(SupportReminder.mayLinkOut())
+        ChatGate.set(setOf(1L))
+        assertFalse("kids lock", SupportReminder.mayLinkOut())
+        ChatGate.set(null)
+        ChatGate.unreadForTest()
+        assertFalse("lock not read yet", SupportReminder.mayLinkOut())
+        ChatGate.set(null)
+        SupportReminder.asking = false
+        assertFalse("asking off", SupportReminder.mayLinkOut())
     }
 }

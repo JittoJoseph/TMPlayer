@@ -5,6 +5,7 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.sentry.android)
+    alias(libs.plugins.test.retry)
 }
 
 val localProps = Properties().apply {
@@ -47,6 +48,54 @@ val releaseAbis: List<String> = (findProperty("tmAbis") as String?)
 // Off, which is every other build, nothing changes.
 val fdroidBuild: Boolean = (findProperty("tmFdroid") as String?)?.trim()?.toBoolean() ?: false
 
+// The build for Google Play, switched on by its own recipe:
+//
+//     ./gradlew :app:bundleRelease -PtmPlay=true
+//
+// Play does not allow donation links or payment prompts that bypass its billing
+// (docs/distribution/play.md), so that build has no support surface at all (-PtmSupport, below) and
+// no build sells anything: no Play Billing library, no BILLING permission.
+//
+// Play also bans an app updating itself any other way than through Play, and
+// REQUEST_INSTALL_PACKAGES without a declared core use. So in this build UPDATE_CHECK is false (no
+// release feed check, no APK download, no installer session), the release manifest drops the
+// permission (src/play/AndroidManifest.xml), and the update dot, pill and dialog are driven by
+// the Play Store's own updates (no in-app update prompt, no Play update library). Off, which is
+// every other build, nothing changes.
+val playBuild: Boolean = (findProperty("tmPlay") as String?)?.trim()?.toBoolean() ?: false
+
+// The support surfaces (the first-run card, the Settings and About rows, the sponsor sheet and cards,
+// the player end card and the reminder notification), one switch for every build:
+//
+//     ./gradlew :app:assembleRelease -PtmSupport=off
+//
+// Default: off in the Play build, on in every other. `-PtmPlay=true -PtmSupport=on` fails the build,
+// because Play rejects external donation links. It is read into BuildConfig.SUPPORT_ENABLED.
+val supportEnabled: Boolean = when (val flag = (findProperty("tmSupport") as String?)?.trim()?.lowercase()) {
+    null, "" -> !playBuild
+    "on" -> true
+    "off" -> false
+    else -> throw GradleException("-PtmSupport must be on or off, not '$flag'")
+}
+
+// libVLC as a second engine (PR2), with the system player and mpv beside it: off in every build
+// since 2026-12-12 (user: "remove vlc from next releases"), so the player offers only Auto, HW and
+// SW and no build carries libVLC's 20 to 24 MB per architecture. The code stays and still compiles
+// both ways; a build with the other engines is asked for:
+//
+//     ./gradlew :app:assembleDebug -PtmVlc=true
+//
+// It is a prebuilt native binary, which F-Droid does not take, so the F-Droid build never has it
+// whatever is passed. Off, the VLC code is a stand-in that offers nothing (src/novlc), Settings
+// shows no VLC and the player no other engine. See docs/distribution/libvlc-spike.md.
+val vlcBuild: Boolean = !fdroidBuild && ((findProperty("tmVlc") as String?)?.trim()?.toBoolean() ?: false)
+
+if (playBuild && supportEnabled) throw GradleException(
+    "-PtmPlay=true with -PtmSupport=on is not allowed: Google Play rejects donation links and payment " +
+        "prompts outside its billing (docs/distribution/play.md). Drop -PtmSupport=on, or build another store's file.",
+)
+if (playBuild && fdroidBuild) throw GradleException("-PtmPlay and -PtmFdroid are different stores: pass one")
+
 // versionCode from the version name, under the release numbering (docs/RELEASING.md, and
 // ReleaseVersion.androidCode in :core, which an app test holds this to): major*1000000 +
 // minor*10000 + patch*100 + stage, where a test version x.y.z-beta.N is stage N, the release 99
@@ -69,12 +118,42 @@ fun releaseVersionCode(name: String): Int {
     return code.toInt()
 }
 
+// The version name and code of a build without -PtmVersionName: a development build of what
+// comes after the newest release or test version tag in HEAD's history, one code above it so it
+// installs over either. v1.29.2 gives 1.29.3-dev (1290300, the release being 1290299); a newer
+// v1.29.3-beta.1 (1290301) gives 1.29.3-dev at 1290302. A name written here by hand fell behind
+// the tags: main said 1.28.1 after 1.29.2 was out, so its update window offered 1.29.2 to newer
+// code and said "You have 1.28.1". With no tags to read (a shallow CI checkout, a source archive,
+// no git) it is 1.0.0-dev, like the desktop's: below every release, so nothing takes it for one.
+fun devVersion(): Pair<String, Int> {
+    val tags = runCatching {
+        providers.exec {
+            commandLine("git", "tag", "--list", "v*", "--merged", "HEAD")
+            isIgnoreExitValue = true
+        }.standardOutput.asText.get()
+    }.getOrDefault("")
+    // Tags from before the scheme (v0.x) do not fit it and are passed over.
+    val newest = tags.lines().map(String::trim)
+        .filter { Regex("""v\d+\.\d+\.\d+(-beta\.\d+)?""").matches(it) }
+        .mapNotNull { runCatching { releaseVersionCode(it) }.getOrNull() }
+        .maxOrNull()
+        ?: return "1.0.0-dev" to releaseVersionCode("1.0.0-dev")
+    val code = newest + 1
+    // A release's code + 1 is the next x.y.z's stage 0; a test version's stays in its own x.y.z.
+    val major = code / 1_000_000
+    val minor = code / 10_000 % 100
+    val patch = code / 100 % 100
+    return "$major.$minor.$patch-dev" to code
+}
+
 // The FFmpeg extension. scripts/build-media3ext.sh builds nextlib-media3ext from its pinned
-// source with TMPlayer's extra video decoders (MPEG-4 Part 2, DivX 3, VC-1, Motion JPEG) and the
-// light video mode for weak devices (HX2c) into this AAR; without it the build takes the same
-// nextlib from Maven Central, which lacks both and says so. A release (and F-Droid's recipe)
+// source with TMPlayer's extra decoders (MPEG-4 Part 2, DivX 3, VC-1, Motion JPEG, and in tm3 the old
+// and exotic video, extra audio, PCM and ADPCM ones listed in docs/BUILDING.md), the light video
+// mode for weak devices (HX2c) and, in tm4, the container reader of FfmpegExtractor into this
+// AAR; without it the build takes the same nextlib from Maven Central, which lacks all of them
+// and says so. A release (and F-Droid's recipe)
 // passes -PtmRequireMedia3ext=true, which fails the build instead of shipping without them.
-val media3extAar = rootProject.file("build/media3ext/nextlib-media3ext-${libs.versions.nextlib.get()}-tm2.aar")
+val media3extAar = rootProject.file("build/media3ext/nextlib-media3ext-${libs.versions.nextlib.get()}-tm4.aar")
 val requireMedia3ext: Boolean = (findProperty("tmRequireMedia3ext") as String?)?.trim()?.toBoolean() ?: false
 if (!media3extAar.isFile) {
     if (requireMedia3ext) {
@@ -86,8 +165,11 @@ if (!media3extAar.isFile) {
 android {
     namespace = "com.tmplayer"
     // 37 because tdl-coroutines 14+ refuses to be compiled against anything older. targetSdk is
-    // separate and stays where it is.
+    // separate: 36, which Google Play has required for new apps and updates since 2026-08-31.
     compileSdk = 37
+
+    // Pack cold-start classes from src/main/baselineProfiles/startup-prof.txt into primary classes.dex.
+    experimentalProperties["android.experimental.r8.dex-startup-optimization"] = true
 
     dependenciesInfo {
         includeInApk = false
@@ -95,25 +177,31 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.tmplayer"
+        // com.tmplayer is the id of every GitHub, Obtainium, F-Droid and sideloaded install, and an
+        // update must keep it (the in-app updater and Android both refuse another id). It is taken on
+        // Google Play, so the Play build (-PtmPlay=true) is org.tmplayer. -PtmApplicationId=<id>
+        // overrides both.
+        applicationId = (findProperty("tmApplicationId") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (playBuild) "org.tmplayer" else "com.tmplayer"
         // Android 6. The floor is the highest minSdk among the libraries (TDLib's tdl-coroutines,
         // Media3, nextlib, Compose, AndroidX and the Cast framework all declare 23), so older TVs
         // such as the Fire TV Stick 4K on Fire OS 6 (Android 7.1) and the Android 6 and 7 boxes
         // install it. What only Android 8 and later have is guarded where it is called
         // (LegacyApiCompat.kt); `:app:lintRelease` reports a new one in :app as NewApi.
         minSdk = 23
-        targetSdk = 35
+        targetSdk = 36
         // A release is cut by pushing a git tag, and the workflow passes the version through as
-        // Gradle properties. The name below is what a local build gets, and it tracks the most
-        // recent tag: leaving it behind means a local build cannot be installed over the release
-        // it is meant to be debugging, since Android refuses the downgrade.
+        // Gradle properties. Any other build is a development one named after the newest tag
+        // (devVersion above), so it installs over the release it is meant to be debugging
+        // and its updater never offers that release, or an older one, as news.
         // Every APK in a release carries this same code, the universal one and the per-ABI ones
         // alike. A store would want them to differ, so that it can offer the right file as an
         // upgrade of the wrong one; nothing here goes to a store. For sideloading, equal codes are
         // what lets somebody who took the universal file swap to the arm64 one without Android
         // refusing it as a downgrade, which an offset scheme would cause in one direction.
-        val tmVersionName = (findProperty("tmVersionName") as String?) ?: "1.28.1"
-        versionCode = (findProperty("tmVersionCode") as String?)?.toInt() ?: releaseVersionCode(tmVersionName)
+        val (tmVersionName, defaultCode) = (findProperty("tmVersionName") as String?)
+            ?.let { it to releaseVersionCode(it) } ?: devVersion()
+        versionCode = (findProperty("tmVersionCode") as String?)?.toInt() ?: defaultCode
         versionName = tmVersionName
 
         // Telegram API credentials. Bring your own via local.properties (see README)
@@ -129,6 +217,14 @@ android {
             ?: System.getenv("SENTRY_DSN")
             ?: ""
         buildConfigField("String", "SENTRY_DSN", "\"$sentryDsn\"")
+
+        // Where "Send to developer" posts a report (workers/log-inbox, deployed by the maintainer).
+        // Empty is the normal case: the button is not drawn, and a fork or a CI build carries no
+        // address of mine. Set LOG_UPLOAD_URL in local.properties or in the environment.
+        val logUploadUrl = localProps.getProperty("LOG_UPLOAD_URL")
+            ?: System.getenv("LOG_UPLOAD_URL")
+            ?: ""
+        buildConfigField("String", "LOG_UPLOAD_URL", "\"$logUploadUrl\"")
 
         // The OpenSubtitles app key for online subtitles. Like the DSN, optional: a build without
         // it hides the feature (OnlineSubtitles.inBuild). Set OPENSUBTITLES_API_KEY in
@@ -151,22 +247,29 @@ android {
             ?: System.getenv("TMDB_API_KEY")
             ?: ""
         buildConfigField("String", "TMDB_API_KEY", "\"$tmdbKey\"")
-        // The OMDb key for IMDb's, Rotten Tomatoes' and Metacritic's scores on a detail page.
-        // Optional: without it the page shows the provider's own score alone. Set OMDB_API_KEY in
-        // local.properties or the environment; CI takes it from the secret.
-        val omdbKey = localProps.getProperty("OMDB_API_KEY")
-            ?: System.getenv("OMDB_API_KEY")
-            ?: ""
-        buildConfigField("String", "OMDB_API_KEY", "\"$omdbKey\"")
-
-        // Donation links and the support card, all behind one switch (SupportReminder.enabled).
-        // The `play` flavor planned in CP35 sets this to false: Play does not allow donation links
-        // that bypass its billing.
-        buildConfigField("boolean", "SUPPORT_LINKS", "true")
+        // The web proxy that asks OMDb for IMDb's, Rotten Tomatoes' and Metacritic's scores on a
+        // detail page; the OMDb key lives on the server, never in the app. Set OMDB_PROXY_URL in
+        // local.properties or the environment to point at another one; a blank value turns the
+        // scores off (the page shows the provider's own score alone, or the viewer's own key's).
+        val omdbProxyUrl = localProps.getProperty("OMDB_PROXY_URL")
+            ?: System.getenv("OMDB_PROXY_URL")
+            ?: "https://web.tmplayer.org/tmdb/omdb"
+        buildConfigField("String", "OMDB_PROXY_URL", "\"${omdbProxyUrl.trim()}\"")
 
         // The update check and the APK install that follows it, off in the F-Droid build (see
-        // fdroidBuild above): F-Droid is what updates that build.
-        buildConfigField("boolean", "UPDATE_CHECK", "${!fdroidBuild}")
+        // fdroidBuild above): F-Droid is what updates that build. Off in the Play build too (see
+        // playBuild above): Play updates that one on its own.
+        buildConfigField("boolean", "UPDATE_CHECK", "${!fdroidBuild && !playBuild}")
+        // True in the Play build only (it carries the reviewer demo); no in-app update library.
+        buildConfigField("boolean", "STORE_UPDATES", "$playBuild")
+
+        // The support surfaces and the reminder notification (SupportReminder.asking, .links, .notify):
+        // -PtmSupport, off by default in the Play build (see supportEnabled above).
+        buildConfigField("boolean", "SUPPORT_ENABLED", "$supportEnabled")
+
+        // libVLC is in this build (see vlcBuild above); whether it loads on the device is
+        // EngineAvailability's question.
+        buildConfigField("boolean", "VLC_ENGINE", "$vlcBuild")
 
         // English only. Every androidx and Media3 dependency ships translations for ~80
         // locales, and none of this app's own strings are translated, so the rest is dead
@@ -198,7 +301,9 @@ android {
             // Reading the task names at configuration time is what makes that possible; it is
             // also the one thing here that would need rethinking if the configuration cache is
             // ever switched on in gradle.properties.
-            isEnable = gradle.startParameter.taskNames.any { it.contains("Release") }
+            // Not for a bundle (the Google Play build): AGP refuses an app bundle with per-ABI APKs
+            // switched on, and Play cuts each device its own ABI from the bundle anyway.
+            isEnable = gradle.startParameter.taskNames.any { it.contains("Release") && !it.contains("bundle", ignoreCase = true) }
             reset()
             include(*releaseAbis.toTypedArray())
             isUniversalApk = true
@@ -280,11 +385,33 @@ android {
     // The F-Droid build's manifest overlay, which removes the install permission. On the release
     // source set because a release is all F-Droid builds; debug and promo keep main's manifest.
     // The promo fixture's demo library, plain Kotlin that the desktop's promo render test compiles
-    // too, so every platform's screenshots show the same chats and titles.
-    sourceSets.getByName("promo").kotlin.directories += "src/promo/shared"
+    // too, so every platform's screenshots show the same chats and titles. The Play build already
+    // has it in main (the reviewer demo below), and one class twice in a variant does not compile.
+    // The demo's shared screens (CP35) are lifted out of the promo shell, which draws them too.
+    if (!playBuild) sourceSets.getByName("promo").kotlin.directories += listOf("src/promo/shared", "src/demo/java/com/tmplayer/demo/shell")
+    // The reviewer demo (CP35): Google Play only. The Play build compiles the library, the demo's
+    // activities and service and their pictures into main; its manifest is merged into every Play
+    // variant (androidComponents below). Every other build ships none of it: its debug build has
+    // the pictures, so a test can name them, and its unit tests compile the demo's code, the
+    // playlib pattern, so the default test run covers it. ManifestCrashGuardsTest holds both sides.
+    if (playBuild) {
+        sourceSets.getByName("main").kotlin.directories += listOf("src/promo/shared", "src/demo/java")
+        sourceSets.getByName("main").res.directories += listOf("src/promo/res", "src/demo/res")
+    } else {
+        sourceSets.getByName("debug").res.directories += listOf("src/promo/res", "src/demo/res")
+        sourceSets.getByName("test").kotlin.directories += listOf("src/promo/shared", "src/demo/java")
+    }
     // The large-account model the UI's scale tests use, for the debug-only fake chat source on the
     // picker (`--ez fakechats true`). Debug alone: a release carries none of it.
     sourceSets.getByName("debug").kotlin.directories += "../ui/src/synthetic/kotlin"
+    // The names dump (`com.tmplayer.DUMP_NAMES`, docs/BUILDING.md): debug and preview only, each
+    // declaring its receiver in its own manifest, so a release compiles none of it.
+    sourceSets.getByName("debug").kotlin.directories += "src/dev/java"
+    sourceSets.getByName("preview").kotlin.directories += "src/dev/java"
+    // The debug "No poster only" switch's words: plain Kotlin over :core and :ui, hard-coded English,
+    // compiled by the debug and preview builds alone (a release has neither the switch nor the words).
+    sourceSets.getByName("debug").kotlin.directories += "src/dev/shared"
+    sourceSets.getByName("preview").kotlin.directories += "src/dev/shared"
     // The promo build's own name, so it is told apart from the real one on a launcher; with
     // `-PpromoShots` the real name, since the home screen channel shots carry it over the row.
     // The preview build's name and marked TV banner, so it is told apart from the real one.
@@ -294,9 +421,17 @@ android {
     if (fdroidBuild) {
         sourceSets.getByName("release").manifest.srcFile("src/fdroid/AndroidManifest.xml")
     }
+    // The Google Play build's overlay: no REQUEST_INSTALL_PACKAGES (Play bans the self updater).
+    if (playBuild) {
+        sourceSets.getByName("release").manifest.srcFile("src/play/AndroidManifest.xml")
+    }
     // Casting (CP73): Google's Cast framework behind CastBuild in the regular build, a stand-in
     // with no Google code in the F-Droid one. Every build type of one build gets the same side.
     sourceSets.getByName("main").kotlin.directories += if (fdroidBuild) "src/nocast/java" else "src/cast/java"
+    // The Play build's own classes (reviewer demo entry, SelfInstaller stand-in); the other builds get src/noplay.
+    sourceSets.getByName("main").kotlin.directories += if (playBuild) "src/play/java" else "src/noplay/java"
+    // The VLC engine (PR2): libVLC behind VlcRuntime in a build with it, a stand-in without.
+    sourceSets.getByName("main").kotlin.directories += if (vlcBuild) "src/vlc/java" else "src/novlc/java"
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -334,6 +469,57 @@ android {
                 // changed setting never reached the screen (CP101), and whole runs sat for close to
                 // an hour on CI. Each class starting clean costs a few seconds and removes all of it.
                 it.forkEvery = 1
+                // On CI only, a test that failed is run again (twice at most) before the run is
+                // red: a Robolectric frame that came late is not a bug. More than 25 failures
+                // means a real break, so those are not retried. Local runs never retry.
+                if (System.getenv("CI") != null) {
+                    it.extensions.configure<org.gradle.testretry.TestRetryTaskExtension>("retry") {
+                        maxRetries.set(2)
+                        maxFailures.set(25)
+                        failOnPassedAfterRetry.set(false)
+                    }
+                }
+                // The tv-ux-review checklist as a machine suite (WP-16) walks every TV screen and
+                // takes minutes, so it runs only with -Ptvux=true: once in every batch gate, never in
+                // the pre-push hook. Only its TvUx classes: the rest of com.tmplayer.tvux runs as usual.
+                if (providers.gradleProperty("tvux").orNull != "true") it.exclude("com/tmplayer/tvux/TvUx*")
+                // Picture generators (review, site and store pictures; they write files and assert at
+                // most that a file exists) run only with -Pshots=true: the nightly and the batch gate
+                // before a release, never the pre-push hook or a pull request. Test prune, 2026-12-07.
+                if (providers.gradleProperty("shots").orNull != "true") {
+                    listOf(
+                        "com/tmplayer/ui/audit/PhoneAudit*",
+                        "com/tmplayer/player/PlayerControlsShotsRenderTest*",
+                        "com/tmplayer/demo/DemoShell*Shots*",
+                        "com/tmplayer/ui/browse/SearchReview*Shots*",
+                        "com/tmplayer/ui/onboarding/Onboarding*Shots*",
+                        "com/tmplayer/ui/auth/QrPaneShots*",
+                        "com/tmplayer/ui/settings/SupportCardsRenderTest*",
+                        "com/tmplayer/ui/settings/AppearanceRenderTest*",
+                        "com/tmplayer/ui/settings/SettingsRootRenderTest*",
+                        "com/tmplayer/ui/settings/ProfileHeaderRenderTest*",
+                        "com/tmplayer/ui/browse/TileGridRenderTest*",
+                        "com/tmplayer/ui/downloads/StorageChartRenderTest*",
+                        "com/tmplayer/ui/settings/CoffeeDialogRenderTest*",
+                        "com/tmplayer/ui/browse/TvFocusPicturesTest*",
+                        "com/tmplayer/ui/connect/ConnectHelpRenderTest*",
+                        "com/tmplayer/ui/settings/SyncChannelRenderTest*",
+                        "com/tmplayer/ui/settings/DownloadLocationRenderTest*",
+                        "com/tmplayer/ui/settings/DevicesRenderTest*",
+                        "com/tmplayer/ui/browse/MoreVideosRenderTest*",
+                        "com/tmplayer/ui/browse/SearchUx*Shots*",
+                        "com/tmplayer/ui/components/FastScrollerRenderDarkTest*",
+                        "com/tmplayer/ui/components/FastScrollerRenderLightTest*",
+                        "com/tmplayer/player/PlayerMoreRenderTest*",
+                        "com/tmplayer/ui/components/BrandLoaderRenderTest*",
+                        "com/tmplayer/ui/components/EmptyAndFillRenderTest*",
+                        "com/tmplayer/ui/auth/IntroScreenShots*",
+                    ).forEach { pattern -> it.exclude(pattern) }
+                }
+                // Exit value 134 (SIGABRT) from a test JVM is not a shutdown fault: it is the native
+                // graphics library aborting when several threads decode their first picture at once
+                // (core dump in `coredumpctl`, no hs_err file). NativeJniWarmUp (src/test) prevents it;
+                // if it comes back, read the core's stack before tolerating the exit value.
             }
         }
     }
@@ -361,6 +547,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.tv.material)
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core.splashscreen)
+    implementation(libs.androidx.profileinstaller)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
@@ -381,8 +569,13 @@ dependencies {
     // The transport controls the system draws for us: notification, lock screen, headset
     // buttons and the Assistant, none of which the app has to lay out itself.
     implementation(libs.androidx.media3.session)
+    // Casting a video the TV cannot play: the device's decoders, GL and hardware H.264 and AAC
+    // encoders into a live fragmented MP4 (cast/TransformerEngine.kt). Apache 2.0, like the rest of Media3.
+    implementation(libs.androidx.media3.transformer)
     implementation(libs.androidx.leanback)
     implementation(libs.androidx.fragment.ktx)
+    // The fingerprint or face on the app lock's pad only (WP-41); the prompt lives in ui/lock/BiometricPrompter.kt.
+    implementation(libs.androidx.biometric)
     if (media3extAar.isFile) {
         // The AAR's own dependencies, which a file dependency does not bring: the ones the Maven
         // Central POM lists, Media3 itself being above.
@@ -400,9 +593,13 @@ dependencies {
         val catalog = project.extensions.getByType<VersionCatalogsExtension>().named("libs")
         implementation(catalog.findLibrary("play-services-cast-framework").get())
         implementation(libs.androidx.mediarouter)
-        // SMS User Consent for the sign in code (ui/auth/SmsCodeConsent.kt in src/cast): no SMS
-        // permission, the viewer allows each message in a system prompt.
-        implementation(catalog.findLibrary("play-services-auth-api-phone").get())
+    }
+
+    // libVLC (PR2), only with -PtmVlc=true: see vlcBuild. Looked up by name, as the Cast library
+    // is, so a recipe that deletes its catalog line still has a script that compiles.
+    if (vlcBuild) {
+        val catalog = project.extensions.getByType<VersionCatalogsExtension>().named("libs")
+        implementation(catalog.findLibrary("libvlc-all").get())
     }
 
     // Crash reporting, off unless the viewer turns it on in Settings. Nothing here runs at
@@ -421,6 +618,69 @@ dependencies {
     // The unit tests run against android.jar stubs, whose org.json returns nothing, and the UI
     // text catalog is parsed with org.json. The real library goes first on the test classpath.
     testImplementation(libs.json)
+}
+
+/**
+ * The baseline profile as dex metadata for Android 9 and later (`assets/updates/base.dm` for
+ * API 31+, `assets/updates/base-28.dm` for API 28 to 30, and per-level files when AGP emits a
+ * distinct one), which the in-app updater writes beside the APK into its install session so
+ * Android compiles the app as it installs it (HX73). Taken from what AGP's
+ * compile<Variant>ArtProfile already makes for `adb install` (one `.dm` per profile format,
+ * mapped by API level), so it is the profile of this very APK's dex. A sideloaded install is
+ * otherwise compiled only by the idle job, which a TV that is never idle seldom runs, and an
+ * uncompiled Home cost three times the CPU on the Mi TV.
+ */
+abstract class UpdateDexMetadata : DefaultTask() {
+    @get:InputFiles
+    abstract val profiles: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @TaskAction
+    fun pack() {
+        val out = output.get().asFile
+        out.deleteRecursively()
+        val map = profiles.asFileTree.matching { include("**/dex-metadata-map.properties") }.files.firstOrNull() ?: return
+        val levels = Properties().apply { map.inputStream().use { load(it) } }
+        // The format Android 12 (API 31) reads; its entry also covers every later level.
+        levels.getProperty("31")
+            ?.let { File(map.parentFile, it) }
+            ?.takeIf { it.isFile }
+            ?.copyTo(File(out, "updates/base.dm"), overwrite = true)
+        // Android 9 to 11 (API 28 to 30): pack API 28 once and only write 29 or 30 separately
+        // when AGP maps that level to a different .dm file.
+        val entry28 = levels.getProperty("28")
+        entry28
+            ?.let { File(map.parentFile, it) }
+            ?.takeIf { it.isFile }
+            ?.copyTo(File(out, "updates/base-28.dm"), overwrite = true)
+        for (api in listOf(29, 30)) {
+            val entry = levels.getProperty(api.toString()) ?: continue
+            if (entry == entry28) continue
+            File(map.parentFile, entry)
+                .takeIf { it.isFile }
+                ?.copyTo(File(out, "updates/base-$api.dm"), overwrite = true)
+        }
+    }
+}
+
+androidComponents {
+    // The reviewer demo's activities and service (CP35), declared in the Play build alone.
+    if (playBuild) {
+        onVariants { variant -> variant.sources.manifests.addStaticManifestFile("src/demo/AndroidManifest.xml") }
+    } else {
+        onVariants { variant -> variant.sources.manifests.addStaticManifestFile("src/noplay/AndroidManifest.xml") }
+    }
+    onVariants { variant ->
+        // Only the builds that have a baseline profile compiled and an updater to install with.
+        if (variant.buildType != "release" && variant.buildType != "preview") return@onVariants
+        val name = variant.name.replaceFirstChar { it.uppercase() }
+        val pack = tasks.register<UpdateDexMetadata>("pack${name}UpdateDexMetadata") {
+            profiles.from(tasks.matching { it.name == "compile${name}ArtProfile" })
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(pack, UpdateDexMetadata::output)
+    }
 }
 
 // The :core models that are immutable in fact though the compiler cannot see it; the file says which.

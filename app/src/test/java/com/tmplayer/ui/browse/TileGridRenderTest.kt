@@ -26,6 +26,7 @@ import com.tmplayer.data.SeriesShelf
 import com.tmplayer.data.ShelfEntry
 import com.tmplayer.data.WatchLaterRecord
 import com.tmplayer.data.WatchPoint
+import com.tmplayer.ui.DrainMainLooperRule
 import com.tmplayer.ui.components.TileBadge
 import com.tmplayer.ui.components.TileGrid
 import com.tmplayer.ui.components.isTouch
@@ -34,6 +35,7 @@ import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.Tv
 import org.junit.After
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -54,6 +56,10 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class TileGridRenderTest {
+
+    /** A state write left on the looper must not silence Compose for the next test (HX92). */
+    @get:Rule
+    val drain = DrainMainLooperRule()
 
     private var nextId = 1L
 
@@ -196,4 +202,18 @@ class TileGridRenderTest {
     @Test
     @Config(sdk = [35], qualifiers = "w960dp-h540dp-land-television-night-mdpi")
     fun television() = render(tv = true, out = "tiles-tv.png")
+
+    // Large screens (U17): a tablet each way up and an unfolded foldable, laid out by the phone's
+    // touch grid, which picks its columns from the width.
+    @Test
+    @Config(sdk = [35], qualifiers = "w800dp-h1280dp-port-night-xhdpi")
+    fun tabletUpright() = render(tv = false, out = "tiles-tablet-port.png")
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w1280dp-h800dp-land-night-xhdpi")
+    fun tabletLyingDown() = render(tv = false, out = "tiles-tablet-land.png")
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w673dp-h841dp-port-night-xhdpi")
+    fun foldableOpen() = render(tv = false, out = "tiles-foldable.png")
 }

@@ -28,6 +28,8 @@ import com.google.android.gms.cast.framework.SessionProvider
 import com.google.android.gms.cast.framework.media.CastMediaOptions
 import com.google.android.gms.cast.framework.media.NotificationOptions
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,12 +59,14 @@ class CastOptionsProvider : OptionsProvider {
             .setSkipStepMs(SKIP_MS)
             .setTargetActivityClassName("com.tmplayer.MainActivity")
             .build()
+        // profile-notifications: the framework's notification shows the loaded item's titles, neutral for a PIN profile (castTitles)
         val media = CastMediaOptions.Builder()
             .setNotificationOptions(notification)
             .setMediaSessionEnabled(true)
             .build()
         return CastOptions.Builder()
             .setReceiverApplicationId(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID)
+            // profile-notifications: as above
             .setCastMediaOptions(media)
             .setStopReceiverApplicationWhenEndingSession(true)
             .build()
@@ -81,13 +85,21 @@ class CastOptionsProvider : OptionsProvider {
  * its status comes back as [RemoteStatus]. Everything here runs on the main thread, as the
  * framework requires.
  */
-private class GoogleCastSupport(context: Context) : CastSupport {
+private class GoogleCastSupport(private val context: Context) : CastSupport {
 
     private val main = Handler(Looper.getMainLooper())
     private val castContext: CastContext? = runCatching { CastContext.getSharedInstance(context) }
         .onFailure { Log.w(TAG, "No Cast framework here (no Google Play services?)", it) }
         .getOrNull()
     private val router: MediaRouter? = castContext?.let { runCatching { MediaRouter.getInstance(context) }.getOrNull() }
+
+    init {
+        // A switch, sign out or remove ends a cast (HX88): the video on the TV is the last
+        // profile's. On the main thread, as the Cast framework wants.
+        com.tmplayer.platform.Background.scope.launch {
+            com.tmplayer.data.Accounts.activeFolder.drop(1).collect { main.post { val _ = runCatching { endSession() } } }
+        }
+    }
     private val selector = MediaRouteSelector.Builder()
         .addControlCategory(CastMediaControlIntent.categoryForCast(CastMediaControlIntent.DEFAULT_MEDIA_RECEIVER_APPLICATION_ID))
         .build()
@@ -103,6 +115,11 @@ private class GoogleCastSupport(context: Context) : CastSupport {
 
     private var discovering = 0
     private var connectingId: String? = null
+
+    /** The TV's name as the picker showed it: a session that fails to launch has no device to name. */
+    private var deviceName = ""
+
+    private fun nameOf(session: CastSession): String = session.castDevice?.friendlyName?.takeIf { it.isNotBlank() } ?: deviceName
 
     private val routeCallback = object : MediaRouter.Callback() {
         override fun onRouteAdded(router: MediaRouter, route: MediaRouter.RouteInfo) = refreshRoutes()
@@ -156,14 +173,14 @@ private class GoogleCastSupport(context: Context) : CastSupport {
 
     private val sessions = object : SessionManagerListener<CastSession> {
         override fun onSessionStarting(session: CastSession) {
-            _session.value = CastSessionState.Connecting(session.castDevice?.friendlyName.orEmpty())
+            _session.value = CastSessionState.Connecting(nameOf(session))
         }
 
         override fun onSessionStarted(session: CastSession, sessionId: String) = attach(session)
 
         override fun onSessionStartFailed(session: CastSession, error: Int) {
             Log.w(TAG, "Cast session failed to start: $error")
-            _session.value = CastSessionState.Failed(session.castDevice?.friendlyName.orEmpty())
+            _session.value = CastSessionState.Failed(nameOf(session))
             connectingId = null
             releaseHeldDiscovery()
             refreshRoutes()
@@ -181,7 +198,7 @@ private class GoogleCastSupport(context: Context) : CastSupport {
             val dropped = error != CastStatusCodes.SUCCESS || suspended
             suspended = false
             Log.i(TAG, "Cast session ended (error $error, ${if (dropped) "lost" else "stopped"})")
-            _session.value = if (dropped) CastSessionState.Lost(session.castDevice?.friendlyName.orEmpty()) else CastSessionState.Idle
+            _session.value = if (dropped) CastSessionState.Lost(nameOf(session)) else CastSessionState.Idle
         }
 
         override fun onSessionResuming(session: CastSession, sessionId: String) = Unit
@@ -192,12 +209,12 @@ private class GoogleCastSupport(context: Context) : CastSupport {
             detach()
             suspended = false
             Log.i(TAG, "Cast session could not be resumed (error $error)")
-            _session.value = CastSessionState.Lost(session.castDevice?.friendlyName.orEmpty())
+            _session.value = CastSessionState.Lost(nameOf(session))
         }
 
         override fun onSessionSuspended(session: CastSession, reason: Int) {
             suspended = true
-            _session.value = CastSessionState.Suspended(session.castDevice?.friendlyName.orEmpty())
+            _session.value = CastSessionState.Suspended(nameOf(session))
         }
     }
 
@@ -230,10 +247,10 @@ private class GoogleCastSupport(context: Context) : CastSupport {
     private var currentSession: CastSession? = null
 
     private fun detach() {
-        client?.let { c -> runCatching { c.unregisterCallback(mediaCallback) } }
-        runCatching { router?.removeCallback(volumeCallback) }
+        val _ = client?.let { c -> runCatching { c.unregisterCallback(mediaCallback) } }
+        val _ = runCatching { router?.removeCallback(volumeCallback) }
         client = null
-        currentSession?.let { runCatching { it.removeCastListener(castListener) } }
+        val _ = currentSession?.let { runCatching { it.removeCastListener(castListener) } }
         currentSession = null
         _remote.value = RemoteStatus()
     }
@@ -353,7 +370,7 @@ private class GoogleCastSupport(context: Context) : CastSupport {
     private fun releaseHeldDiscovery() {
         if (!discoveryHeld) return
         discoveryHeld = false
-        if (discovering == 0) runCatching { router?.removeCallback(routeCallback) }
+        if (discovering == 0) { val _ = runCatching { router?.removeCallback(routeCallback) } }
     }
 
     /**
@@ -369,6 +386,7 @@ private class GoogleCastSupport(context: Context) : CastSupport {
         val r = router ?: return
         val route = r.routes.firstOrNull { it.id == id } ?: return
         connectingId = id
+        deviceName = route.name
         _session.value = CastSessionState.Connecting(route.name)
         refreshRoutes()
         reselectsLeft = 1
@@ -401,9 +419,17 @@ private class GoogleCastSupport(context: Context) : CastSupport {
 
     override fun load(request: CastLoadRequest, onResult: (Boolean) -> Unit) {
         val c = client ?: return onResult(false)
+        // A PIN profile's cast names only the app (HX88): Google's own notification, lock screen
+        // and Bluetooth controls show these, and a loaded item's titles cannot be changed later.
+        val (title, subtitle) = com.tmplayer.data.OutsideWrites.castTitles(
+            request.title,
+            request.subtitle,
+            openHasPin = com.tmplayer.data.Accounts.active.pin != null,
+            appName = runCatching { context.applicationInfo.loadLabel(context.packageManager).toString() }.getOrDefault("TMPlayer"),
+        )
         val metadata = MediaMetadata(MediaMetadata.MEDIA_TYPE_MOVIE).apply {
-            putString(MediaMetadata.KEY_TITLE, request.title)
-            if (request.subtitle.isNotBlank()) putString(MediaMetadata.KEY_SUBTITLE, request.subtitle)
+            putString(MediaMetadata.KEY_TITLE, title)
+            if (subtitle.isNotBlank()) putString(MediaMetadata.KEY_SUBTITLE, subtitle)
         }
         val tracks = request.subtitles.map { s ->
             MediaTrack.Builder(s.id, MediaTrack.TYPE_TEXT)
@@ -414,10 +440,12 @@ private class GoogleCastSupport(context: Context) : CastSupport {
                 .apply { s.language?.let { setLanguage(it) } }
                 .build()
         }
+        // profile-notifications: its titles come from castTitles above (neutral for a PIN profile)
         val info = MediaInfo.Builder(request.url)
             .setContentUrl(request.url)
             .setContentType(request.mime)
             .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
+            // profile-notifications: castTitles above
             .setMetadata(metadata)
             .apply {
                 if (request.hls) {
@@ -471,14 +499,14 @@ private class GoogleCastSupport(context: Context) : CastSupport {
         val v = level.coerceIn(0.0, 1.0)
         val route = router?.selectedRoute?.takeIf { !it.isDefault && it.volumeHandling == MediaRouter.RouteInfo.PLAYBACK_VOLUME_VARIABLE && it.volumeMax > 0 }
         if (route != null) route.requestSetVolume(Math.round(v * route.volumeMax).toInt())
-        else runCatching { currentSession?.volume = v }
-        if (v > 0 && _remote.value.muted) runCatching { currentSession?.isMute = false }
+        else { val _ = runCatching { currentSession?.volume = v } }
+        if (v > 0 && _remote.value.muted) { val _ = runCatching { currentSession?.isMute = false } }
         // Shown at once; the TV's own word follows.
         _remote.value = _remote.value.copy(volume = v, muted = if (v > 0) false else _remote.value.muted)
     }
 
     override fun setMuted(muted: Boolean) {
-        runCatching { currentSession?.isMute = muted }
+        val _ = runCatching { currentSession?.isMute = muted }
         _remote.value = _remote.value.copy(muted = muted)
     }
 

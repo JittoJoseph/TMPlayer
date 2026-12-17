@@ -1,5 +1,6 @@
 package com.tmplayer.ui.player
 
+import com.tmplayer.ui.theme.focusRingOnTv
 import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -63,8 +64,14 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.platform.testTag
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
+import com.tmplayer.ui.theme.Motion
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.tmplayer.data.DeviceForm
 import com.tmplayer.data.MediaItem
@@ -121,6 +128,7 @@ class EpisodesActions(
  *
  * [trailing] sits at the end of the heading, for the window's own way out.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun EpisodesPanel(
     state: EpisodesState,
@@ -131,6 +139,8 @@ fun EpisodesPanel(
     /** Focus the episode playing on open: under a remote, and on a desktop for the keyboard. */
     focusCurrent: Boolean = !isTouch(),
     trailing: @Composable () -> Unit = {},
+    /** The window's own colour, which the season chips are drawn on while they stay at the top of the list. */
+    surface: Color = com.tmplayer.ui.theme.FloatingTone.sheet,
 ) {
     val s = LocalStrings.current
     val tv = !isTouch()
@@ -150,13 +160,24 @@ fun EpisodesPanel(
     val progress = watch.progress(series)
     val next = progress.next
     // The episodes' names, as the series page shows them, once lookups have them.
+    val coverMeta = com.tmplayer.ui.online.rememberSeriesMetaState(series).value
+    // The show's page, which the viewer came from, has the season sizes in memory; the player asks for nothing more.
+    val seasonSizes = remember(coverMeta) {
+        coverMeta?.let { info -> com.tmplayer.online.OnlineMetadata.current?.peekExtras(info)?.seasonList }.orEmpty()
+    }
     val names = com.tmplayer.ui.online.rememberSeasonEpisodes(
-        com.tmplayer.ui.online.rememberMeta(series.cover, showOnly = true),
+        coverMeta,
         shown.number,
+        remember(shown) { shown.episodes.mapTo(HashSet()) { it.episode } },
+        seasonSizes,
     )
 
     BoxWithConstraints(modifier) {
         val wide = maxWidth >= WIDE_FROM
+        // The picture takes about 40 percent of the list's width, as a phone's show page does; the list is
+        // the window less the choices column when wide, so the side panel and the sheet read alike.
+        val listWidth = (if (wide) maxWidth - CHOICES_WIDTH - 20.dp else maxWidth) - contentPadding * 2 - 24.dp
+        val artWidth = (listWidth * 0.4f).coerceIn(ART_MIN, ART_MAX)
         val pad = PaddingValues(horizontal = contentPadding)
         Column(Modifier.fillMaxWidth()) {
             Row(
@@ -185,13 +206,16 @@ fun EpisodesPanel(
             // The rows, as either layout lists them. The tabs only once there is a choice to make.
             val rows: LazyListScope.() -> Unit = {
                 if (series.seasons.size > 1) {
-                    item(key = "seasons") {
-                        SeasonTabs(
-                            series.seasons,
-                            shown.number,
-                            onSelect = { season = it },
-                            modifier = Modifier.padding(pad).padding(vertical = 8.dp),
-                        )
+                    // The chips stay at the top while the episodes scroll under them.
+                    stickyHeader(key = "seasons") {
+                        Box(Modifier.fillMaxWidth().background(surface)) {
+                            SeasonTabs(
+                                series.seasons,
+                                shown.number,
+                                onSelect = { season = it },
+                                modifier = Modifier.padding(pad).padding(vertical = 8.dp),
+                            )
+                        }
                     }
                 }
                 items(shown.episodes, key = { it.item.id }) { episode ->
@@ -201,7 +225,7 @@ fun EpisodesPanel(
                     val stepNext = state.next?.let { n -> episode.copies.any { it.id == n.id } } == true
                     val chosen = when {
                         isPlaying -> state.playing
-                        stepNext -> state.next!!
+                        stepNext -> state.next ?: watch.pick(episode, progress)
                         next != null && episode.sameAs(next) -> next.item
                         else -> watch.pick(episode, progress)
                     }
@@ -217,6 +241,8 @@ fun EpisodesPanel(
                         holdOk = true,
                         name = com.tmplayer.online.EpisodeNames.listName(episode.season, episode.episode, names),
                         guide = com.tmplayer.online.EpisodeNames.listed(episode.season, episode.episode, names),
+                        compact = true,
+                        artWidth = artWidth,
                         modifier = Modifier.padding(pad).secondaryClick { actions.onToggleWatched(chosen) },
                         lineModifier = if (isPlaying) {
                             Modifier.focusRequester(currentFocus).onFocusChanged { currentFocused = it.isFocused }
@@ -291,7 +317,7 @@ fun EpisodesPanel(
                 bringIntoView(list, lead + at)
                 if (!focusCurrent) return@LaunchedEffect
                 withFrameNanos { }
-                runCatching { currentFocus.requestFocus() }
+                val _ = runCatching { currentFocus.requestFocus() }
                 withFrameNanos { }
                 if (currentFocused) return@LaunchedEffect
             }
@@ -319,14 +345,13 @@ private fun ColumnScope.Choices(
 
     SwitchLine(s.episodesAutoplay, state.autoplay) { actions.onAutoplay(!state.autoplay) }
 
-    Text(
+    com.tmplayer.ui.components.DismissibleNote(
+        com.tmplayer.data.CardIds.NOTE_EPISODES_GESTURE,
         when (deviceForm()) {
             DeviceForm.Tv -> s.episodesHintTv
             DeviceForm.Desktop -> s.episodesHintDesktop
             DeviceForm.Phone -> s.episodesHintTouch
         },
-        style = MaterialTheme.typography.bodySmall,
-        color = Tone.muted,
     )
 }
 
@@ -343,12 +368,12 @@ private fun Steps(state: EpisodesState, actions: EpisodesActions, sideBySide: Bo
     @Composable
     fun PreviousButton(m: Modifier) = previous?.let {
         val short = state.previousCode?.takeIf { sideBySide }?.let { code -> s.playerPreviousUp(code) }
-        PanelButton(short ?: state.previousLabel ?: s.playerPreviousEpisode, onClick = { actions.onPlay(it) }, modifier = m, icon = TmIcons.SkipPrevious, lines = if (sideBySide) 1 else 2)
+        PanelButton(short ?: state.previousLabel ?: s.playerPreviousEpisode, onClick = { actions.onPlay(it) }, modifier = m, icon = TmIcons.SkipPrevious, lines = 2)
     }
     @Composable
     fun NextButton(m: Modifier) = next?.let {
         val short = state.nextCode?.takeIf { sideBySide }?.let { code -> s.playerNextUp(code) }
-        PanelButton(short ?: state.nextLabel ?: s.playerNextEpisode, onClick = { actions.onPlay(it) }, modifier = m, icon = TmIcons.SkipNext, lines = if (sideBySide) 1 else 2)
+        PanelButton(short ?: state.nextLabel ?: s.playerNextEpisode, onClick = { actions.onPlay(it) }, modifier = m, icon = TmIcons.SkipNext, lines = 2)
     }
     if (sideBySide) {
         Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -379,9 +404,10 @@ private fun PanelButton(
     val ink = if (focused) Tone.onFocusFill else Tone.text
     Row(
         modifier
-            .heightIn(min = if (tv) 48.dp else 44.dp)
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(if (focused) Tone.focusFill else Tone.surfaceHigh)
+            .focusRingOnTv(focused, shape)
             .then(if (!focused) Modifier.border(1.dp, Tone.outline, shape) else Modifier)
             .clickable(
                 interactionSource = interactions,
@@ -422,6 +448,7 @@ private fun SwitchLine(label: String, on: Boolean, onToggle: () -> Unit) {
             .heightIn(min = if (tv) 52.dp else 48.dp)
             .clip(shape)
             .background(if (focused) Tone.focusFill else Tone.surfaceHigh)
+            .focusRingOnTv(focused, shape)
             .semantics {
                 role = Role.Switch
                 stateDescription = if (on) s.commonOn else s.commonOff
@@ -442,8 +469,20 @@ private fun SwitchLine(label: String, on: Boolean, onToggle: () -> Unit) {
             modifier = Modifier.weight(1f),
         )
         // Drawn rather than Material's Switch: the same track on a phone, a television and a
-        // desktop, and nothing in it that takes focus away from the line.
-        val track = if (on) Tone.accent else Tone.muted.copy(alpha = 0.45f)
+        // desktop, and nothing in it that takes focus away from the line. The knob slides and the
+        // track fades on the Fast token (they jumped before, R8); with less motion asked for, both
+        // snap. The slide is read in the layout phase, so it composes nothing per frame.
+        val still = com.tmplayer.ui.components.rememberLessMotion()
+        val knobX by animateDpAsState(
+            if (on) KNOB_ON else KNOB_OFF,
+            if (still) snap() else Motion.standard(Motion.Fast),
+            label = "knob",
+        )
+        val track by animateColorAsState(
+            if (on) Tone.accent else Tone.muted.copy(alpha = 0.45f),
+            if (still) snap() else Motion.standard(Motion.Fast),
+            label = "track",
+        )
         Box(
             Modifier.size(width = 40.dp, height = 24.dp).clip(CircleShape).background(track)
                 .then(if (focused) Modifier.border(2.dp, Tone.onFocusFill, CircleShape) else Modifier),
@@ -451,7 +490,8 @@ private fun SwitchLine(label: String, on: Boolean, onToggle: () -> Unit) {
         ) {
             Box(
                 Modifier
-                    .offset(x = if (on) 19.dp else 3.dp)
+                    .offset { IntOffset(knobX.roundToPx(), 0) }
+                    .testTag(AUTOPLAY_KNOB_TAG)
                     .size(18.dp)
                     .clip(CircleShape)
                     .background(if (on) Tone.onAccent else Color.White),
@@ -476,10 +516,20 @@ private fun Modifier.secondaryClick(onClick: () -> Unit): Modifier = pointerInpu
     }
 }
 
+/** The autoplay switch's knob, for the test that watches it slide. */
+const val AUTOPLAY_KNOB_TAG = "episodes-autoplay-knob"
+
+private val KNOB_OFF: Dp = 3.dp
+private val KNOB_ON: Dp = 19.dp
+
 /** From this width the choices take a column of their own beside the episodes. */
 private val WIDE_FROM: Dp = 640.dp
 
 private val CHOICES_WIDTH: Dp = 280.dp
+
+/** The episode picture's width in the list: 40 percent of the list, between these two. */
+private val ART_MIN: Dp = 104.dp
+private val ART_MAX: Dp = 220.dp
 
 /** How long the open-time focus waits for the window to take focus before trying anyway. */
 private const val WINDOW_FOCUS_WAIT_MS = 2_000L

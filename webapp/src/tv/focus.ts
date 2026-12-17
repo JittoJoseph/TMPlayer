@@ -14,6 +14,7 @@
 // at the foot. Inside, Left and Right walk its buttons, and Back, or an arrow off its edge back
 // the way the remote came, puts the remote back where it was; so does the notice going away.
 import { createSignal } from 'solid-js'
+import { locked } from '../accounts'
 
 export type Dir = 'up' | 'down' | 'left' | 'right'
 
@@ -89,7 +90,8 @@ const reachOf = (el: Element | null) => (el && el !== document.body ? el.closest
 
 /** Where the remote may go now: inside an open dialog or menu if there is one, else the whole page. */
 function scope(): Element {
-    const modal = [...document.querySelectorAll('dialog[open]')].find((d) => {
+    // The topmost: the last opened is the last in the page's order (a PIN pad inside the picker, a question added to the body).
+    const modal = [...document.querySelectorAll('dialog[open]')].reverse().find((d) => {
         try {
             return d.matches(':modal')
         } catch {
@@ -97,7 +99,8 @@ function scope(): Element {
         }
     })
     if (modal) return modal
-    const other = document.querySelector('.other-tab')
+    // Another tab holds the session, or "Who's watching?" (HX88) is up: a screen of its own.
+    const other = document.querySelector('.other-tab') ?? document.querySelector('.profiles, .lock-cover')
     if (other) return other
     // A menu that is open (the player keeps its own, hidden, in the page).
     const menu = [...document.querySelectorAll('[role=menu]')].find((m) => m.getClientRects().length && !m.closest('[hidden], .player'))
@@ -210,7 +213,7 @@ export function reveal(el: Element) {
         if (r.right > s.right - padR) strip.scrollLeft += r.right - (s.right - padR)
         else if (r.left < s.left + padL) strip.scrollLeft -= s.left + padL - r.left
     }
-    if (inBar(el) || el.closest('dialog, [role=menu], .other-tab, .update-notice, .offline-line, [data-tv-reach]')) return
+    if (inBar(el) || el.closest('dialog, [role=menu], .other-tab, .profiles, .update-notice, .offline-line, [data-tv-reach]')) return
     if (el.closest('[data-tv-top]')) {
         if (scrollY) scrollTo({ top: 0, behavior: 'instant' })
         return
@@ -272,6 +275,8 @@ function byKey(key: string, within: Element = document.body): HTMLElement | null
 interface Memory {
     key: string
     scroll: number
+    /** An item of the bar (`data-tv-back`, Choose chats) that opened this page's sub page: Back lands on it. */
+    bar?: boolean
 }
 
 export function createFocusMap(host: Host) {
@@ -299,6 +304,10 @@ export function createFocusMap(host: Host) {
     }
 
     const remember = (el: Element) => {
+        if (el instanceof HTMLElement && inBar(el) && el.hasAttribute('data-tv-back')) {
+            memory.set(host.path(), { key: keyOf(el), scroll: scrollY, bar: true })
+            return
+        }
         if (!(el instanceof HTMLElement) || inBar(el) || !document.querySelector('.page')?.contains(el)) return
         const key = keyOf(el)
         lastPage = { el, key, rect: rectOf(el) }
@@ -393,12 +402,13 @@ export function createFocusMap(host: Host) {
         lastPage = null
         if (path.startsWith('/watch/')) return stopWaiting()
         const active = document.activeElement
-        if (!wasBack && inBar(active)) {
+        // The bar's Choose chats opens a page to work in: the page takes the remote, not the bar.
+        if (!wasBack && inBar(active) && !active?.hasAttribute('data-tv-back')) {
             // The bar's item for the new page, once the bar has marked it.
             return settle(() => barCurrent(), null, false, 500)
         }
         const saved = wasBack ? memory.get(path) : undefined
-        if (saved) return settle(() => byKey(saved.key, document.querySelector('.page') ?? document.body), saved.scroll, true)
+        if (saved) return settle(() => byKey(saved.key, (saved.bar ? bar() : document.querySelector('.page')) ?? document.body), saved.scroll, true)
         // Home waits a moment for its carousel's Play before taking the first card. After a second
         // the page's first item stands in (a chat's Back while its cards are still coming), and the
         // wait goes on: the first card takes the remote when it arrives, unless the remote or a
@@ -417,6 +427,12 @@ export function createFocusMap(host: Host) {
                 const first = page && listDefault(page)
                 if (first) return first
                 if (tries > 20 && !stopgap) {
+                    // The page put the remote on an item itself (Settings, on the row an address names): it stays there.
+                    const now = document.activeElement
+                    if (now && now !== document.body && page?.contains(now)) {
+                        stopWaiting()
+                        return null
+                    }
                     stopgap = pageDefault()
                     if (stopgap) focus(stopgap)
                 }
@@ -508,6 +524,15 @@ export function createFocusMap(host: Host) {
             if (!active.isConnected) return true
         }
         const within = scope()
+        // A pane with a rail beside it (Settings, WP-88): Back goes to the rail's chosen page first, and leaves from there.
+        const railOf = within === document.body ? (active as Element | null)?.closest?.('[data-tv-back-to]') : null
+        if (railOf) {
+            const to = document.querySelector<HTMLElement>(railOf.getAttribute('data-tv-back-to') ?? '')
+            if (to && !railOf.contains(to)) {
+                focus(to)
+                return true
+            }
+        }
         if (within.matches?.(REACH)) {
             leaveReach()
             return true
@@ -526,6 +551,13 @@ export function createFocusMap(host: Host) {
             return true
         }
         if (within.matches?.('.other-tab')) return false
+        // The picker opened from the menu closes, as its own Close; at launch Back leaves the app as from Home.
+        if (within.matches?.('.profiles')) {
+            const close = within.querySelector<HTMLElement>('[data-picker-close]')
+            if (!close) return false
+            close.click()
+            return true
+        }
         const path = host.path()
         if (path.startsWith('/watch/')) {
             // Escape is the player's own; the remote's Back keys close it the same way.
@@ -645,7 +677,8 @@ export function createFocusMap(host: Host) {
             return
         }
 
-        if (PLAY_KEYS.has(e.key) || PLAY_CODES.has(code)) {
+        // Play would start the locked profile's video: nothing while it is locked (HX88).
+        if ((PLAY_KEYS.has(e.key) || PLAY_CODES.has(code)) && !locked()) {
             // Play on a card plays it, past its page (OK opens the page); on Home's or the page's Play it presses it.
             if (active?.matches('.card, [data-tv-first]')) {
                 e.preventDefault()
@@ -656,10 +689,11 @@ export function createFocusMap(host: Host) {
             return
         }
 
-        const to = COLOUR_KEYS[e.key] ?? COLOUR_CODES[code]
+        // Not while the profile is locked (HX88): the colour keys would open its pages behind the picker.
+        const to = locked() ? undefined : COLOUR_KEYS[e.key] ?? COLOUR_CODES[code]
         if (to) {
             e.preventDefault()
-            const item = bar()?.querySelector(`a[href="${to}"]`) as HTMLElement | null
+            const item = (bar()?.querySelector(`a[href="${to}"]`) ?? (to === '/settings' ? bar()?.querySelector('.tv-picture') : null)) as HTMLElement | null
             host.go(to)
             if (item) focus(item)
         }

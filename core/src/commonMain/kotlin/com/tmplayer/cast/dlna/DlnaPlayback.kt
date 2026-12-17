@@ -8,7 +8,9 @@ import java.util.Locale
 /** UPnP's time strings, which every renderer writes a little differently. */
 object UpnpTime {
 
-    private val TIME = Regex("""^([+-])?(\d{1,5}):(\d{1,2}):(\d{1,2})(?:\.(\d{1,9}))?(?:\.\d+)?(?:\s*[Ff]\d+/\d+)?$""")
+    // [0-9], not \d: on Android \d also matches digits of other scripts, some of which no number
+    // parser reads (a mathematical bold 0), so a renderer's odd answer would throw there only.
+    private val TIME = Regex("""^([+-])?([0-9]{1,5}):([0-9]{1,2}):([0-9]{1,2})(?:\.([0-9]{1,9}))?(?:\.[0-9]+)?(?:\s*[Ff][0-9]+/[0-9]+)?$""")
 
     /**
      * `0:00:30`, `00:00:05`, `0:00:01.016`, `+00:01:00.5` as milliseconds. Null for what carries
@@ -17,12 +19,12 @@ object UpnpTime {
     fun parseMs(text: String?): Long? {
         val m = TIME.matchEntire(text?.trim() ?: return null) ?: return null
         if (m.groupValues[1] == "-") return null
-        val h = m.groupValues[2].toLong()
-        val min = m.groupValues[3].toLong()
-        val s = m.groupValues[4].toLong()
+        val h = m.groupValues[2].toLongOrNull() ?: return null
+        val min = m.groupValues[3].toLongOrNull() ?: return null
+        val s = m.groupValues[4].toLongOrNull() ?: return null
         if (min >= 60 || s >= 60) return null
         val frac = m.groupValues[5]
-        val ms = if (frac.isEmpty()) 0L else (frac.take(3).padEnd(3, '0')).toLong()
+        val ms = if (frac.isEmpty()) 0L else (frac.take(3).padEnd(3, '0')).toLongOrNull() ?: return null
         return h * 3_600_000 + min * 60_000 + s * 1000 + ms
     }
 
@@ -89,6 +91,10 @@ class DlnaPlayback(
     private var playedOnce = false
     private var stoppedByUs = false
     private var pausedByUs = false
+    private var playAskedAtMs = -1L
+
+    /** The TV has played (or paused) this video at least once since it was loaded. */
+    val started: Boolean get() = playedOnce
 
     /** A new video was loaded, to start at [startMs]. */
     fun loaded(startMs: Long, nowMs: Long) {
@@ -97,6 +103,7 @@ class DlnaPlayback(
         playedOnce = false
         stoppedByUs = false
         pausedByUs = false
+        playAskedAtMs = -1
         seekTarget = -1
     }
 
@@ -123,9 +130,10 @@ class DlnaPlayback(
         pausedByUs = true
     }
 
-    /** TMPlayer sent Play. */
-    fun playedHere() {
+    /** TMPlayer sent Play (and the TV took it) at [nowMs]. */
+    fun playedHere(nowMs: Long) {
         pausedByUs = false
+        if (playAskedAtMs < 0) playAskedAtMs = nowMs
     }
 
     /**
@@ -143,6 +151,12 @@ class DlnaPlayback(
         val moving = state == "PLAYING"
         place = believe(rawPositionMs, moving, state == "STOPPED" || state == "NO_MEDIA_PRESENT", nowMs)
         if (moving || state == "PAUSED_PLAYBACK" || state == "PAUSED_RECORDING") playedOnce = true
+        val stopped = state == "STOPPED" || state == "NO_MEDIA_PRESENT"
+        // Told to play, never played, and still stopped: the TV could not fetch or open the video. A
+        // TV still opening it says TRANSITIONING, which waits as long as it takes.
+        if (stopped && !playedOnce && !stoppedByUs && playAskedAtMs >= 0 && nowMs - playAskedAtMs >= NEVER_STARTED_MS) {
+            return media(ReceiverState.Idle, IdleReason.Error, nowMs)
+        }
         return when (state) {
             "PLAYING" -> media(ReceiverState.Playing, null, nowMs)
             "PAUSED_PLAYBACK", "PAUSED_RECORDING" -> media(ReceiverState.Paused, null, nowMs)
@@ -203,5 +217,6 @@ class DlnaPlayback(
         const val SEEK_TOLERANCE_MS = 3_000L
         const val SEEK_PATIENCE_MS = 8_000L
         const val BACKWARD_MS = 2_000L
+        const val NEVER_STARTED_MS = 10_000L
     }
 }

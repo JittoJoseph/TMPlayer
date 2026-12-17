@@ -1,5 +1,6 @@
 package com.tmplayer.online
 
+import com.tmplayer.data.PlayPolicy
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -75,6 +76,22 @@ class MsoneTest {
     private fun srt(text: String) = "1\n00:00:01,000 --> 00:00:02,000\n$text\n".toByteArray()
 
     // ---- state -----------------------------------------------------------------------------
+
+    @Test
+    fun `the Google Play build never calls the gateway and shows no MSone`() = runBlocking {
+        PlayPolicy.storeBuild = true
+        try {
+            assertFalse(online.msoneInBuild)
+            assertFalse(online.msoneShown)
+            assertEquals(MsoneState.Unknown, online.msoneStatus(force = true).state)
+            val result = online.searchMsone(episode)
+            assertTrue(result.hits.isEmpty())
+            assertEquals(0, http.requests.size)
+        } finally {
+            PlayPolicy.storeBuild = false
+        }
+        assertTrue(online.msoneInBuild)
+    }
 
     @Test
     fun `off at the gateway says so where the results would be and never searches`() = runBlocking {

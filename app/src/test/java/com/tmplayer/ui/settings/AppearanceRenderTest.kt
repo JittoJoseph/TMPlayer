@@ -17,12 +17,14 @@ import com.tmplayer.data.Accent
 import com.tmplayer.data.FormFactor
 import com.tmplayer.data.SettingsStore
 import com.tmplayer.data.ThemeChoice
+import com.tmplayer.ui.DrainMainLooperRule
 import com.tmplayer.ui.theme.TMPlayerTheme
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -45,6 +47,10 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AppearanceRenderTest {
 
+    /** A state write left on the looper must not silence Compose for the next test (HX92). */
+    @get:Rule
+    val drain = DrainMainLooperRule()
+
 
     private val settings get() = SettingsStore(RuntimeEnvironment.getApplication())
 
@@ -61,6 +67,19 @@ class AppearanceRenderTest {
     @Test
     @Config(sdk = [28], qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
     fun tv() = pass(tv = true, form = "tv")
+
+    // Large screens (U17): the Settings page on a tablet each way up and an unfolded foldable.
+    @Test
+    @Config(sdk = [35], qualifiers = "w1280dp-h800dp-land-night-xhdpi")
+    fun tabletLyingDown() = render(tv = false) { save("settings-tablet-land.png", it) }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w800dp-h1280dp-port-night-xhdpi")
+    fun tabletUpright() = render(tv = false) { save("settings-tablet-port.png", it) }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w673dp-h841dp-port-night-xhdpi")
+    fun foldableOpen() = render(tv = false) { save("settings-foldable.png", it) }
 
     private fun pass(tv: Boolean, form: String) {
         // Still, so the switch folds away at once under Light: its fold is an animation whose frames

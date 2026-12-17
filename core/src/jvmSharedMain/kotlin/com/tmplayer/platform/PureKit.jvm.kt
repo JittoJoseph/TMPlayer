@@ -26,6 +26,8 @@ actual fun localEpochDay(epochMillis: Long, zone: TmZone): Long =
 
 actual fun localYear(epochMillis: Long, zone: TmZone): Int = Instant.ofEpochMilli(epochMillis).atZone(zone.toZoneId()).year
 
+actual fun localHour(epochMillis: Long, zone: TmZone): Int = Instant.ofEpochMilli(epochMillis).atZone(zone.toZoneId()).hour
+
 actual fun dayMonthIn(locale: TmLocale, epochMillis: Long, zone: TmZone, withYear: Boolean): String =
     DateTimeFormatter.ofPattern(if (withYear) "d MMM yyyy" else "d MMM", locale)
         .format(Instant.ofEpochMilli(epochMillis).atZone(zone.toZoneId()))
@@ -35,6 +37,9 @@ actual fun <K : Any, V : Any> concurrentMap(): MutableMap<K, V> = ConcurrentHash
 actual val ioDispatcher: CoroutineDispatcher get() = Dispatchers.IO
 
 actual fun stripCombiningMarks(text: String): String {
+    // Plain ASCII has no marks, and the first Normalizer call loads ICU data, which on a weak phone
+    // is long enough to hold a frame (Sentry ANR 161355951), so most titles never reach it.
+    if (text.all { it.code < 0x80 }) return text
     val decomposed = Normalizer.normalize(text, Normalizer.Form.NFD)
     val builder = StringBuilder(decomposed.length)
     for (character in decomposed) {

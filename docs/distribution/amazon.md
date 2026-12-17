@@ -29,36 +29,40 @@ No "Telegram" in the title (Telegram API terms 2.3). Amazon gives no maximum for
 **Short description** (2,000 bytes max; Fire TV shows only the first 200 characters, so the first
 sentence carries it):
 
-> Play the videos in your own Telegram chats and channels on Fire TV, streaming while they download. Unofficial app, not affiliated with Telegram; needs your own Telegram account.
+> Play the videos in your own Telegram chats and channels on Fire TV, streaming them. Unofficial app, not affiliated with Telegram; needs your own Telegram account.
 
-(176 characters.)
+(162 characters.)
 
 **Long description** (4,000 characters max; shown on the website and on Fire tablets, not on
 Fire TV):
 
-> TMPlayer plays the videos in your own Telegram chats and channels on your TV. It starts within seconds while the file is still downloading, and seeking re-aims the download instead of waiting for it.
+> TMPlayer plays the videos in your own Telegram chats and channels on your TV. It starts within seconds. Stream, the default, keeps only the part you are watching, so very little storage is used. Download while playing fetches the whole video as it plays, so seeking back is instant, but it needs room for the whole video and it stays under Recently played until the next video replaces it.
 >
 > Sign in by scanning a QR code with Telegram on your phone, or with your phone number. Two-step verification works. Pick a chat and only its playable videos appear, as a poster grid, with what you were watching first.
 >
 > What it plays: MKV, MP4, AVI and TS, with embedded subtitles (including PGS and VobSub) and switchable audio tracks. DTS, TrueHD and E-AC3 are decoded in software when the device cannot.
 >
-> Series: episode names such as S02E04 are recognised, so the next episode is one press away and can play on its own. TMPlayer remembers where you stopped and keeps a Continue watching row.
+> Series: every season and episode in order, with season packs and episode ranges understood, so the next episode is one press away and can play on its own. Anime gets its own episode titles and pictures. Skip intro, recap and credits buttons use the chapters inside the file first, then community timing databases. TMPlayer remembers where you stopped and keeps a Continue watching row.
 >
-> Built for the remote: the whole app works with the D-pad, the Menu button opens the player menu, and rewind and fast forward work as you expect. Thumbnails while you scrub come from the part of the video already downloaded, and are switched off on devices with 1 GB of memory to keep playback smooth.
+> Easy to start: after you sign in, one question asks which chats hold your videos. Everything else is chosen for the device. Playing videos can be Stream (keeps only the part you are watching, good for a stick with little room) or Download while playing. The Downloads tab shows what is running, paused or saved, and Free up space gives room back without touching Telegram. Offline, Home puts what is on the device first.
 >
-> Private by design: TMPlayer talks directly to Telegram from your device. There is no TMPlayer account and no server in between. No ads of its own and no analytics. Crash reports are sent only if you agree.
+> Built for the remote: the whole app works with the D-pad, the Menu button opens the player menu, and rewind and fast forward work as you expect. Small badges show 4K, 1080p, HDR, Dolby Vision, Atmos or 5.1 where the file says so. If the picture stops while the sound goes on, TMPlayer tries another decoder or player by itself. Thumbnails while you scrub come from the part of the video already downloaded, and are switched off on devices with 1 GB of memory to keep playback smooth.
 >
-> Free and open source under the GPL-3.0 licence: https://github.com/dracu-lah/TMPlayer
+> Sync across my devices: optional, off until you say yes. Where you stopped, what you watched, Watch later, favourites and bookmarks are kept in one small file in your own Saved Messages, so a TV, phone and computer agree.
+>
+> Private by design: TMPlayer talks directly to Telegram from your device. There is no TMPlayer account and no server in between. No ads of its own and no analytics. Crash reports are sent only if you agree. Optional lookups for posters, subtitles and skip times send only a title or an id, never your videos or anything from Telegram.
+>
+> Free and open source under the GPL-3.0 licence: https://github.com/dracu-lah/TMPlayer. Free. Optional support for the developer, through Buy Me a Coffee, GitHub Sponsors or UPI: it unlocks nothing and hides nothing.
 >
 > TMPlayer is an unofficial app. It is not made by, affiliated with or endorsed by Telegram. It uses the Telegram API through TDLib and needs your own Telegram account. As Telegram's API terms require, Telegram's own sponsored messages can appear in large public channels; TMPlayer adds no ads of its own.
 
 **Product feature bullets** (three to five, one per line):
 
-- Starts playing within seconds while the video is still downloading
+- Starts playing within seconds, keeping only the part you watch
 - Sign in by scanning a QR code with Telegram on your phone
-- Shows only the videos in a chat, as a poster grid, with Continue watching
 - MKV, MP4, AVI and TS with embedded subtitles and multiple audio tracks
-- Recognises episodes and plays the next one; remembers where you stopped
+- Recognises episodes, plays the next one and offers skip intro; remembers where you stopped
+- Stream or Download while playing, a Downloads tab, and a Home that works offline
 
 **Keywords** (comma separated):
 
@@ -67,7 +71,7 @@ Fire TV):
 Do not use "Telegram" as a standalone keyword that suggests an official app; "telegram videos" says
 what it plays.
 
-**Category:** Video (Movies and TV, or the console's "Video Players" subcategory if offered)
+**Category:** Video, in the console's "Video Players" subcategory if offered, never "Movies and TV"
 **(unverified: exact category names appear only in the console).**
 
 ## Contact and policy
@@ -79,7 +83,11 @@ what it plays.
 
 ## Pricing and availability
 
-- Free, all marketplaces the user wants. No in-app purchases, no subscriptions.
+- Free, all marketplaces the user wants. No in-app purchases, no subscriptions. Optional support is
+  links only (Buy Me a Coffee, GitHub Sponsors, UPI), outside Amazon's in-app purchasing, like the
+  F-Droid build (user, 2026-12-15, Q5: the Amazon file is the `-PtmFdroid=true` build, support on).
+  Amazon's monetization policy and IAP FAQ accept a donation outside IAP; if review objects, build
+  the file with `-PtmSupport=off` (no code edit).
 - **Amazon DRM: No.** The app is GPL-3.0; DRM wrapping is pointless and would complicate
   verification of the file.
 - **Amazon re-signing:** Amazon signs apps with an Amazon key unless the developer opts to keep
@@ -146,7 +154,7 @@ listed.
 | Collects personal information | No (see note) | No TMPlayer account or server. The Telegram session stays on the device. |
 | Advertising | No ads of its own; note Telegram sponsored messages | The API terms (3.3) require Telegram's sponsored messages in large public channels. Mention it in the free text box if there is one. |
 | In-app purchases | No | None. |
-| Links to external sites | Yes | Sponsor links (GitHub Sponsors, Buy Me a Coffee) shown as QR codes on TV and as links on phones; voluntary, unlock nothing. Also the GitHub and site links in About. |
+| Links to external sites | Yes | The GitHub and site links in About, and the optional support links (Buy Me a Coffee, GitHub Sponsors, UPI). |
 | Data collection, crash reporting | Opt-in only | Sentry crash reports, off by default, sent only after the user turns them on in Settings or agrees to send one when the app asks after a crash. |
 
 Expect an outcome around "Guidance Suggested" or a teen rating because of user generated content
@@ -162,7 +170,7 @@ not commit them. A script that builds every file below is kept outside the repo;
 | --- | --- | --- | --- |
 | Small icon | 114 x 114 | PNG, transparent | `site/public/icon-512.png`, resampled |
 | Large icon | 512 x 512 | PNG, transparent | `site/public/icon-512.png` as is |
-| Fire TV app icon | 1280 x 720 | PNG, no transparency | the TV banner (`tv_banner.xml`) with the name under it |
+| Fire TV app icon | 1280 x 720 | PNG, no transparency | the TV banner (`design/play-store/tv-banner.png`, the source of `tv_banner_art.webp`) |
 | Fire TV background | 1920 x 1080 | JPG or 24-bit PNG, no transparency, required | dark backdrop with the player mark |
 | Fire TV screenshots | 1920 x 1080, 3 to 10 | JPG or 24-bit PNG, no transparency | `site/public/screenshots/tv-*.webp` |
 | Tablet screenshots | 3 to 10, one of Amazon's listed sizes | PNG or JPG | the same 1920 x 1080 TV shots (1920 x 1080 is on the tablet list; the 1080 x 2400 phone shots are not) |
@@ -187,7 +195,7 @@ cp site/public/icon-512.png $D/icon-large-512.png
 magick site/public/icon-512.png -filter Lanczos -resize 114x114 $D/icon-small-114.png
 ```
 
-The 1280 x 720 icon and the 1920 x 1080 background are drawn from the `tv_banner.xml` paths and
+The 1280 x 720 icon and the 1920 x 1080 background are drawn from the TV banner and
 rendered with headless Chromium (Poppins 600 from `site/public/fonts/` for the name). A version with only
 the mark, no name, is beside it in case Amazon's preview crops the text.
 

@@ -4,13 +4,19 @@ package com.tmplayer.ui.browse
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.material3.Switch
+import androidx.compose.ui.draw.alpha
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -45,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -93,6 +100,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -100,29 +108,37 @@ import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
 import com.tmplayer.data.AddedChats
+import com.tmplayer.data.WorkStatus
+import com.tmplayer.ui.components.WorkStatusLine
+import com.tmplayer.ui.components.liveMessage
 import com.tmplayer.data.ChatBrief
 import com.tmplayer.data.ChatCount
 import com.tmplayer.data.ChatCountCalls
+import com.tmplayer.data.ChatFolderSummary
 import com.tmplayer.data.ChatGate
 import com.tmplayer.data.ChatKind
 import com.tmplayer.data.ChatPicking
 import com.tmplayer.data.ChatSuggestions
 import com.tmplayer.data.ChatSummary
+import com.tmplayer.data.ChatsGate
 import com.tmplayer.data.CountAnswer
 import com.tmplayer.data.DeviceForm
 import com.tmplayer.data.KidsLock
 import com.tmplayer.data.SettingsStore
 import com.tmplayer.data.Td
 import com.tmplayer.ui.components.EdgeStep
+import com.tmplayer.ui.components.bottomFade
 import com.tmplayer.ui.components.LoadMoreAhead
 import com.tmplayer.ui.components.deviceForm
 import com.tmplayer.ui.components.rememberJumpAheadListState
@@ -153,17 +169,19 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.runtime.State
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.semantics.role
+import androidx.compose.runtime.MutableState
+import com.tmplayer.data.AddedChat
+import androidx.compose.foundation.lazy.LazyListState
+import kotlinx.coroutines.CoroutineScope
 
 /**
- * "Add chats" (HX27): every chat of the account with a tick box, the videos each holds, and the
- * running total at the foot. A full screen on the phone, the television and the desktop alike, so
+ * "Add chats" (HX27): every chat of the account with a tick box and the number chosen at the foot. A full screen on the phone, the television and the desktop alike, so
  * a choice made on one reads the same on the others.
  *
  * The screen decides how things look and nothing else. Which rows there are, in which band, what
- * Select all means under a search or a filter, and what the foot adds up are [ChatPicking]'s;
- * what is recommended and how a count reads are [ChatSuggestions]'; every action is [model]'s.
- * A row never changes height as its count arrives (a placeholder bar holds the line), so nothing
- * moves under a finger or a remote.
+ * Select all means under a search or a filter are [ChatPicking]'s; what is recommended is
+ * [ChatSuggestions]'; every action is [model]'s. No video count is shown anywhere (Telegram's
+ * figure can be wrong): a Recommended row says in words why it is there, and the figures only rank.
  *
  * @param chats every chat of the account, unnarrowed ([ChatListViewModel.everything]).
  * @param listComplete whether the chat list is whole: the Gone band only stands once it is.
@@ -171,6 +189,10 @@ import androidx.compose.ui.semantics.role
  * @param loadingMore the next chats are being read, so [onLoadMore] waits for them.
  * @param onLoadMore asks the chat list for its next chats as the end of this list nears; nothing
  *   pages by itself, so an idle screen costs nothing.
+ * @param folders the account's Telegram folders (HX29), offered as filters beside the scopes. Their
+ *   members are read only once this screen is open ([folderStatus] says how that went), never
+ *   ahead of it, since reading them on a large account asks Telegram for every chat.
+ * @param onRetryFolders reads the folders' members again, from a folder that could not be read.
  * @param sendLogs the platform's Send logs button, drawn beside Try again when the list is short.
  * @param searchField the television's own search box, which only the app has, with what its
  *   keyboard's Search does (the remote goes to the first answer); the touch and
@@ -180,6 +202,15 @@ import androidx.compose.ui.semantics.role
  *   [onLeave] instead of asking to discard, since there is nothing behind it to go back to.
  * @param onLeave what Back does in [required] mode: leaves the app on the phone and the
  *   television, nothing on the desktop.
+ * @param confirmLeave in [required] mode, Back asks "Leave without choosing?" before [onLeave],
+ *   with or without ticks, since a stray Back would close the app on the one question it asks.
+ *   Off where leaving does nothing (the desktop).
+ * @param onContinue in [required] mode, what Continue without choosing does (ON-4): offered only
+ *   when the list is whole, nothing was recommended and nothing is ticked, since then there is
+ *   nothing sensible to tick and Back would leave the app. The gate still stands whenever a
+ *   Recommended band exists. Null offers nothing.
+ * @param onAdded how many chats the save added, told just before [onClose] when it is more than
+ *   none, so the host can say "3 chats added" as the picker leaves (WP-95).
  */
 @Composable
 fun AddChatsScreen(
@@ -193,70 +224,269 @@ fun AddChatsScreen(
     loadingMore: Boolean = false,
     onRetry: () -> Unit = {},
     onLoadMore: () -> Unit = {},
+    folders: List<ChatFolderSummary> = emptyList(),
+    folderStatus: FolderStatus = FolderStatus(),
+    onRetryFolders: () -> Unit = {},
     sendLogs: (@Composable () -> Unit)? = null,
     searchField: (@Composable (value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier, onSubmit: () -> Unit) -> Unit)? = null,
     required: Boolean = false,
     onLeave: () -> Unit = onClose,
+    confirmLeave: Boolean = false,
+    onContinue: (() -> Unit)? = null,
+    onAdded: (Int) -> Unit = {},
 ) {
+    // Split in three so that no method grows past what the release build's ProGuard can write stack
+    // map frames for (HX1, as SeriesPanel was): PickUi is what the screen remembers, PickList the
+    // rows it derives, PickScreen what it draws and how its keys behave.
     val s = LocalStrings.current
-    val countWords = remember(s) { CountWords(s) }
     val form = deviceForm()
     val tv = form == DeviceForm.Tv
-    val state by model.state.collectAsState()
+    val stateHolder = model.state.collectAsState()
+    val state by stateHolder
     val choice by AddedChats.choice.collectAsState()
+    // "All chats" (HX86): every chat counts, the ticks are disabled (and kept), the folders and the
+    // Recommended band are greyed.
+    val allOn = state.allChats
     // The television's held Down jumps a screen at a time: the rows it lands on are composed ahead (HX76).
     val listState = rememberJumpAheadListState(enabled = tv)
-    val searchFocus = remember { FocusRequester() }
-    var asking by remember { mutableStateOf<Ask?>(null) }
+    val ui = remember { PickUi() }
     // Typed here and handed on, since a text field fed back through a flow a frame late loses keys.
-    var typed by rememberSaveable { mutableStateOf(state.query) }
+    val typedState = rememberSaveable { mutableStateOf(state.query) }
+    val searchingState = rememberSaveable { mutableStateOf(state.query.isNotBlank()) }
+    val lst = rememberPickList(chats, starred, listComplete, folders, folderStatus, stateHolder, choice.chats, tv, allOn, ui)
+
+    // The remote's way round a long list (HX76): the first row takes the focus, not the search
+    // box; Right (the end side) goes to Done from any row; Left (the start side) goes back to the
+    // start of the row's band, then the band before, then the filters; Back goes up to the
+    // filters before it leaves; Page and Channel Up or Down, and Down or Up held, move a screenful.
+    val scope = rememberCoroutineScope()
+    val nowShownState = rememberUpdatedState(lst.shown)
+    val nowPlaceState = rememberUpdatedState(lst.placeOf)
+    val nowFolderReadState = rememberUpdatedState(lst.folderRead)
+    val nowPlace by nowPlaceState
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val doneReady = !(required && state.ticked.isEmpty() && !allOn)
+    // The way out of a required choice with nothing to choose (ON-4): the head start has finished
+    // with no recommendation and the whole list is in.
+    val showHint = required && listComplete && !state.recommending && !allOn &&
+        state.recommended.isEmpty() && state.ticked.isEmpty()
+    val showEscape = showHint && onContinue != null
+    val pick = PickScreen(
+        s = s, form = form, state = state, allOn = allOn, chats = chats, listComplete = listComplete, partial = partial,
+        model = model, onClose = onClose, onLeave = onLeave, confirmLeave = confirmLeave, required = required,
+        onContinue = onContinue, onRetry = onRetry, onRetryFolders = onRetryFolders, sendLogs = sendLogs,
+        searchField = searchField, folderStatus = folderStatus, listState = listState, ui = ui, lst = lst,
+        scope = scope, nowShownState = nowShownState, nowPlaceState = nowPlaceState,
+        nowFolderReadState = nowFolderReadState, rtl = rtl, doneReady = doneReady, showHint = showHint,
+        showEscape = showEscape, tick = rememberToggleTick(), typedState = typedState, searchingState = searchingState,
+    )
+
+    LaunchedEffect(Unit) { if (typedState.value != state.query) model.type(typedState.value) }
+    LaunchedEffect(chats.isNotEmpty()) { if (chats.isNotEmpty()) model.start(chats) }
+    // Saved Messages may arrive after the rest of the list: a fresh start ticks it when it does (HX86).
+    val savedId = remember(chats) { ChatPicking.savedId(chats) }
+    LaunchedEffect(savedId) { model.knowSaved(savedId) }
+    // Nothing is counted once the screen is gone, and a count already running is cancelled.
+    DisposableEffect(model) { onDispose { model.stop() } }
+    LaunchedEffect(state.saved) {
+        if (state.saved) {
+            if (state.justAdded > 0) onAdded(state.justAdded)
+            onClose()
+        }
+    }
+    // The remote starts on the first row, where OK ticks, not in the search box (HX76). Until a row
+    // is there it stands on the filters, and moves down to the first row when one lands, unless a
+    // key has been pressed since.
+    // It starts on Done instead when something is already ticked and recommended (a picker
+    // reopened over a choice already made: nothing is ticked for a first run); a band that lands
+    // late (up to 3 s) never moves a remote that has already moved. No chats at all: it starts
+    // on the rail.
+    val firstId = lst.shown.firstOrNull()?.id
+    // Only over a choice already made (HX86): a fresh install starts with Saved Messages ticked, and
+    // its remote still starts on the first row.
+    val startOnDone = tv && !state.recommending && state.recommended.isNotEmpty() && state.ticked.isNotEmpty() && doneReady &&
+        state.added.isNotEmpty() && !allOn
+    LaunchedEffect(firstId, startOnDone, allOn) {
+        if (!tv || ui.keyed) return@LaunchedEffect
+        // The list lays its first items out a frame after this runs, and a request before that
+        // finds nothing to focus.
+        withFrameNanos { }
+        withFrameNanos { }
+        if (ui.keyed) return@LaunchedEffect
+        // Every row is disabled while all chats count, so the switch is where the remote starts.
+        if (allOn && runCatching { ui.switchFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+        if (startOnDone && runCatching { ui.doneFocus.requestFocus() }.isSuccess) return@LaunchedEffect
+        val first = firstId?.let { ui.rowFocus[it] }
+        if (first == null || runCatching { first.requestFocus() }.isFailure) {
+            val _ = runCatching { pick.railNow().requestFocus() }
+        }
+    }
+    // Pressing a fold opens it, and the remote stands on its first chat.
+    LaunchedEffect(ui.foldFocus) {
+        val id = ui.foldFocus ?: return@LaunchedEffect
+        withFrameNanos { }
+        withFrameNanos { }
+        nowPlace[id]?.let { pick.focusRow(it) }
+        ui.foldFocus = null
+    }
+    // The background count waits while the remote jumps, so the list is not rebuilt mid jump.
+    // LaunchedEffect(Unit), not LaunchedEffect(racing): keying on racing read it in the body, so
+    // the whole screen recomposed on every settle flip (HX76); snapshotFlow reads it off-composition.
+    LaunchedEffect(Unit) { snapshotFlow { ui.racing }.collect { model.hold(it) } }
+    // The whole account is counted behind the first band on every platform, so the Recommended band
+    // finds a video channel however far down the list it sits (T5); the television asks one at a time.
+    LaunchedEffect(chats.isNotEmpty(), listComplete) {
+        if (!listComplete || chats.isEmpty()) return@LaunchedEffect
+        if (tv) model.countRest(chats, AddChatsViewModel.BACKGROUND_ON_TV, AddChatsViewModel.BATCH_ON_TV_MS) else model.countRest(chats)
+    }
+    // The list's own end triggers the chat list's next chats, one request at a time.
+    LoadMoreAhead(listState, enabled = !listComplete && !partial && !loadingMore, onLoadMore = onLoadMore)
+    // Back from a question puts the remote on the button that asked it.
+    var wasAsking by remember { mutableStateOf(false) }
+    LaunchedEffect(ui.asking) {
+        if (ui.asking == null && wasAsking && tv) pick.toFoot()
+        wasAsking = ui.asking != null
+    }
+    BackHandler(onBack = pick.leave)
+    pick.Body(modifier)
+}
+
+/**
+ * What the screen remembers across recompositions: the remote's stops, the flags its key handlers
+ * read, and the maps from a row to its focus and its place. One object, made once, so the screen's
+ * own method holds none of them as locals. The states are read where they are used, never when
+ * the screen is composed, so a focus move recomposes nothing.
+ */
+@Stable
+private class PickUi {
+    val searchFocus = FocusRequester()
+    val doneFocus = FocusRequester()
+    val chipFocus = FocusRequester()
+    // The television's rail (HX76): one stop per scope, and the Search entry.
+    val railFocus = ChatPicking.Scope.entries.associateWith { FocusRequester() }
+    // And one stop per folder under them (HX29), made as folders come.
+    val folderFocus = HashMap<Int, FocusRequester>()
+    // A folder that could not be read has no rows, so the remote lands on its Try again instead.
+    val retryFocus = FocusRequester()
+    val railSearchFocus = FocusRequester()
+    // The television's own keyboard in the right-hand panel while the words are being typed: the
+    // system keyboard covered the list it was typing for. The remote is on one of its keys.
+    val keyFocus = FocusRequester()
+    // The remote is on the "All chats" switch, the first stop on the television (HX86).
+    val switchFocus = FocusRequester()
+    val escapeFocus = FocusRequester()
+    // The row the remote last stood on, per scope or folder, for Right from the rail.
+    val lastIn = HashMap<Any, Long>()
+    // The rows on screen and where each sits in the lazy list, written as the list is laid out.
+    val rowFocus = HashMap<Long, FocusRequester>()
+    val lazyIndex = HashMap<Long, Int>()
+    val held = IntArray(1)
+    val jump = arrayOfNulls<Job>(1)
+    val settle = arrayOfNulls<Job>(1)
+    var asking by mutableStateOf<Ask?>(null)
+    // The row the remote stands on, kept here because the short list reads it (a focused row never folds away).
+    var onRow by mutableStateOf<Long?>(null)
+    var inSearch by mutableStateOf(false)
+    var inKeys by mutableStateOf(false)
+    // The row the remote last stood on, for Left from the panel.
+    var lastRow by mutableStateOf<Long?>(null)
+    var foldFocus by mutableStateOf<Long?>(null)
+    var inFoot by mutableStateOf(false)
+    var onSwitch by mutableStateOf(false)
+    // The remote is on the Recommended band's button, which is not a row: Back from it climbs too.
+    var onBandButton by mutableStateOf(false)
+    // Once a key is pressed the remote is the viewer's, and the first focus stops following the list.
+    var keyed by mutableStateOf(false)
+    // True while the remote is jumping and for a moment after the last jump. The rows a held Down
+    // runs past are not counted, so each jump does not also start a count in Telegram whose
+    // answer rebuilds the whole list while the next jump is being drawn (52% janky frames on the
+    // Mi TV, HX76). Cleared by time, not by the key's release, which can land on another control.
+    var racing by mutableStateOf(false)
+}
+
+/** The rows the screen derives from the chats, the folders and the viewer's choices, and how they sit in bands. */
+private class PickList(
+    val pickable: List<ChatFolderSummary>,
+    val folderId: Int?,
+    val folderRead: FolderRead,
+    val rows: List<ChatPicking.Row>,
+    val foldOpen: MutableState<Set<ChatPicking.Band>>,
+    val visible: Set<Long>,
+    val holding: Boolean,
+    val bands: Map<ChatPicking.Band, List<ChatPicking.Item>>,
+    val shown: List<ChatPicking.Row>,
+    val placeOf: HashMap<Long, Int>,
+)
+
+@Composable
+private fun rememberPickList(
+    chats: List<ChatSummary>,
+    starred: Set<Long>,
+    listComplete: Boolean,
+    folders: List<ChatFolderSummary>,
+    folderStatus: FolderStatus,
+    stateHolder: State<AddChatsViewModel.State>,
+    addedNames: List<AddedChat>,
+    tv: Boolean,
+    allOn: Boolean,
+    ui: PickUi,
+): PickList {
+    // Read through the holder inside the derived values below, as the screen's own state was, so
+    // they follow it without being rebuilt.
+    val state by stateHolder
 
     // A chat ticked that the list does not hold: the Gone rows' candidates. Derived, so a tick on a
     // chat that is there does not rebuild the rows.
     val everyId = remember(chats) { chats.mapTo(HashSet()) { it.id } }
     val strays by remember(everyId) { derivedStateOf { state.ticked.filterTo(LinkedHashSet()) { it !in everyId } } }
-    val rows = remember(chats, state.query, state.scope, state.recommended, starred, listComplete, strays, choice.chats) {
+    // The folders offered as filters (HX29). One that vanished while it was chosen (deleted in
+    // Telegram, or the list read again without it) is not chosen any more: the list falls back to
+    // every chat rather than sit on a filter with no chip.
+    val pickable = remember(folders) { ChatPicking.pickable(folders) }
+    val folderId = state.folder?.takeIf { id -> !allOn && pickable.any { it.id == id } }
+    val folderRead = folderId?.let { folderStatus.read(it) } ?: FolderRead.Loaded
+    val rows = remember(chats, state.query, state.scope, folderId, state.recommended, state.added, starred, listComplete, strays, addedNames, allOn) {
         ChatPicking.rows(
             chats = chats,
-            added = strays,
-            addedNames = choice.chats,
+            // A chat left since it was ticked has nothing to remove while every chat counts.
+            added = if (allOn) emptySet() else strays,
+            addedNames = addedNames,
             starred = starred,
             recommended = state.recommended,
             query = state.query,
             scope = state.scope,
+            folder = folderId,
             listComplete = listComplete,
+            alreadyAdded = state.added,
         )
     }
-    // The row the remote stands on, kept here because the short list reads it (a focused row never folds away).
-    var onRow by remember { mutableStateOf<Long?>(null) }
     // The television folds the chats counted at no videos into one row per band (HX76), unless a
     // search asks a question about every chat. A derived list, so a count that changes nothing
     // visible does not rebuild the rows.
-    var foldOpen by remember(state.scope) { mutableStateOf<Set<ChatPicking.Band>>(emptySet()) }
+    val foldOpen = remember(state.scope, folderId) { mutableStateOf<Set<ChatPicking.Band>>(emptySet()) }
     val folding = tv && state.query.isBlank()
     // onRow is read untracked (HX76): a focus move alone never re-runs fold over every row (it ran
     // once per held-Down jump, 11 ms each plus a GC spike, even through a narrower derived value,
     // since a derived state tracks what its inner derived states read). The row the remote stands
     // on only matters when a count or a tick refolds, and those are tracked. A row kept for the
     // focus stays unfolded after the remote leaves it, until the next refold.
-    val items by remember(rows, folding, foldOpen) {
+    val items by remember(rows, folding, foldOpen.value) {
         derivedStateOf {
             if (folding) {
-                val focusedRow = Snapshot.withoutReadObservation { onRow }
+                val focusedRow = Snapshot.withoutReadObservation { ui.onRow }
                 val keep = focusedRow?.let { state.ticked + it } ?: state.ticked
-                ChatPicking.fold(rows, state.counted, keep, foldOpen)
+                ChatPicking.fold(rows, state.counted, keep, foldOpen.value)
             } else {
                 rows.map { ChatPicking.Item.Chat(it) }
             }
         }
     }
     val visible = remember(items) { ChatPicking.visible(items.mapNotNull { (it as? ChatPicking.Item.Chat)?.row }) }
-    val total = ChatPicking.total(state.ticked, state.counted)
 
     // The Recommended band is worked out in the first seconds and lands above every other band,
     // which moved the row under a click or a finger down a whole band. Until it is taken its place
     // is held by placeholders, and the bands under it wait with it.
-    val holding = state.recommending && state.query.isBlank() && state.scope == ChatPicking.Scope.All
+    val holding = state.recommending && state.query.isBlank() && state.scope == ChatPicking.Scope.All && folderId == null
     val bands = remember(items) { items.groupBy { it.band } }
     // The rows as drawn, top to bottom, which is what the remote's jumps count in (HX76). A fold
     // row stands in as a row of its own, so the remote lands on it like any other.
@@ -266,105 +496,154 @@ fun AddChatsScreen(
         }
     }
     val placeOf = remember(shown) { HashMap<Long, Int>(shown.size * 2).apply { shown.forEachIndexed { i, row -> put(row.id, i) } } }
+    return PickList(pickable, folderId, folderRead, rows, foldOpen, visible, holding, bands, shown, placeOf)
+}
 
-    // The remote's way round a long list (HX76): the first row takes the focus, not the search
-    // box; Right (the end side) goes to Done from any row; Left (the start side) goes back to the
-    // start of the row's band, then the band before, then the filters; Back goes up to the
-    // filters before it leaves; Page and Channel Up or Down, and Down or Up held, move a screenful.
-    val scope = rememberCoroutineScope()
-    val doneFocus = remember { FocusRequester() }
-    val chipFocus = remember { FocusRequester() }
-    // The television's rail (HX76): one stop per scope, and the Search entry.
-    val railFocus = remember { ChatPicking.Scope.entries.associateWith { FocusRequester() } }
-    val railSearchFocus = remember { FocusRequester() }
-    var inSearch by remember { mutableStateOf(false) }
-    var searching by rememberSaveable { mutableStateOf(state.query.isNotBlank()) }
-    // The row the remote last stood on, overall and per scope, for Left from the panel and Right from the rail.
-    var lastRow by remember { mutableStateOf<Long?>(null) }
-    val lastIn = remember { HashMap<ChatPicking.Scope, Long>() }
-    var foldFocus by remember { mutableStateOf<Long?>(null) }
-    // The rows on screen and where each sits in the lazy list, written as the list is laid out.
-    val rowFocus = remember { HashMap<Long, FocusRequester>() }
-    val lazyIndex = remember { HashMap<Long, Int>() }
-    var inFoot by remember { mutableStateOf(false) }
-    // Once a key is pressed the remote is the viewer's, and the first focus stops following the list.
-    var keyed by remember { mutableStateOf(false) }
-    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    val held = remember { IntArray(1) }
-    val jump = remember { arrayOfNulls<Job>(1) }
-    // True while the remote is jumping and for a moment after the last jump. The rows a held Down
-    // runs past are not counted, so each jump does not also start a count in Telegram whose
-    // answer rebuilds the whole list while the next jump is being drawn (52% janky frames on the
-    // Mi TV, HX76). Cleared by time, not by the key's release, which can land on another control.
-    var racing by remember { mutableStateOf(false) }
-    val settle = remember { arrayOfNulls<Job>(1) }
-    val nowShown by rememberUpdatedState(shown)
-    val nowPlace by rememberUpdatedState(placeOf)
-    val doneReady = !(required && state.ticked.isEmpty())
+/**
+ * What the screen draws and how its keys behave. Made again on each composition, so what its
+ * functions hold is what that composition saw, as the closures they replace held it; the states
+ * it works on are [PickUi]'s and are read when they are used.
+ */
+private class PickScreen(
+    val s: Messages,
+    val form: DeviceForm,
+    val state: AddChatsViewModel.State,
+    val allOn: Boolean,
+    val chats: List<ChatSummary>,
+    val listComplete: Boolean,
+    val partial: Boolean,
+    val model: AddChatsViewModel,
+    val onClose: () -> Unit,
+    val onLeave: () -> Unit,
+    val confirmLeave: Boolean,
+    val required: Boolean,
+    val onContinue: (() -> Unit)?,
+    val onRetry: () -> Unit,
+    val onRetryFolders: () -> Unit,
+    val sendLogs: (@Composable () -> Unit)?,
+    val searchField: (@Composable (value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier, onSubmit: () -> Unit) -> Unit)?,
+    val folderStatus: FolderStatus,
+    val listState: LazyListState,
+    val ui: PickUi,
+    val lst: PickList,
+    val scope: CoroutineScope,
+    val nowShownState: State<List<ChatPicking.Row>>,
+    val nowPlaceState: State<HashMap<Long, Int>>,
+    val nowFolderReadState: State<FolderRead>,
+    val rtl: Boolean,
+    val doneReady: Boolean,
+    val showHint: Boolean,
+    val showEscape: Boolean,
+    val tick: (Boolean) -> Unit,
+    val typedState: MutableState<String>,
+    val searchingState: MutableState<Boolean>,
+) {
+    val tv = form == DeviceForm.Tv
+    val compact = form != DeviceForm.Phone
+    val chosen = state.ticked.size
+    var typed by typedState
+    var searching by searchingState
+    val nowShown by nowShownState
+    val nowPlace by nowPlaceState
+    val nowFolderRead by nowFolderReadState
+    val pickable = lst.pickable
+    val folderId = lst.folderId
+    val folderRead = lst.folderRead
+    val rows = lst.rows
+    val visible = lst.visible
+    val holding = lst.holding
+    val bands = lst.bands
+    val shown = lst.shown
+    val start = if (rtl) Key.DirectionRight else Key.DirectionLeft
+    val end = if (rtl) Key.DirectionLeft else Key.DirectionRight
+    val onType: (String) -> Unit = { typed = it; model.type(it) }
+    val railNow = { folderId?.let { ui.folderFocus.getOrPut(it) { FocusRequester() } } ?: ui.railFocus.getValue(state.scope) }
+    val flipAll = { tick(!allOn); model.setAllChats(!allOn, chats, listComplete) }
+
 
     fun focusRow(at: Int) {
         val list = nowShown
-        if (list.isEmpty() || jump[0]?.isActive == true) return
+        if (list.isEmpty() || ui.jump[0]?.isActive == true) return
         val row = list[at.coerceIn(0, list.lastIndex)]
-        racing = true
-        settle[0]?.cancel()
-        settle[0] = scope.launch {
+        ui.racing = true
+        ui.settle[0]?.cancel()
+        ui.settle[0] = scope.launch {
             delay(RACE_SETTLE_MS)
-            racing = false
+            ui.racing = false
         }
-        jump[0] = scope.launch {
-            val index = lazyIndex[row.id]
+        ui.jump[0] = scope.launch {
+            val index = ui.lazyIndex[row.id]
             if (index != null && listState.layoutInfo.visibleItemsInfo.none { it.key == row.id }) {
                 // One item above it stays in sight, so the jump reads as a move and not a new page.
                 listState.scrollToItem((index - 1).coerceAtLeast(0))
             }
             withFrameNanos { }
-            rowFocus[row.id]?.let { runCatching { it.requestFocus() } }
+            ui.rowFocus[row.id]?.let { val _ = runCatching { it.requestFocus() } }
         }
     }
     fun toTop() {
         scope.launch {
             listState.scrollToItem(0)
             withFrameNanos { }
-            runCatching { (if (tv) railFocus.getValue(state.scope) else chipFocus).requestFocus() }
+            val _ = runCatching { (if (tv) railNow() else ui.chipFocus).requestFocus() }
         }
     }
-    // Right or Select on a rail entry: the scope is chosen, and the remote goes to its list, on the
-    // row it last stood on there or else the first (HX76). An empty scope keeps the remote on the rail.
-    fun intoList(chosen: ChatPicking.Scope) {
-        model.scope(chosen)
+    // Right or Select on a rail entry: the scope (or folder) is chosen, and the remote goes to its
+    // list, on the row it last stood on there or else the first (HX76). An empty one, or a folder
+    // not read yet, keeps the remote on the rail.
+    fun landIn(key: Any) {
         scope.launch {
             withFrameNanos { }
             withFrameNanos { }
             val list = nowShown
-            if (list.isEmpty()) return@launch
-            val back = lastIn[chosen]?.let { nowPlace[it] }
+            if (list.isEmpty()) {
+                // The button is composed with the list's next frame; ask until it is there.
+                if (nowFolderRead == FolderRead.NotLoaded) repeat(5) {
+                    if (runCatching { ui.retryFocus.requestFocus() }.getOrDefault(false)) return@launch
+                    withFrameNanos { }
+                }
+                return@launch
+            }
+            val back = ui.lastIn[key]?.let { nowPlace[it] }
             focusRow(back ?: 0)
         }
+    }
+    fun intoList(chosen: ChatPicking.Scope) {
+        model.scope(chosen)
+        landIn(chosen)
+    }
+    fun intoFolder(id: Int) {
+        model.folder(id)
+        landIn(id)
     }
     fun intoSearch() {
         searching = true
         scope.launch {
             withFrameNanos { }
             withFrameNanos { }
-            runCatching { searchFocus.requestFocus() }
+            // The television types on its own keys; the field stays for the system keyboard (OK on it).
+            val _ = runCatching { if (tv) ui.keyFocus.requestFocus() else ui.searchFocus.requestFocus() }
         }
     }
     fun backToRow() {
-        val at = lastRow?.let { nowPlace[it] } ?: 0
+        val at = ui.lastRow?.let { nowPlace[it] } ?: 0
         focusRow(at)
     }
     // Done; with nothing ticked in the mandatory choice it is off and the remote stays put. No picker has a Select all for now (user, 2026-11-03).
-    fun toFoot(): Boolean = doneReady && runCatching { doneFocus.requestFocus() }.isSuccess
+    fun toFoot(): Boolean = when {
+        doneReady -> runCatching { ui.doneFocus.requestFocus() }.isSuccess
+        showEscape -> runCatching { ui.escapeFocus.requestFocus() }.isSuccess
+        else -> false
+    }
     fun rowKey(event: KeyEvent, id: Long): Boolean {
         val vertical = event.key == Key.DirectionDown || event.key == Key.DirectionUp
         if (event.type == KeyEventType.KeyUp) {
-            if (vertical) held[0] = 0
+            if (vertical) ui.held[0] = 0
             return false
         }
         if (event.type != KeyEventType.KeyDown) return false
         val at = nowPlace[id] ?: return false
-        val page = (listState.layoutInfo.visibleItemsInfo.size - 2).coerceAtLeast(3)
+        val page = com.tmplayer.ui.components.PageKeys.listScreenful(listState.layoutInfo.visibleItemsInfo.size)
         val end = if (rtl) Key.DirectionLeft else Key.DirectionRight
         val start = if (rtl) Key.DirectionRight else Key.DirectionLeft
         return when (event.key) {
@@ -386,128 +665,98 @@ fun AddChatsScreen(
                 }
                 true
             }
-            Key.PageDown, Key.ChannelDown -> { focusRow(at + page); true }
-            Key.PageUp, Key.ChannelUp -> { if (at == 0) toTop() else focusRow(at - page); true }
             Key.DirectionDown, Key.DirectionUp -> {
                 // A held arrow walks row by row for a moment, then half a screen at a time; a jump
                 // still running swallows the repeats, so a slow television is not queued up. Half,
                 // not a full page: each jump composes about 4 new rows rather than 7, which is
                 // what a held Down cost on the Mi TV (HX76). Page and Channel keys keep a screenful.
-                held[0]++
-                if (held[0] <= HOLD_REPEATS) return false
+                ui.held[0]++
+                if (ui.held[0] <= HOLD_REPEATS) return false
                 val step = (page / 2).coerceAtLeast(2)
                 focusRow(if (event.key == Key.DirectionDown) at + step else at - step)
                 true
             }
-            else -> false
+            // Page, Channel and Fast forward move a screenful (PageKeys owns which keys they are).
+            else -> {
+                val dir = com.tmplayer.ui.components.PageKeys.step(event.key)
+                when {
+                    dir == 0 -> false
+                    dir < 0 && at == 0 -> { toTop(); true }
+                    else -> { focusRow(at + dir * page); true }
+                }
+            }
         }
     }
     fun rowModifier(id: Long, requester: FocusRequester): Modifier = Modifier
         .focusRequester(requester)
         .onFocusChanged {
             if (it.hasFocus) {
-                onRow = id
-                lastRow = id
-                lastIn[state.scope] = id
-            } else if (onRow == id) {
-                onRow = null
+                ui.onRow = id
+                ui.lastRow = id
+                ui.lastIn[folderId ?: state.scope] = id
+            } else if (ui.onRow == id) {
+                ui.onRow = null
             }
         }
         .onPreviewKeyEvent { rowKey(it, id) }
     // Enter in the search box (the television keyboard's Search) puts the remote on the first answer.
     val toFirstRow = { if (nowShown.isNotEmpty()) focusRow(0) }
 
-    LaunchedEffect(Unit) { if (typed != state.query) model.type(typed) }
-    LaunchedEffect(chats.isNotEmpty()) { if (chats.isNotEmpty()) model.start(chats) }
-    // Nothing is counted once the screen is gone, and a count already running is cancelled.
-    DisposableEffect(model) { onDispose { model.stop() } }
-    LaunchedEffect(state.saved) { if (state.saved) onClose() }
-    // The remote starts on the first row, where OK ticks, not in the search box (HX76). Until a row
-    // is there it stands on the filters, and moves down to the first row when one lands, unless a
-    // key has been pressed since.
-    // It starts on Done instead when the Recommended band ticked something, so most viewers press
-    // OK once; a band that lands late (up to 3 s) never moves a remote that has already moved. No
-    // chats at all: it starts on the rail.
-    val firstId = shown.firstOrNull()?.id
-    val startOnDone = tv && !state.recommending && state.recommended.isNotEmpty() && state.ticked.isNotEmpty() && doneReady
-    LaunchedEffect(firstId, startOnDone) {
-        if (!tv || keyed) return@LaunchedEffect
-        // The list lays its first items out a frame after this runs, and a request before that
-        // finds nothing to focus.
-        withFrameNanos { }
-        withFrameNanos { }
-        if (keyed) return@LaunchedEffect
-        if (startOnDone && runCatching { doneFocus.requestFocus() }.isSuccess) return@LaunchedEffect
-        val first = firstId?.let { rowFocus[it] }
-        if (first == null || runCatching { first.requestFocus() }.isFailure) {
-            runCatching { railFocus.getValue(state.scope).requestFocus() }
-        }
-    }
-    // Pressing a fold opens it, and the remote stands on its first chat.
-    LaunchedEffect(foldFocus) {
-        val id = foldFocus ?: return@LaunchedEffect
-        withFrameNanos { }
-        withFrameNanos { }
-        nowPlace[id]?.let { focusRow(it) }
-        foldFocus = null
-    }
-    // The background count waits while the remote jumps, so the list is not rebuilt mid jump.
-    // LaunchedEffect(Unit), not LaunchedEffect(racing): keying on racing read it in the body, so
-    // the whole screen recomposed on every settle flip (HX76); snapshotFlow reads it off-composition.
-    LaunchedEffect(Unit) { snapshotFlow { racing }.collect { model.hold(it) } }
-    LaunchedEffect(chats.isNotEmpty(), listComplete) { if (tv && listComplete && chats.isNotEmpty()) model.countRest(chats, AddChatsViewModel.BACKGROUND_ON_TV, AddChatsViewModel.BATCH_ON_TV_MS) }
-    // The list's own end triggers the chat list's next chats, one request at a time.
-    LoadMoreAhead(listState, enabled = !listComplete && !partial && !loadingMore, onLoadMore = onLoadMore)
-    // Back from a question puts the remote on the button that asked it.
-    var wasAsking by remember { mutableStateOf(false) }
-    LaunchedEffect(asking) {
-        if (asking == null && wasAsking && tv) toFoot()
-        wasAsking = asking != null
-    }
-
     val leave = {
         when {
-            asking != null -> asking = null
+            ui.asking != null -> ui.asking = null
+            // Back empties the search words first (rule 2: clear, then close), and a remote only
+            // from the field: from a row it climbs to the top, as below.
+            typed.isNotEmpty() && (!tv || ui.inSearch || ui.inKeys) -> onType("")
             // On the television Back from the list or the foot goes up to the filters first, so
             // the top of a long list is one press away; Back there leaves.
-            tv && (onRow != null || inFoot || inSearch) -> toTop()
+            tv && (ui.onRow != null || ui.inFoot || ui.inSearch || ui.onBandButton || ui.onSwitch) -> toTop()
             // Nothing behind the mandatory choice to go back to: Back leaves the app (or, on the
-            // desktop, does nothing), and the ticks are not lost to a discard question.
+            // desktop, does nothing). It always asks "Leave without choosing?" first.
+            required && confirmLeave && !state.saving -> ui.asking = Ask.Leave
             required -> onLeave()
-            model.changed -> asking = Ask.Discard
+            model.changed -> ui.asking = Ask.Discard
             else -> onClose()
         }
     }
-    BackHandler(onBack = leave)
 
-
-    val tick = rememberToggleTick()
-    val compact = form != DeviceForm.Phone
-
-    val outer = when (form) {
-        DeviceForm.Tv -> Modifier.padding(horizontal = Tv.SafeH, vertical = Tv.SafeV)
-        DeviceForm.Desktop -> Modifier.padding(horizontal = 40.dp, vertical = 28.dp)
-        DeviceForm.Phone -> Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 16.dp)
-    }
-    Box(
-        modifier
-            .fillMaxSize()
-            .background(Tone.background)
-            // Over another screen on the desktop: it takes the pointer, and the arrows never leave it.
-            .pointerInput(Unit) {}
-            .focusProperties { onExit = { if (requestedFocusDirection in ARROWS) cancelFocusChange() } }
-            .focusGroup()
-            .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown) keyed = true
-                false
+    @Composable
+    fun Body(modifier: Modifier) {
+        val outer = when (form) {
+            DeviceForm.Tv -> Modifier.padding(horizontal = Tv.SafeH, vertical = Tv.SafeV)
+            DeviceForm.Desktop -> Modifier.padding(horizontal = 40.dp, vertical = 28.dp)
+            DeviceForm.Phone -> Modifier.windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 16.dp)
+        }
+        Box(
+            modifier
+                .fillMaxSize()
+                .background(Tone.background)
+                // Over another screen on the desktop: it takes the pointer, and the arrows never leave it.
+                .pointerInput(Unit) {}
+                .focusProperties { onExit = { if (requestedFocusDirection in ARROWS) cancelFocusChange() } }
+                .focusGroup()
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown) ui.keyed = true
+                    false
+                }
+                .then(outer),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            if (tv) {
+                TvLayout()
+            } else {
+                Column(Modifier.widthIn(max = 680.dp).fillMaxWidth().fillMaxHeight()) {
+                    ListPane()
+                    FootPane()
+                }
             }
-            .then(outer),
-        contentAlignment = Alignment.TopCenter,
-    ) {
-        val searchBox: @Composable () -> Unit = {
-        val field = Modifier.fillMaxWidth().focusRequester(searchFocus).onFocusChanged { inSearch = it.hasFocus }
+        }
+    }
+
+    @Composable
+    fun SearchBox() {
+        val field = Modifier.fillMaxWidth().focusRequester(ui.searchFocus).onFocusChanged { ui.inSearch = it.hasFocus }
         Box(Modifier.padding(top = 12.dp)) {
-            val onType: (String) -> Unit = { typed = it; model.type(it) }
             if (searchField != null) {
                 searchField(typed, onType, s.commonSearch, field, toFirstRow)
             } else {
@@ -519,6 +768,14 @@ fun AddChatsScreen(
                     singleLine = true,
                     placeholder = { Text(s.commonSearch) },
                     leadingIcon = { Icon(TmIcons.Search, contentDescription = null, tint = Tone.muted) },
+                    // A cross to empty the box, on a touch screen and a pointer. Not on the television:
+                    // a second stop beside the field took the remote's Down from the rows (T1's cross
+                    // was taken back for it); there Back clears the words.
+                    trailingIcon = if (typed.isNotEmpty() && !tv) {
+                        { com.tmplayer.ui.components.ClearButton(s.browseClearSearch, onClick = { onType("") }) }
+                    } else {
+                        null
+                    },
                     shape = RoundedCornerShape(Corner.Large),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = Tone.surface,
@@ -535,378 +792,693 @@ fun AddChatsScreen(
                 )
             }
         }
-        }
-        val listPane: @Composable ColumnScope.() -> Unit = {
-            // On the television the list steps instead of sliding each focused row a third of the way
-            // down: the slide was a fresh layout of the list on every frame of every press (HX76).
-            EdgeStep(start = 24.dp, end = 24.dp, enabled = tv) {
-                LazyColumn(
-                    Modifier.weight(1f).fillMaxWidth(),
-                    state = listState,
-                    contentPadding = PaddingValues(top = if (form == DeviceForm.Phone) 16.dp else 0.dp, bottom = 8.dp),
-                ) { CountingScope(this).run {
-                    if (!tv) {
-                    // A phone stacks Back, the title and the words; a wide screen has the room to put Back
-                    // beside the title, which leaves more of it for the rows.
-                    val headingText = if (required) s.pickerGateTitle else s.pickerChooseChats
-                    val blurbText = if (required) s.pickerGateBody else s.pickerBlurbOnly
-                    if (compact) {
-                        item(key = "title") {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                    if (!required) QuietButton(s.commonBack, icon = true, onClick = leave)
-                                    Text(
-                                        headingText,
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        color = Tone.text,
-                                        modifier = Modifier.semantics { heading() },
-                                    )
-                                }
-                                Text(blurbText, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
-                            }
-                        }
-                    } else {
-                        if (!required) {
-                            item(key = "back") {
-                                QuietButton(s.commonBack, icon = true, onClick = leave)
-                            }
-                        }
-                        item(key = "title") {
-                            Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    headingText,
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    color = Tone.text,
-                                    modifier = Modifier.semantics { heading() },
-                                )
-                                Text(blurbText, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
-                            }
-                        }
-                    }
-                    item(key = "search") { searchBox() }
-                    item(key = "scopes") {
-                        Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Row(
-                                Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                for (scope in ChatPicking.Scope.entries) {
-                                    CopyChip(
-                                        label = scopeLabel(scope, s),
-                                        chosen = state.scope == scope,
-                                        onClick = { model.scope(scope) },
-                                        modifier = if (state.scope == scope) Modifier.focusRequester(chipFocus) else Modifier,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    }
-                    if (!listComplete && !partial) {
-                        item(key = "loading") {
-                            val words = s.pickerLoading
-                            LinearProgressIndicator(
-                                modifier = Modifier.fillMaxWidth().height(2.dp).semantics { contentDescription = words },
-                                color = Tone.accent,
-                                trackColor = Tone.track,
-                            )
-                        }
-                    }
-                    if (partial) {
-                        item(key = "partial") {
-                            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(s.chatsSomeNotLoaded, style = MaterialTheme.typography.bodyMedium, color = Tone.danger)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    SetupButton(s.commonTryAgain, primary = true, onClick = onRetry)
-                                    sendLogs?.invoke()
-                                }
-                            }
-                        }
-                    }
-                    if (rows.isEmpty()) {
-                        item(key = "empty") {
-                            val words = if (state.query.isNotBlank()) s.chatsNoMatch(state.query.trim()) else s.pickerEmpty
-                            // While the list is still arriving an empty screen is not an answer yet.
-                            if (listComplete || partial) {
-                                Text(words, style = MaterialTheme.typography.bodyMedium, color = Tone.muted, modifier = Modifier.padding(vertical = 16.dp))
-                            }
-                        }
-                    }
-                    val divider = 16.dp + (if (tv) 52.dp else 44.dp) + 12.dp
-                    for ((band, inBand) in bands) {
-                        if (holding && band != ChatPicking.Band.Saved) continue
-                        val label = if (bands.size > 1 || holding) bandLabel(band, s) else null
-                        if (label != null) {
-                            item(key = "band-$band") { BandLabel(label) }
-                        }
-                        if (band == ChatPicking.Band.Recommended && state.belowBar) {
-                            item(key = "below-bar") {
-                                Text(
-                                    s.pickerBelowBar(ChatSuggestions.MIN_VIDEOS),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Tone.muted,
-                                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-                                )
-                            }
-                        }
-                        val base = count
-                        inBand.forEachIndexed { i, entry -> lazyIndex[itemRow(entry).id] = base + i }
-                        // One content type, so a jump of the remote reuses the rows it scrolls away
-                        // rather than building a screenful from nothing in one frame.
-                        itemsIndexed(inBand, key = { _, entry -> itemRow(entry).id }, contentType = { _, _ -> ROW_TYPE }) { index, item ->
-                            val row = itemRow(item)
-                            // Only a row on screen is counted: this effect leaves with the row. It
-                            // waits for the list to stop (a fling, a held Down), so the rows run past
-                            // on the way are never counted at all, and for the row to be in sight,
-                            // since the rows composed ahead of a jump run it too.
-                            if (item is ChatPicking.Item.Chat && row.band != ChatPicking.Band.Gone) LaunchedEffect(row.id) {
-                                snapshotFlow {
-                                    racing || listState.isScrollInProgress ||
-                                        listState.layoutInfo.visibleItemsInfo.none { it.key == row.id }
-                                }.first { !it }
-                                model.count(row.id)
-                            }
-                            val ticked = row.id in state.ticked
-                            val requester = remember(row.id) { FocusRequester() }
-                            DisposableEffect(row.id) {
-                                rowFocus[row.id] = requester
-                                onDispose { if (rowFocus[row.id] === requester) rowFocus.remove(row.id) }
-                            }
-                            val card = rowModifier(row.id, requester)
-                                .groupedCard(GroupPlace(first = index == 0, last = index == inBand.lastIndex), divider)
-                            if (item is ChatPicking.Item.Folded) {
-                                FoldRow(
-                                    label = s.pickerFold(item.count),
-                                    modifier = card,
-                                    onOpen = {
-                                        foldFocus = ChatPicking.foldedIn(rows, state.counted, state.ticked, item.band).firstOrNull()?.id
-                                        foldOpen = foldOpen + item.band
-                                    },
-                                )
-                            } else if (row.band == ChatPicking.Band.Gone) {
-                                GoneRow(row, tv, card, onRemove = { model.toggle(row.id) })
-                            } else {
-                                val shape = ChatSuggestions.shape(state.counted[row.id])
-                                PickRow(
-                                    row = row,
-                                    ticked = ticked,
-                                    shape = shape,
-                                    countWords = countWords,
-                                    tv = tv,
-                                    modifier = card,
-                                    onToggle = { tick(!ticked); model.toggle(row.id) },
-                                    onCountAgain = { model.countAgain(row.id) },
-                                    onToggleStar = { model.toggleStar(row.id) },
-                                )
-                            }
-                        }
-                    }
-                    if (holding) {
-                        item(key = "band-recommended-held") {
-                            Column {
-                                BandLabel(s.pickerBandRecommended)
-                                PickSkeleton(rows = HELD_ROWS, tv = tv, divider = divider)
-                            }
-                        }
-                    }
-                } }
+    }
+
+    @Composable
+    fun ColumnScope.ListPane() {
+        val windowHeight = LocalWindowInfo.current.containerSize.height
+        val shortWindow = windowHeight in 1 until with(LocalDensity.current) { 480.dp.roundToPx() }
+        val bigFont = LocalDensity.current.fontScale >= 1.5f
+        // The count of chats read so far, above the list and not in it: a list scrolled down
+        // would hide it, and on a big account that is where the viewer is (WP-95). Nothing
+        // while the list is whole, and no space taken then.
+        if (!listComplete && !partial) {
+            val sofar = rememberThrottledCount(chats.size)
+            val wait = s.pickerLoading
+            Column(Modifier.fillMaxWidth()) {
+                WorkStatusLine(
+                    WorkStatus.Syncing(what = if (sofar > 0) s.pickerLoadingCount(sofar) else wait),
+                    asked = true,
+                )
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(2.dp).semantics { contentDescription = wait },
+                    color = Tone.accent,
+                    trackColor = Tone.track,
+                )
             }
         }
-
-        val questionUi: (@Composable () -> Unit)? = asking?.let { question ->
-            {
-                when (question) {
-                    Ask.Discard -> Confirm(
-                        title = s.pickerDiscardTitle,
-                        body = s.pickerDiscardBody,
-                        action = s.pickerDiscardYes,
-                        onYes = {
-                            asking = null
-                            onClose()
-                        },
-                        onNo = { asking = null },
-                    )
+        // On the television the list steps instead of sliding each focused row a third of the way
+        // down: the slide was a fresh layout of the list on every frame of every press (HX76).
+        EdgeStep(start = 24.dp, end = 24.dp, enabled = tv) {
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth().then(if (form == DeviceForm.Phone) Modifier.bottomFade({ listState.canScrollForward }, 20.dp, Tone.background) else Modifier),
+                state = listState,
+                contentPadding = PaddingValues(top = if (form == DeviceForm.Phone) 16.dp else 0.dp, bottom = 8.dp),
+            ) {
+                CountingScope(this).run {
+                    val divider = 16.dp + (if (tv) 52.dp else 44.dp) + 12.dp
+                    topItems(shortWindow, bigFont)
+                    partialItem()
+                    emptyItem()
+                    folderItems()
+                    bandItems(divider)
+                    heldItem(divider)
                 }
             }
         }
-        // A save that failed says so, with Try again and Send logs; nothing tries again on its own.
-        val failure: @Composable () -> Unit = {
-            val failed = state.error
-            if (failed != null) {
-                Column(
-                    Modifier.fillMaxWidth().padding(top = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(failed, style = MaterialTheme.typography.bodyMedium, color = Tone.danger)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        SetupButton(s.commonTryAgain, primary = true, onClick = { model.done(chats) })
+    }
+
+    private fun CountingScope.topItems(shortWindow: Boolean, bigFont: Boolean) {
+        if (!tv) {
+            // A phone stacks Back, the title and the words; a wide screen has the room to put Back
+            // beside the title, which leaves more of it for the rows.
+            val headingText = if (required) s.setupWhichTitle else s.pickerChooseChats
+            val blurbText = if (required) s.setupWhichBody else s.pickerBlurbOnly
+            if (compact || shortWindow) {
+                item(key = "title") {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            if (!required) QuietButton(s.commonBack, icon = true, onClick = leave)
+                            Text(
+                                headingText,
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = Tone.text,
+                                modifier = Modifier.semantics { heading() },
+                            )
+                        }
+                        if (!shortWindow) Text(blurbText, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
+                    }
+                }
+            } else {
+                if (!required) {
+                    item(key = "back") {
+                        QuietButton(s.commonBack, icon = true, onClick = leave)
+                    }
+                }
+                item(key = "title") {
+                    Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            headingText,
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = Tone.text,
+                            modifier = Modifier.semantics { heading() },
+                        )
+                        // At a large font the words give way to the switch (HX86): the filters and a whole row stay in sight.
+                        if (!bigFont) Text(blurbText, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
+                    }
+                }
+            }
+            item(key = "all-chats") {
+                Box(Modifier.padding(top = 12.dp)) { AllChatsSwitch(allOn, tv = false, onToggle = flipAll) }
+            }
+            item(key = "search") { SearchBox() }
+            item(key = "scopes") {
+                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        for (scope in ChatPicking.Scope.entries) {
+                            val here = folderId == null && state.scope == scope
+                            CopyChip(
+                                label = scopeLabel(scope, s),
+                                chosen = here,
+                                onClick = { model.scope(scope) },
+                                modifier = if (here) Modifier.focusRequester(ui.chipFocus) else Modifier,
+                            )
+                            // Telegram's folders come right after All, as they do in its own tab bar (HX29).
+                            if (scope == ChatPicking.Scope.All) for (folder in pickable) {
+                                CopyChip(
+                                    label = folderLabel(folder, s),
+                                    chosen = folderId == folder.id,
+                                    onClick = { model.folder(folder.id) },
+                                    modifier = if (folderId == folder.id) Modifier.focusRequester(ui.chipFocus) else Modifier,
+                                    enabled = !allOn,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun CountingScope.partialItem() {
+        if (partial) {
+            item(key = "partial") {
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(s.chatsSomeNotLoaded, style = MaterialTheme.typography.bodyMedium, color = Tone.danger, modifier = Modifier.liveMessage())
+                    // Wraps: the two buttons side by side ran off a narrow phone at a large font.
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SetupButton(s.commonTryAgain, primary = true, onClick = onRetry)
                         sendLogs?.invoke()
                     }
                 }
             }
         }
-        // Nothing ticked is an answer in Settings, and Done reads as what it will do; the
-        // mandatory choice needs at least one chat, and says so instead.
-        val doneButton: @Composable () -> Unit = {
-            val none = state.ticked.isEmpty()
-            if (required && none) {
-                DisabledDone(s.pickerGateDoneNone)
-            } else {
-                SetupButton(
-                    if (none) s.pickerDoneNone else s.commonDone,
-                    primary = true,
-                    modifier = Modifier.focusRequester(doneFocus),
-                    onClick = { model.done(chats) },
-                )
-            }
-        }
-        // The running total and Done on a card of their own, so the foot reads as the bar it is
-        // rather than words left under the list.
-        val footPane: @Composable ColumnScope.() -> Unit = {
-            val question = questionUi
-            if (question != null) {
-                question()
-            } else {
-                Column(Modifier.fillMaxWidth()) {
-                    failure()
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp, bottom = if (form == DeviceForm.Phone) 12.dp else 0.dp)
-                            .groupedCard(GroupPlace.Alone)
-                            .onFocusChanged { inFoot = it.hasFocus }
-                            .padding(start = ROW_INSET, end = 10.dp, top = 10.dp, bottom = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            totalLine(total, s),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Tone.text,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        doneButton()
+    }
+
+    private fun CountingScope.emptyItem() {
+        if (rows.isEmpty()) {
+            item(key = "empty") {
+                val words = when {
+                    state.query.isNotBlank() -> s.chatsNoMatch(state.query.trim())
+                    // A folder whose members are not read yet is not empty, and one that
+                    // could not be read is not empty either (HX32): it says so.
+                    folderId != null && folderRead == FolderRead.Loading -> s.browseFolderLoading
+                    folderId != null && folderRead == FolderRead.NotLoaded -> s.browseFolderNotLoaded
+                    folderId != null -> s.pickerFolderEmpty
+                    else -> s.pickerEmpty
+                }
+                // While the list is still arriving an empty screen is not an answer yet, nor is a
+                // list that came back short: its own line above says so, with Try again.
+                if (listComplete || folderId != null || (partial && state.query.isNotBlank())) {
+                    Column(Modifier.padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(words, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
+                        if (folderRead == FolderRead.NotLoaded) {
+                            SetupButton(
+                                s.commonTryAgain,
+                                primary = true,
+                                modifier = Modifier
+                                    .focusRequester(ui.retryFocus)
+                                    .onFocusChanged { ui.onBandButton = it.hasFocus },
+                                onClick = onRetryFolders,
+                            )
+                        }
                     }
                 }
             }
         }
+    }
 
-        if (tv) {
-            // Three panes (HX76): the scopes, the list, and what is chosen with Done. Every key
-            // lands on something that is on screen, so nothing is a shortcut to be found.
-            val start = if (rtl) Key.DirectionRight else Key.DirectionLeft
-            val end = if (rtl) Key.DirectionLeft else Key.DirectionRight
-            val scopeCounts = remember(chats) {
-                ChatPicking.Scope.entries.associateWith { sc -> chats.count { ChatPicking.inScope(it, sc) } }
-            }
-            val title = if (required) s.pickerGateTitle else s.pickerChooseChats
-            Column(Modifier.fillMaxSize()) {
+    private fun CountingScope.folderItems() {
+        // A folder still being read shows its rows from the last snapshot with a line over them.
+        if (rows.isNotEmpty() && folderId != null && folderRead != FolderRead.Loaded) {
+            item(key = "folder-reading") {
                 Text(
-                    title,
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = Tone.text,
-                    modifier = Modifier.semantics { heading() },
+                    if (folderRead == FolderRead.Loading) s.browseFolderLoading else s.browseFolderNotLoaded,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Tone.muted,
+                    modifier = Modifier.padding(start = ROW_INSET, end = ROW_INSET, bottom = 8.dp),
                 )
-                Row(
-                    Modifier.weight(1f).fillMaxWidth().padding(top = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    Column(Modifier.width(RAIL_WIDTH).fillMaxHeight().focusGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        for (sc in TV_RAIL) {
-                            val n = scopeCounts.getValue(sc)
-                            RailEntry(
-                                label = scopeLabel(sc, s),
-                                icon = railIcon(sc),
-                                detail = if (n > 0) s.formatter.number(n) else null,
-                                chosen = state.scope == sc,
-                                dim = n == 0,
-                                onClick = { intoList(sc) },
-                                modifier = Modifier
-                                    .focusRequester(railFocus.getValue(sc))
-                                    .onPreviewKeyEvent { event ->
-                                        if (event.type == KeyEventType.KeyDown && event.key == end) {
-                                            intoList(sc)
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    },
-                            )
+            }
+        }
+        // A folder is a set the viewer made in Telegram, so it can be taken whole with one press (HX29):
+        // the chats listed here and no others, a large folder after a question. Not Select all over the account.
+        if (folderId != null && folderRead == FolderRead.Loaded && visible.size >= 2) {
+            item(key = "folder-all") {
+                val every = visible.all { it in state.ticked }
+                val words = if (every) s.pickerRemoveThese(visible.size) else s.pickerAddThese(visible.size)
+                SetupButton(
+                    words,
+                    modifier = Modifier
+                        .padding(start = ROW_INSET, end = ROW_INSET, bottom = 10.dp)
+                        .onFocusChanged { ui.onBandButton = it.hasFocus }
+                        .onPreviewKeyEvent { event ->
+                            val end = if (rtl) Key.DirectionLeft else Key.DirectionRight
+                            val start = if (rtl) Key.DirectionRight else Key.DirectionLeft
+                            when {
+                                event.type != KeyEventType.KeyDown -> false
+                                event.key == end -> toFoot()
+                                event.key == start && tv -> { toTop(); true }
+                                else -> false
+                            }
+                        },
+                    onClick = {
+                        when {
+                            every -> { tick(false); model.clear(visible) }
+                            ChatPicking.needsConfirm(model.adding(visible)) -> ui.asking = Ask.AddMany(visible)
+                            else -> { tick(true); model.selectAll(visible) }
                         }
-                        RailEntry(
-                            label = s.commonSearch,
-                            icon = TmIcons.Search,
-                            detail = state.query.trim().ifBlank { null },
-                            chosen = searching || state.query.isNotBlank(),
-                            dim = false,
-                            onClick = { intoSearch() },
-                            modifier = Modifier
-                                .focusRequester(railSearchFocus)
-                                .onPreviewKeyEvent { event ->
-                                    if (event.type == KeyEventType.KeyDown && event.key == end) {
-                                        intoSearch()
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                },
-                        )
-                    }
-                    Column(Modifier.weight(1f).fillMaxHeight()) {
-                        if (searching || state.query.isNotBlank()) searchBox()
-                        listPane()
-                    }
-                    Column(
-                        Modifier
-                            .width(PANEL_WIDTH)
-                            .fillMaxHeight()
-                            .onFocusChanged { inFoot = it.hasFocus }
+                    },
+                )
+            }
+        }
+    }
+
+    private fun CountingScope.bandItems(divider: Dp) {
+        for ((band, inBand) in bands) {
+            if (holding && band != ChatPicking.Band.Saved) continue
+            val label = if (bands.size > 1 || holding) bandLabel(band, inBand.size, s) else null
+            if (label != null) {
+                item(key = "band-$band") { BandLabel(label) }
+            }
+            if (band == ChatPicking.Band.Recommended && state.belowBar) {
+                item(key = "below-bar") {
+                    Text(
+                        s.pickerBelowBarMany,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Tone.muted,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                    )
+                }
+            }
+            // One explicit press takes the whole band (the pickers tick nothing for the
+            // viewer): 20 chats are one press, not 20 ticks or 40 presses of a remote.
+            // Not for the fallback band, which says nothing reached the bar.
+            if (band == ChatPicking.Band.Recommended && !state.belowBar && inBand.size >= 2) {
+                item(key = "band-recommended-all") {
+                    val ids = inBand.mapNotNullTo(LinkedHashSet()) { (it as? ChatPicking.Item.Chat)?.row?.id }
+                    val every = ids.all { it in state.ticked }
+                    val words = if (every) s.pickerRemoveThese(ids.size) else s.pickerAddThese(ids.size)
+                    SetupButton(
+                        words,
+                        enabled = !allOn,
+                        modifier = Modifier
+                            .padding(start = ROW_INSET, end = ROW_INSET, bottom = 10.dp)
+                            .onFocusChanged { ui.onBandButton = it.hasFocus }
+                            // The remote's Right goes to Done and Left to the filters, as from a row.
                             .onPreviewKeyEvent { event ->
-                                if (event.type == KeyEventType.KeyDown && event.key == start) {
-                                    backToRow()
-                                    true
-                                } else {
-                                    false
+                                val end = if (rtl) Key.DirectionLeft else Key.DirectionRight
+                                val start = if (rtl) Key.DirectionRight else Key.DirectionLeft
+                                when {
+                                    event.type != KeyEventType.KeyDown -> false
+                                    event.key == end -> toFoot()
+                                    event.key == start && tv -> { toTop(); true }
+                                    else -> false
                                 }
                             },
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        val question = questionUi
-                        if (question != null) {
-                            question()
-                        } else {
-                            Text(
-                                s.pickerYourChoice,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Tone.muted,
-                                modifier = Modifier.semantics { heading() },
-                            )
-                            Text(
-                                totalLine(total, s),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = Tone.text,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            failure()
-                            doneButton()
-                            if (required) {
-                                Text(s.pickerGateBody, style = MaterialTheme.typography.bodySmall, color = Tone.muted, maxLines = 6, overflow = TextOverflow.Ellipsis)
-                            }
-                            if (shown.isNotEmpty()) {
-                                Text(s.pickerTvKeys, style = MaterialTheme.typography.bodySmall, color = Tone.muted, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
+                        onClick = {
+                            tick(!every)
+                            if (every) model.clear(ids) else model.selectAll(ids)
+                        },
+                    )
                 }
             }
+            val base = count
+            inBand.forEachIndexed { i, entry -> ui.lazyIndex[itemRow(entry).id] = base + i }
+            // One content type, so a jump of the remote reuses the rows it scrolls away
+            // rather than building a screenful from nothing in one frame.
+            itemsIndexed(inBand, key = { _, entry -> itemRow(entry).id }, contentType = { _, _ -> ROW_TYPE }) { index, item ->
+                RowEntry(item, index, index == inBand.lastIndex, divider)
+            }
+        }
+    }
+
+    private fun CountingScope.heldItem(divider: Dp) {
+        if (holding) {
+            item(key = "band-recommended-held") {
+                Column {
+                    BandLabel(s.pickerBandRecommended)
+                    PickSkeleton(rows = HELD_ROWS, tv = tv, divider = divider)
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun RowEntry(item: ChatPicking.Item, index: Int, last: Boolean, divider: Dp) {
+        val row = itemRow(item)
+        // Only a row on screen is counted: this effect leaves with the row. It
+        // waits for the list to stop (a fling, a held Down), so the rows run past
+        // on the way are never counted at all, and for the row to be in sight,
+        // since the rows composed ahead of a jump run it too.
+        if (tv && item is ChatPicking.Item.Chat && row.band != ChatPicking.Band.Gone) LaunchedEffect(row.id) {
+            snapshotFlow {
+                ui.racing || listState.isScrollInProgress ||
+                    listState.layoutInfo.visibleItemsInfo.none { it.key == row.id }
+            }.first { !it }
+            model.count(row.id)
+        }
+        val ticked = allOn || row.id in state.ticked
+        val requester = remember(row.id) { FocusRequester() }
+        DisposableEffect(row.id) {
+            ui.rowFocus[row.id] = requester
+            onDispose { if (ui.rowFocus[row.id] === requester) ui.rowFocus.remove(row.id) }
+        }
+        val card = rowModifier(row.id, requester)
+            .groupedCard(GroupPlace(first = index == 0, last = last), divider)
+        if (item is ChatPicking.Item.Folded) {
+            FoldRow(
+                label = s.pickerFold(item.count),
+                modifier = card,
+                onOpen = {
+                    ui.foldFocus = ChatPicking.foldedIn(rows, state.counted, state.ticked, item.band).firstOrNull()?.id
+                    lst.foldOpen.value = lst.foldOpen.value + item.band
+                },
+            )
+        } else if (row.band == ChatPicking.Band.Gone) {
+            GoneRow(row, tv, card, onRemove = { model.toggle(row.id) })
         } else {
-            Column(Modifier.widthIn(max = 680.dp).fillMaxWidth().fillMaxHeight()) {
-                listPane()
-                footPane()
+            PickRow(
+                row = row,
+                ticked = ticked,
+                reason = if (row.band == ChatPicking.Band.Recommended) {
+                    if (state.belowBar) s.pickerReasonSome else s.pickerReasonMany
+                } else {
+                    null
+                },
+                tv = tv,
+                enabled = !allOn,
+                modifier = card,
+                onToggle = { tick(!ticked); model.toggle(row.id) },
+                onToggleStar = { model.toggleStar(row.id) },
+            )
+        }
+    }
+
+    @Composable
+    fun AskDialog(question: Ask) {
+        when (question) {
+            Ask.Discard -> Confirm(
+                title = s.pickerDiscardTitle,
+                body = s.pickerDiscardBody,
+                action = s.pickerDiscardYes,
+                onYes = {
+                    ui.asking = null
+                    onClose()
+                },
+                onNo = { ui.asking = null },
+            )
+            is Ask.AddMany -> Confirm(
+                title = s.pickerConfirmTitle(model.adding(question.ids)),
+                body = s.pickerConfirmBody,
+                action = s.pickerConfirmYes,
+                onYes = {
+                    ui.asking = null
+                    model.selectAll(question.ids)
+                },
+                onNo = { ui.asking = null },
+            )
+            Ask.Leave -> Confirm(
+                title = s.pickerLeaveChoosingTitle,
+                body = s.pickerLeaveChoosingBody,
+                action = s.pickerLeaveYes,
+                onYes = {
+                    ui.asking = null
+                    onLeave()
+                },
+                onNo = { ui.asking = null },
+            )
+        }
+    }
+
+    @Composable
+    fun Failure() {
+        val failed = state.error
+        if (failed != null) {
+            Column(
+                Modifier.fillMaxWidth().padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(failed, style = MaterialTheme.typography.bodyMedium, color = Tone.danger)
+                @OptIn(ExperimentalLayoutApi::class)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SetupButton(s.commonTryAgain, primary = true, onClick = { model.done(chats) })
+                    sendLogs?.invoke()
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun DoneButton() {
+        val none = state.ticked.isEmpty() && !allOn
+        if (required && none) {
+            DisabledDone(s.pickerGateDoneNone)
+        } else {
+            // While the choice is written the button says so and keeps the focus (the model
+            // ignores a second press); the screen closes when it is done.
+            SetupButton(
+                when {
+                    state.saving -> s.pickerSaving
+                    none -> s.pickerDoneNone
+                    else -> s.commonDone
+                },
+                primary = true,
+                busy = state.saving,
+                modifier = Modifier.focusRequester(ui.doneFocus),
+                onClick = { model.done(chats) },
+            )
+        }
+    }
+
+    @Composable
+    fun Escape() {
+        val go = onContinue
+        // No chat holds videos yet (Saved Messages may be the only row): say what to do, and
+        // leave the way on for this visit.
+        if (showHint) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    s.pickerForwardHint,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Tone.muted,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp),
+                )
+                if (go != null) {
+                    QuietButton(s.pickerContinueWithout, modifier = Modifier.focusRequester(ui.escapeFocus), onClick = go)
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun FootPane() {
+        val question = ui.asking
+        if (question != null) {
+            AskDialog(question)
+        } else {
+            Column(Modifier.fillMaxWidth()) {
+                Failure()
+                val totalWords: @Composable (Modifier) -> Unit = { m ->
+                    Text(
+                        if (allOn) s.pickerAllChatsOn else totalLine(chosen, s),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Tone.text,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = m,
+                    )
+                }
+                val card = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp, bottom = if (form == DeviceForm.Phone) 12.dp else 0.dp)
+                    .groupedCard(GroupPlace.Alone)
+                    .onFocusChanged { ui.inFoot = it.hasFocus }
+                    .padding(start = ROW_INSET, end = 10.dp, top = 10.dp, bottom = 10.dp)
+                // At a large system font the button takes the whole card and left the count no
+                // width at all (HX56): the count goes over the button then.
+                // Only where the window is narrow: on its side a phone has 800 dp or more of room, and stacking took
+                // a third of its 393 dp of height from the list (phone audit, 2026-11-25).
+                val widthDp = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp().value }
+                if (LocalDensity.current.fontScale >= LARGE_FONT && widthDp < 600f) {
+                    Column(card, verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.End) {
+                        totalWords(Modifier.fillMaxWidth())
+                        DoneButton()
+                    }
+                } else {
+                    Row(card, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        totalWords(Modifier.weight(1f))
+                        DoneButton()
+                    }
+                }
+                if (showHint) {
+                    Box(Modifier.fillMaxWidth().padding(bottom = if (form == DeviceForm.Phone) 8.dp else 0.dp), contentAlignment = Alignment.Center) { Escape() }
+                }
+            }
+        }
+    }
+
+    @Composable
+    fun TvLayout() {
+        val title = if (required) s.setupWhichTitle else s.pickerChooseChats
+        Column(Modifier.fillMaxSize()) {
+            Text(
+                title,
+                style = MaterialTheme.typography.headlineSmall,
+                color = Tone.text,
+                modifier = Modifier.semantics { heading() },
+            )
+            Row(
+                Modifier.weight(1f).fillMaxWidth().padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                TvRail()
+                Column(Modifier.weight(1f).fillMaxHeight()) {
+                    // The first stop (HX86): OK flips it, Right goes to Done, and Down goes to Done
+                    // too while every chat counts, since the rows under it are disabled.
+                    AllChatsSwitch(
+                        allOn,
+                        tv = true,
+                        onToggle = flipAll,
+                        modifier = Modifier
+                            .focusRequester(ui.switchFocus)
+                            .onFocusChanged { ui.onSwitch = it.hasFocus }
+                            .onPreviewKeyEvent { event ->
+                                when {
+                                    event.type != KeyEventType.KeyDown -> false
+                                    event.key == end -> toFoot()
+                                    event.key == Key.DirectionDown && allOn -> toFoot()
+                                    else -> false
+                                }
+                            },
+                    )
+                    if (searching || state.query.isNotBlank()) SearchBox()
+                    ListPane()
+                }
+                TvPanel()
+            }
+        }
+    }
+
+    @Composable
+    fun TvRail() {
+        val scopeCounts = remember(chats) {
+            ChatPicking.Scope.entries.associateWith { sc -> chats.count { ChatPicking.inScope(it, sc) } }
+        }
+        // Each folder's chats, counted once for the rail; a folder not read yet shows no number.
+        val folderCounts = remember(chats, pickable) {
+            val wanted = pickable.mapTo(HashSet()) { it.id }
+            HashMap<Int, Int>().also { counts ->
+                for (chat in chats) for (id in chat.folderIds) if (id in wanted) counts[id] = (counts[id] ?: 0) + 1
+            }
+        }
+        Column(
+            Modifier.width(RAIL_WIDTH).fillMaxHeight().verticalScroll(rememberScrollState()).focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            for (sc in TV_RAIL) {
+                val n = scopeCounts.getValue(sc)
+                RailEntry(
+                    label = scopeLabel(sc, s),
+                    icon = railIcon(sc),
+                    detail = if (n > 0) s.formatter.number(n) else null,
+                    chosen = folderId == null && state.scope == sc,
+                    dim = n == 0,
+                    onClick = { intoList(sc) },
+                    modifier = Modifier
+                        .focusRequester(ui.railFocus.getValue(sc))
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.key == end) {
+                                intoList(sc)
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                )
+            }
+            if (pickable.isNotEmpty()) {
+                Text(
+                    s.pickerFolders,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Tone.muted,
+                    modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 2.dp).semantics { heading() },
+                )
+            }
+            for (folder in pickable) {
+                val read = folderStatus.read(folder.id)
+                val n = folderCounts[folder.id] ?: 0
+                RailEntry(
+                    label = folderLabel(folder, s),
+                    icon = folderIcon(folder.icon),
+                    detail = if (read == FolderRead.Loaded && n > 0) s.formatter.number(n) else null,
+                    chosen = folderId == folder.id,
+                    dim = allOn || (read == FolderRead.Loaded && n == 0),
+                    onClick = { if (!allOn) intoFolder(folder.id) },
+                    modifier = Modifier
+                        .focusRequester(ui.folderFocus.getOrPut(folder.id) { FocusRequester() })
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.key == end) {
+                                // Greyed while every chat counts: Right goes nowhere.
+                                if (!allOn) intoFolder(folder.id)
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                )
+            }
+            RailEntry(
+                label = s.commonSearch,
+                icon = TmIcons.Search,
+                detail = state.query.trim().ifBlank { null },
+                chosen = searching || state.query.isNotBlank(),
+                dim = false,
+                onClick = { intoSearch() },
+                modifier = Modifier
+                    .focusRequester(ui.railSearchFocus)
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == end) {
+                            intoSearch()
+                            true
+                        } else {
+                            false
+                        }
+                    },
+            )
+        }
+    }
+
+    @Composable
+    fun TvPanel() {
+        Column(
+            Modifier
+                .width(PANEL_WIDTH)
+                .fillMaxHeight()
+                .onFocusChanged { ui.inFoot = it.hasFocus }
+                .onPreviewKeyEvent { event ->
+                    when {
+                        event.type != KeyEventType.KeyDown -> false
+                        // On the keys, Left and Right walk the key grid and Left from its first
+                        // column finds the list by position.
+                        event.key == start && !ui.inKeys -> {
+                            backToRow()
+                            true
+                        }
+                        // Done is the one control here: Up and Down stay on it, and never
+                        // drop into whichever row a focus search finds beside it (HX86).
+                        // The keys below it are walked by Up and Down like any grid.
+                        event.key == Key.DirectionDown || event.key == Key.DirectionUp -> !ui.inKeys
+                        else -> false
+                    }
+                },
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            val question = ui.asking
+            if (question != null) {
+                AskDialog(question)
+            } else {
+                Text(
+                    s.pickerYourChoice,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Tone.muted,
+                    modifier = Modifier.semantics { heading() },
+                )
+                Text(
+                    if (allOn) s.pickerAllChatsOn else totalLine(chosen, s),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = Tone.text,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Failure()
+                DoneButton()
+                Escape()
+                // The keys need the room the hint takes while the words are being typed.
+                if (required && !(tv && (searching || state.query.isNotBlank()))) {
+                    Text(s.setupWhichBody, style = MaterialTheme.typography.bodySmall, color = Tone.muted, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                }
+                // The words are typed on the keys beside the list, which stays in view.
+                val keysUp = tv && (searching || state.query.isNotBlank())
+                if (keysUp) {
+                    com.tmplayer.ui.components.TvKeyboard(
+                        text = typed,
+                        onText = onType,
+                        onSearch = toFirstRow,
+                        modifier = Modifier.fillMaxWidth().onFocusChanged { ui.inKeys = it.hasFocus },
+                        firstKey = ui.keyFocus,
+                        // The panel is short: keys of 40 dp, and no typed line, since the
+                        // search box over the list shows the words.
+                        keyHeight = 40.dp,
+                        showText = false,
+                    )
+                }
+                if (shown.isNotEmpty() && !keysUp) {
+                    Text(s.pickerTvKeys, style = MaterialTheme.typography.bodySmall, color = Tone.muted, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
@@ -1018,6 +1590,25 @@ private fun FoldRow(label: String, modifier: Modifier, onOpen: () -> Unit) {
 }
 
 /**
+ * [count] as it grows, handed on at once and then at most once a second, so a list that gains a
+ * page every few hundred milliseconds does not redraw its count line each time (a low-end stick).
+ */
+@Composable
+private fun rememberThrottledCount(count: Int): Int {
+    val latest by rememberUpdatedState(count)
+    var shown by remember { mutableIntStateOf(count) }
+    LaunchedEffect(Unit) {
+        snapshotFlow { latest }.collect {
+            shown = it
+            delay(COUNT_EVERY_MS)
+        }
+    }
+    return shown
+}
+
+private const val COUNT_EVERY_MS = 1_000L
+
+/**
  * The mandatory choice's Done while nothing is ticked: the button's shape and place, dimmed and
  * not pressable, so the foot says what is missing rather than offering a press that does nothing.
  */
@@ -1034,32 +1625,90 @@ private fun DisabledDone(label: String) {
     }
 }
 
+/** How faint a row is drawn while "All chats" is on and its tick is disabled (HX86). */
+private const val DISABLED_ROW_ALPHA = 0.55f
+
+/**
+ * The "All chats" switch (HX86), at the top of the picker above the search: the whole row is the
+ * control, a screen reader hears On or Off, and on the television it is the first stop of the focus
+ * order, OK flipping it. [onToggle] is the screen's one flip (the thumb's tick and the model).
+ */
+@Composable
+private fun AllChatsSwitch(on: Boolean, tv: Boolean, onToggle: () -> Unit, modifier: Modifier = Modifier) {
+    val s = LocalStrings.current
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
+    val round = RoundedCornerShape(Corner.Large)
+    val onWord = s.commonOn
+    val offWord = s.commonOff
+    Row(
+        modifier
+            .fillMaxWidth()
+            .clip(round)
+            .background(if (focused) Tone.focusFill else Tone.surface)
+            .focusRing(focused, round)
+            .semantics(mergeDescendants = true) {
+                stateDescription = if (on) onWord else offWord
+                toggleableState = ToggleableState(on)
+            }
+            .clickable(
+                interactionSource = interactions,
+                indication = if (tv) null else LocalIndication.current,
+                role = Role.Switch,
+                onClick = onToggle,
+            )
+            .padding(horizontal = ROW_INSET, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                s.pickerAllChatsSwitch,
+                style = if (tv) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
+                color = if (focused) Tone.onFocusFill else Tone.text,
+            )
+            // On, the line the greyed controls point at; off, what turning it on does. One place, so the
+            // switch stays two lines tall at a large font (HX86).
+            Text(
+                if (on) s.pickerAllChatsOn else s.pickerAllChatsDetail,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (focused) Tone.onFocusFill else Tone.muted,
+            )
+        }
+        Switch(checked = on, onCheckedChange = null)
+    }
+}
+
 /** The directions a key can move focus in, which is all the screen holds back from leaving it. */
 private val ARROWS = setOf(FocusDirection.Up, FocusDirection.Down, FocusDirection.Left, FocusDirection.Right)
 
 /** A question the foot is asking in place of the total. */
 private sealed interface Ask {
     data object Discard : Ask
+    data object Leave : Ask
+    /** Taking a large folder whole (HX29): the chats it would add, asked about before they are ticked. */
+    data class AddMany(val ids: Set<Long>) : Ask
 }
 
 /**
- * One chat: its picture, name, how many videos it holds and a tick box, the whole row the target
- * so a thumb need not find the box and a remote can land on it. A long press (the Menu key on a
- * remote or a keyboard) counts again a chat that could not be counted, or else stars or unstars
- * it (HX30): the same star the Favourites tab reads, one press away without leaving the picker.
+ * One chat: its picture, name and a tick box, the whole row the target so a thumb need not find
+ * the box and a remote can land on it, and in the Recommended band one plain line on why it is
+ * there ([reason], never a number). A long press (the Menu key on a remote or a keyboard) stars or
+ * unstars it (HX30): the same star the Favourites tab reads, one press away without leaving the
+ * picker.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PickRow(
     row: ChatPicking.Row,
     ticked: Boolean,
-    shape: ChatSuggestions.CountShape,
-    countWords: CountWords,
+    reason: String?,
     tv: Boolean,
     onToggle: () -> Unit,
-    onCountAgain: () -> Unit,
     onToggleStar: () -> Unit,
     modifier: Modifier = Modifier,
+    /** False while "All chats" is on (HX86): the tick is drawn dimmed, the row takes no press and no focus. */
+    enabled: Boolean = true,
 ) {
     val s = LocalStrings.current
     val interactions = remember { MutableInteractionSource() }
@@ -1067,7 +1716,6 @@ private fun PickRow(
     // star's colours), so a focus move draws the row it leaves and the one it reaches again and
     // composes neither (HX76: the two rows composed again were 35 of PickRow's 81 samples a hold).
     val focused = interactions.collectIsFocusVisibleAsState()
-    val unknown = shape == ChatSuggestions.CountShape.Unknown
     val round = RoundedCornerShape(12.dp)
     val onFocus = Tone.onFocusFill
     val text = Tone.text
@@ -1083,11 +1731,7 @@ private fun PickRow(
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when {
-                    unknown && event.key == Key.Menu -> {
-                        onCountAgain()
-                        true
-                    }
-                    !unknown && event.key == Key.Menu -> {
+                    event.key == Key.Menu -> {
                         onToggleStar()
                         true
                     }
@@ -1098,25 +1742,29 @@ private fun PickRow(
             // TV has no ripple to bound, so its fill and ring take the shape without one.
             .then(if (tv) Modifier else Modifier.clip(round))
             .focusDrawn(focused, focusRingColor(), round, fill = Tone.focusFill)
+            .then(if (enabled) Modifier else Modifier.alpha(DISABLED_ROW_ALPHA).focusProperties { canFocus = false })
             .semantics(mergeDescendants = true) {
                 toggleableState = ToggleableState(ticked)
+                if (!enabled) disabled()
                 // The words are read here, when semantics are asked for, not while the row composes.
-                customActions = if (unknown) {
-                    listOf(CustomAccessibilityAction(s.pickerCountAgain) { onCountAgain(); true })
-                } else {
-                    listOf(
-                        CustomAccessibilityAction(
-                            if (row.starred) s.browseRemoveFavourite else s.browseAddFavourite,
-                        ) { onToggleStar(); true },
-                    )
-                }
+                customActions = listOf(
+                    CustomAccessibilityAction(
+                        if (row.starred) s.browseRemoveFavourite else s.browseAddFavourite,
+                    ) { onToggleStar(); true },
+                )
             }
-            .combinedClickable(
-                interactionSource = interactions,
-                indication = if (tv) null else androidx.compose.foundation.LocalIndication.current,
-                role = Role.Checkbox,
-                onLongClick = if (unknown) onCountAgain else onToggleStar,
-                onClick = onToggle,
+            .then(
+                if (enabled) {
+                    Modifier.combinedClickable(
+                        interactionSource = interactions,
+                        indication = if (tv) null else androidx.compose.foundation.LocalIndication.current,
+                        role = Role.Checkbox,
+                        onLongClick = onToggleStar,
+                        onClick = onToggle,
+                    )
+                } else {
+                    Modifier
+                },
             )
             .padding(horizontal = ROW_INSET, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1141,7 +1789,15 @@ private fun PickRow(
                     RowStar(focused, s.browseFavourite)
                 }
             }
-            CountLine(shape, countWords, quiet, tv)
+            if (reason != null) {
+                BasicText(
+                    reason,
+                    style = if (tv) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+                    color = quiet,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         // A drawn box on TV (HX76): Material3's Checkbox ran its color and check animations on
         // every row a hold passed over (226 ms over about 40 rows), which a hold never needs to
@@ -1149,7 +1805,7 @@ private fun PickRow(
         if (tv) {
             PickTick(ticked)
         } else {
-            Checkbox(checked = ticked, onCheckedChange = null)
+            Checkbox(checked = ticked, onCheckedChange = null, enabled = enabled)
         }
     }
 }
@@ -1225,51 +1881,6 @@ private fun PickTick(ticked: Boolean) {
 }
 
 /**
- * Each count's words, formatted once for the screen rather than once per row brought into view:
- * an ICU plural and a locale number for every new row was a share of what a held Down cost on TV
- * (HX76). Bounded by itself, since a count past [ChatSuggestions.MANY] reads as "many" instead.
- */
-@Stable
-private class CountWords(private val s: Messages) {
-    private val words = HashMap<Int, String>()
-
-    fun about(videos: Int): String = words.getOrPut(videos) { s.pickerCountAbout(videos) }
-}
-
-/**
- * The count under a name. Its height is the line's own whether it holds words or a placeholder
- * bar, which is what keeps a row from changing height the moment its count lands.
- */
-@Composable
-private fun CountLine(shape: ChatSuggestions.CountShape, countWords: CountWords, ink: ColorProducer, tv: Boolean) {
-    val s = LocalStrings.current
-    val style = if (tv) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall
-    val density = LocalDensity.current
-    val line: Dp = remember(style, density) {
-        with(density) { style.lineHeight.takeIf { it.isSpecified }?.toDp() } ?: 18.dp
-    }
-    Box(Modifier.fillMaxWidth().height(line), contentAlignment = Alignment.CenterStart) {
-        when (shape) {
-            ChatSuggestions.CountShape.Counting -> Box(
-                Modifier
-                    .width(if (tv) 120.dp else 96.dp)
-                    .height(line * 0.6f)
-                    .background(Tone.surfaceHigh, RoundedCornerShape(4.dp)),
-            )
-            is ChatSuggestions.CountShape.Exact -> BasicText(countWords.about(shape.videos), style = style, color = ink, maxLines = 1)
-            ChatSuggestions.CountShape.Many -> BasicText(s.pickerCountMany, style = style, color = ink, maxLines = 1)
-            ChatSuggestions.CountShape.Unknown -> BasicText(
-                if (tv) s.pickerCountUnknownKeys else s.pickerCountUnknownTouch,
-                style = style,
-                color = ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-/**
  * A chat that was added and has since gone (left, deleted or banned): its remembered name, a word
  * about it and Remove, in place of a tick box. Remove unticks it, so it leaves the choice when Done
  * is pressed.
@@ -1320,6 +1931,13 @@ private fun scopeLabel(scope: ChatPicking.Scope, s: com.tmplayer.i18n.Messages):
     ChatPicking.Scope.People -> s.browseFilterPeople
 }
 
+/** The system font size from which the foot stacks its count over Done. */
+private const val LARGE_FONT = 1.3f
+
+/** A folder's chip or rail words: its title, or "Folder 3" when Telegram gave it none. */
+private fun folderLabel(folder: ChatFolderSummary, s: com.tmplayer.i18n.Messages): String =
+    folder.title.trim().ifBlank { s.browseFolderFallback(folder.id.toString()) }
+
 /** A row's words and box sit this far in from its card's edges, as a settings row's do. */
 private val ROW_INSET = 16.dp
 
@@ -1337,7 +1955,7 @@ private fun BandLabel(label: String) {
 
 /**
  * The Recommended band's stand in: rows shaped like the real ones (a round picture, a name, a
- * count and a box) in the same card, shimmering, so the band arrives into the place it was
+ * reason line and a box) in the same card, shimmering, so the band arrives into the place it was
  * already given.
  */
 @Composable
@@ -1371,8 +1989,9 @@ private fun PickSkeleton(rows: Int, tv: Boolean, divider: Dp) {
 private val NAME_WIDTHS = floatArrayOf(0.55f, 0.4f, 0.65f, 0.35f, 0.5f)
 
 /** What a band's heading says; Saved Messages is one row and needs none. */
-private fun bandLabel(band: ChatPicking.Band, s: com.tmplayer.i18n.Messages): String? = when (band) {
+private fun bandLabel(band: ChatPicking.Band, count: Int, s: com.tmplayer.i18n.Messages): String? = when (band) {
     ChatPicking.Band.Saved -> null
+    ChatPicking.Band.Added -> s.pickerAddedCount(count)
     ChatPicking.Band.Recommended -> s.pickerBandRecommended
     ChatPicking.Band.Starred -> s.pickerBandStarred
     ChatPicking.Band.Chats -> s.browseFilterAllChats
@@ -1380,13 +1999,9 @@ private fun bandLabel(band: ChatPicking.Band, s: com.tmplayer.i18n.Messages): St
     ChatPicking.Band.Gone -> s.pickerBandGone
 }
 
-/** The foot's line: the chats chosen and, once counted, about how many videos they hold. */
-private fun totalLine(total: ChatPicking.Total, s: com.tmplayer.i18n.Messages): String = when {
-    total.chats == 0 -> s.pickerTotalNone
-    total.counted == 0 -> s.pickerTotal(total.chats)
-    total.whole -> s.pickerTotalVideos(total.chats, s.formatter.number(total.videos))
-    else -> s.pickerTotalCounting(total.chats, s.formatter.number(total.videos))
-}
+/** The foot's line: how many chats are chosen. */
+private fun totalLine(chosen: Int, s: com.tmplayer.i18n.Messages): String =
+    if (chosen == 0) s.pickerTotalNone else s.pickerTotal(chosen)
 
 /**
  * [AddChatsScreen] fed from the shell's chat list, the same on every platform that draws it.
@@ -1407,6 +2022,8 @@ fun AddChatsFed(
     searchField: (@Composable (value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier, onSubmit: () -> Unit) -> Unit)? = null,
     required: Boolean = false,
     onLeave: () -> Unit = onClose,
+    confirmLeave: Boolean = false,
+    onAdded: (Int) -> Unit = {},
 ) {
     val everything by chatsViewModel.everything.collectAsState()
     val paging by chatsViewModel.paging.collectAsState()
@@ -1415,6 +2032,15 @@ fun AddChatsFed(
     val kids by ChatGate.allowed.collectAsState()
     val starred by remember(settings) { settings.favorites }.collectAsState(initial = emptySet())
     val chats = remember(everything, kids) { KidsLock.chats(everything, kids) }
+    val folders by Td.folders.collectAsState()
+    val folderStatus by chatsViewModel.folderStatus.collectAsState()
+    // The folders' members are read now, with the picker open, and not before (HX29); folders that
+    // arrive after it opened are read when they do.
+    // Keyed on the folders themselves: one that appears later is unread until it is read, never empty.
+    val folderKey = folders.map { it.id }
+    LaunchedEffect(folderKey) { if (folderKey.isNotEmpty()) chatsViewModel.wantFolders() }
+    // Leaving the picker stops the reads: the Chats list never reads the folders by itself.
+    DisposableEffect(chatsViewModel) { onDispose { chatsViewModel.unwantFolders() } }
     AddChatsScreen(
         chats = chats,
         listComplete = listComplete(everything, connected, refreshing, paging),
@@ -1427,10 +2053,17 @@ fun AddChatsFed(
         // A short list's Try again reads it all again; the end of the list reads the next chats.
         onRetry = chatsViewModel::loadMoreChats,
         onLoadMore = chatsViewModel::loadMoreChats,
+        folders = folders,
+        folderStatus = folderStatus,
+        onRetryFolders = chatsViewModel::retryFolders,
         sendLogs = sendLogs,
         searchField = searchField,
         required = required,
         onLeave = onLeave,
+        confirmLeave = confirmLeave,
+        onAdded = onAdded,
+        // Nothing to tick in a required choice: go on for this visit, nothing written (ON-4).
+        onContinue = if (required) ChatsGate::waive else null,
     )
 }
 
@@ -1445,6 +2078,11 @@ private class LiveCounts : ChatCountCalls {
     override suspend fun videoCount(chatId: Long, localOnly: Boolean): CountAnswer {
         val live = calls ?: AddChatsViewModel.calls()?.also { calls = it } ?: return CountAnswer.Failed(null)
         return live.videoCount(chatId, localOnly)
+    }
+
+    override suspend fun zippedVideos(chatId: Long): CountAnswer {
+        val live = calls ?: AddChatsViewModel.calls()?.also { calls = it } ?: return CountAnswer.Failed(null)
+        return live.zippedVideos(chatId)
     }
 }
 

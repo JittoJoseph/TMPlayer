@@ -175,19 +175,66 @@ class HomeAutoFillTest {
     }
 
     @Test
-    fun `a logo in the UI language beats English, and only PNGs that read as a line`() {
-        fun logo(path: String, lang: String?, aspect: Double = 3.0, width: Int = 500, votes: Double = 5.0) =
-            MetaPoster(path = path, language = lang, aspect = aspect, width = width, voteAverage = votes)
+    fun `a logo in the UI language beats English, SVGs rasterize as PNG, and stacked logos are fallback tier 5`() {
+        fun logo(path: String, lang: String?, aspect: Double = 3.0, width: Int = 500, votes: Double = 5.0, count: Int = 3) =
+            MetaPoster(path = path, language = lang, aspect = aspect, width = width, voteAverage = votes, voteCount = count)
         val logos = listOf(
             logo("/en.png", "en", votes = 9.0),
             logo("/ml.png", "ml"),
-            logo("/ml.svg", "ml", votes = 10.0),
+            logo("/ml-vec.svg", "ml", votes = 4.0),
             logo("/tall.png", "ml", aspect = 0.9, votes = 10.0),
             logo("/small.png", "ml", width = 100, votes = 10.0),
         )
         assertEquals("/ml.png", MetaRules.logo(logos, "ml-IN")?.path)
         assertEquals("/en.png", MetaRules.logo(logos, "de")?.path)
-        assertNull(MetaRules.logo(listOf(logo("/x.svg", "en")), "en"))
+        // TMDB rasterizes vector logos when asked for `.png` on its CDN.
+        assertEquals("/x.png", MetaRules.logo(listOf(logo("/x.svg", "en")), "en")?.path)
+        // Stacked logos (0.75..1.19) stand in only when no wide (>= 1.2) logo exists; < 0.75 posters are rejected.
+        assertEquals("/tall.png", MetaRules.logo(listOf(logo("/tall.png", "en", aspect = 0.9)), "en")?.path)
+        assertNull(MetaRules.logo(listOf(logo("/poster.png", "en", aspect = 0.67)), "en"))
+        // Community-vetted logos (>= 3 votes) beat a 1-vote 10.0 upload.
+        assertEquals(
+            "/official.png",
+            MetaRules.logo(listOf(logo("/fan.png", "en", votes = 10.0, count = 1), logo("/official.png", "en", votes = 6.5, count = 15)), "en")?.path,
+        )
+    }
+
+    @Test
+    fun `a film with logos only in other languages still gets one, after UI, English and none`() {
+        fun logo(path: String, lang: String?, votes: Double = 5.0) =
+            MetaPoster(path = path, language = lang, aspect = 3.0, width = 500, voteAverage = votes)
+        assertEquals("/hi.png", MetaRules.logo(listOf(logo("/te.png", "te", 1.0), logo("/hi.png", "hi", 4.0)), "en")?.path)
+        assertEquals("/none.png", MetaRules.logo(listOf(logo("/hi.png", "hi", 9.0), logo("/none.png", null)), "en")?.path)
+        assertEquals("/en.png", MetaRules.logo(listOf(logo("/hi.png", "hi", 9.0), logo("/en.png", "en")), "de")?.path)
+        assertEquals("/xx.png", MetaRules.logo(listOf(logo("/hi.png", "HI"), logo("/xx.png", "xx")), "en")?.path)
+    }
+
+    @Test
+    fun `logo picking survives empty and garbage lists, and the request lists UI language first`() {
+        assertNull(MetaRules.logo(emptyList(), "en"))
+        assertNull(MetaRules.logo(listOf(MetaPoster(path = "", language = "", aspect = Double.NaN, width = -1)), ""))
+        assertNull(MetaRules.logo(listOf(MetaPoster(path = "no-slash.png", language = "hi", aspect = 3.0, width = 500)), "en"))
+        val langs = MetaRules.logoLanguages("ml-IN")
+        assertEquals(listOf("ml", "en", "null"), langs.take(3))
+        assertEquals(langs.size, langs.distinct().size)
+        assertEquals(listOf("ml", "en", "null", "ta"), MetaRules.logoLanguages("ml-IN", "ml"))
+        // The TMDB helper (webapp/tmdb/handler.ts LANGUAGES) takes 1 to 8 codes of 2 to 3 letters or "null".
+        val helper = Regex("^([a-z]{2,3}|null)(,([a-z]{2,3}|null)){0,7}$")
+        for (ui in listOf("en", "ml-IN", "hi", "de", "", "pt-BR", "zh-CN")) {
+            assertTrue(ui, helper.matches(MetaRules.logoLanguages(ui).joinToString(",")))
+            for (original in listOf("ml", "ta", "ko", "xx", "", "zz-ZZ", "english")) {
+                val asked = MetaRules.logoLanguages(ui, original)
+                assertTrue("$ui $original $asked", asked.size <= MetaRules.LOGO_LANGUAGES && asked.size == asked.distinct().size)
+            }
+        }
+    }
+
+    @Test
+    fun `a Latin UI takes a Latin logo before a Devanagari one, and the reverse`() {
+        fun logo(path: String, lang: String, votes: Double) = MetaPoster(path = path, language = lang, aspect = 3.0, width = 500, voteAverage = votes)
+        val logos = listOf(logo("/hi.png", "hi", 9.0), logo("/fr.png", "fr", 1.0))
+        assertEquals("/fr.png", MetaRules.logo(logos, "en")?.path)
+        assertEquals("/hi.png", MetaRules.logo(logos, "ta")?.path)
     }
 
     @Test

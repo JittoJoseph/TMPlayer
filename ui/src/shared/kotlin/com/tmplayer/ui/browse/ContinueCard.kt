@@ -1,6 +1,6 @@
 package com.tmplayer.ui.browse
 
-import com.tmplayer.ui.theme.tileFootScrim
+import com.tmplayer.ui.theme.progressFootScrim
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -27,11 +27,13 @@ import androidx.compose.ui.unit.dp
 import com.tmplayer.data.LessonSteps
 import com.tmplayer.data.MediaItem
 import com.tmplayer.data.ResumeRecord
+import com.tmplayer.data.EpisodeLabel
 import com.tmplayer.data.SeriesShelf
 import com.tmplayer.data.VideoCorrections
 import com.tmplayer.i18n.Messages
 import com.tmplayer.ui.components.GeneratedCover
 import com.tmplayer.ui.components.MediaArt
+import com.tmplayer.ui.components.ParallaxArt
 import com.tmplayer.ui.components.TileBadge
 import com.tmplayer.ui.components.TileBadgeInset
 import com.tmplayer.ui.components.rememberCover
@@ -50,14 +52,17 @@ import com.tmplayer.ui.theme.Tone
 @Composable
 fun ContinueCardArt(record: ResumeRecord, item: MediaItem, modifier: Modifier = Modifier) {
     val s = LocalStrings.current
+    val offline = LocalOfflineHome.current
+    val key = com.tmplayer.data.SettingsStore.progressKey(record.chatId, record.messageId)
+    val downloaded = offline.offline && key in offline.downloadedKeys
     val cover = rememberCover(item)
     Box(modifier) {
-        OnlineArt(item, Modifier.fillMaxSize()) {
-            MediaArt(item.miniThumbnail, item.thumbnailFileId, Modifier.fillMaxSize()) {
-                GeneratedCover(cover, Modifier.fillMaxSize(), showTitle = false)
-            }
-        }
-        Box(Modifier.fillMaxSize().tileFootScrim())
+        // The picture glides inside the still frame as the card scrolls (sideways in the row, up and down with the page).
+        ParallaxArt(Modifier.fillMaxSize()) { VideoThumbArt(item, cover, Modifier.fillMaxSize()) }
+        Box(Modifier.fillMaxSize().progressFootScrim())
+        // Offline: the cards that play without a line say so (PL-13). The ones that cannot are
+        // dimmed by the tile's own frame, which also sends their press to the page (R4).
+        if (downloaded) TileBadge(s.gridBadgeDownloaded, Modifier.align(Alignment.TopStart).padding(TileBadgeInset))
         if (record.remainingMs > 0) {
             TileBadge(
                 s.browseTimeLeft(s.formatter.duration(record.remainingMs / 1000)),
@@ -75,6 +80,22 @@ fun ContinueCardArt(record: ResumeRecord, item: MediaItem, modifier: Modifier = 
 }
 
 /**
+ * A video's wide picture: the provider's art once the title is matched, else Telegram's frame, else
+ * the generated cover with no name on it. The picture of a Continue card and of a list row's thumbnail.
+ */
+@Composable
+fun VideoThumbArt(item: MediaItem, cover: com.tmplayer.ui.components.Cover = rememberCover(item), modifier: Modifier = Modifier) {
+    // An 18+ video is its blurred minithumbnail until revealed (LG7).
+    com.tmplayer.ui.components.SensitiveShield(item, modifier) {
+        OnlineArt(item, modifier) {
+            MediaArt(item.miniThumbnail, item.thumbnailFileId, Modifier.fillMaxSize(), thumbnailKey = item.thumbnailKey) {
+                GeneratedCover(cover, Modifier.fillMaxSize(), showTitle = false)
+            }
+        }
+    }
+}
+
+/**
  * The name a Continue watching card writes under its picture: "S1 E3  ·  Harbour Notes" for an
  * episode, "Part 4  ·  Small shelf" for a lesson, the film's or the video's name otherwise.
  */
@@ -82,6 +103,23 @@ fun continueCardTitle(item: MediaItem, s: Messages): String {
     val words = ContinueWords.of(item, s)
     return listOfNotNull(words.label, words.title.ifBlank { null }).joinToString("  ·  ")
 }
+
+/** What a Continue watching card writes: [title] under the picture and, for an episode, [line] ("S2 E4") above its facts. */
+class ContinueLines(val title: String, val line: String?)
+
+/**
+ * The words of a Home Continue watching card (HX109): an episode is a card for its show, the show's
+ * name as the title and "S2 E4" as the line (the card stands for the show, whichever episode it is
+ * on); a film, a lesson or any other video keeps [continueCardTitle] and has no line.
+ */
+fun continueLines(item: MediaItem, s: Messages): ContinueLines {
+    val words = ContinueWords.of(item, s)
+    return if (words.isEpisode) ContinueLines(words.title, words.label) else ContinueLines(continueCardTitle(item, s), null)
+}
+
+/** [ContinueLines.line] and the card's facts as one line: "S2 E4  ·  Shows  ·  1080p". */
+fun continueFactsLine(lines: ContinueLines, facts: String): String =
+    listOfNotNull(lines.line, facts.ifBlank { null }).joinToString("  ·  ")
 
 /**
  * The clean name a list row or a hold menu gives a video, the same the rest of the app shows for
@@ -96,27 +134,18 @@ fun rememberVideoName(item: MediaItem): String {
     return remember(item, renamed, s) { continueCardTitle(item, s).ifBlank { item.title } }
 }
 
-/**
- * The file's own name, for a quieter line under [rememberVideoName] where telling two copies apart
- * helps (a Downloads row), or null when it would only say the name again.
- */
-fun fileNameLine(item: MediaItem, name: String): String? {
-    val file = item.fileName.ifBlank { item.title }.trim()
-    return file.takeIf { it.isNotEmpty() && !it.equals(name.trim(), ignoreCase = true) }
-}
-
 /** What a continue card says of its video: "S1 E3", "Part 4" or nothing, then the name. */
-internal class ContinueWords(val label: String?, val title: String) {
+internal class ContinueWords(val label: String?, val title: String, val isEpisode: Boolean = false) {
     companion object {
         fun of(item: MediaItem, s: Messages): ContinueWords {
             val parsed = SeriesShelf.episodeOf(item)
             val episode = parsed.episode?.let { number ->
-                parsed.season?.let { s.seriesEpisodeShort(it, number) } ?: s.seriesEpisode(number)
+                parsed.season?.let { EpisodeLabel.of(s, it, number, parsed.lastEpisode) } ?: s.seriesEpisode(number)
             }
             if (episode != null) {
                 val name = parsed.title.ifBlank { SeriesShelf.tileTitle(item) }
                 // A file named by its episode alone ("Episode 1") is not given the label twice.
-                return if (name.isBlank() || episode.startsWith(name, ignoreCase = true)) ContinueWords(null, episode) else ContinueWords(episode, name)
+                return if (name.isBlank() || episode.startsWith(name, ignoreCase = true)) ContinueWords(null, episode, isEpisode = true) else ContinueWords(episode, name, isEpisode = true)
             }
             val lesson = LessonSteps.lessonOf(item)
             if (lesson != null) return ContinueWords(lesson.code, readable(lesson.course).ifBlank { SeriesShelf.tileTitle(item) })

@@ -1,6 +1,8 @@
 package com.tmplayer.data
 
 import com.tmplayer.online.MetaSettings
+import com.tmplayer.online.SubMakerSecret
+import com.tmplayer.platform.RotatingLog
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
@@ -34,6 +36,8 @@ object LogExport {
         lines: List<String>,
         known: Collection<String> = emptyList(),
         now: LocalDateTime = LocalDateTime.now(),
+        /** What the lines cannot hold, written before them: an earlier run's crash, whether this run is a safe one. */
+        extra: List<String> = emptyList(),
     ): String {
         val scrubber = LogScrubber(known)
         return buildString {
@@ -48,9 +52,23 @@ object LogExport {
                     "with placeholders such as [name] and [number].",
             )
             appendLine()
+            for (line in extra) appendLine(scrubber.scrub(line))
             for (line in lines.takeLast(MAX_LINES)) appendLine(scrubber.scrub(line))
         }
     }
+
+    /**
+     * The same report from the app's own rotating log file ([RotatingLog], L4): both files, the
+     * older first, every line scrubbed like any other. A log that cannot be read gives a report with
+     * no lines rather than an error.
+     */
+    fun report(
+        facts: Feedback.Facts,
+        log: RotatingLog,
+        known: Collection<String> = emptyList(),
+        now: LocalDateTime = LocalDateTime.now(),
+        extra: List<String> = emptyList(),
+    ): String = report(facts, log.readLines(), known, now, extra)
 
     /**
      * The titles this device has seen, from Continue watching, the watched list, Watch later,
@@ -61,7 +79,7 @@ object LogExport {
      */
     suspend fun knownNames(settings: SettingsStore, watched: WatchedStore?): Set<String> {
         val names = HashSet<String>()
-        runCatching {
+        val _ = runCatching {
             val raw = Backups.collect(
                 settings = settings.rawEntries(),
                 watched = watched?.rawEntries().orEmpty(),
@@ -83,7 +101,7 @@ object LogExport {
                 names += r.fileName
             }
         }
-        runCatching {
+        val _ = runCatching {
             for (r in settings.downloadsNow() + settings.cachedVideosNow()) {
                 names += r.title
                 names += r.chatTitle
@@ -113,7 +131,14 @@ class LogScrubber(known: Collection<String> = emptyList()) {
         .map { Regex(Regex.escape(it), RegexOption.IGNORE_CASE) }
 
     fun scrub(line: String): String {
-        var out = line
+        // The file name and e-mail patterns below are not linear on a long unbroken run (they can
+        // start at every character), so one 100,000 character line held a test for minutes and
+        // could stall Send logs. A log line is never worth more than this; the rest is dropped,
+        // which also keeps whatever it held out of the report.
+        // The viewer's SubMaker address first, whole, before any cut could leave half of its token behind.
+        // Then any API hash (HX112), the viewer's own one included, before a cut could halve it.
+        val clean = ApiSecretScrub.scrub(SubMakerSecret.scrub(line))
+        var out = if (clean.length > MAX_LINE) clean.substring(0, MAX_LINE) + CUT else clean
         for (name in names) out = name.replace(out, NAME)
         out = EMAIL.replace(out, "[email]")
         out = PATH_FILE.replace(out) { "${it.groupValues[1]}[file]" }
@@ -127,6 +152,11 @@ class LogScrubber(known: Collection<String> = emptyList()) {
     companion object {
         /** A known name shorter than this is not taken out; see [LogExport.knownNames]. */
         const val MIN_KNOWN = 4
+
+        /** The longest a log line is kept before it is scrubbed; see [scrub]. */
+        const val MAX_LINE = 2_000
+
+        private const val CUT = " [cut]"
 
         private const val NAME = "[name]"
 

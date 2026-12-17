@@ -62,7 +62,8 @@ adb install -r TMPlayer-<version>-universal.apk
 Accept the *Allow USB debugging?* prompt that appears on the TV.
 
 If you see `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, an older build signed with a different key is
-already there. Run `adb uninstall com.tmplayer` first.
+already there. Run `adb uninstall com.tmplayer` first. The test version 1.29.1-beta.4
+installed as a second app, `org.tmplayer`: remove that one with `adb uninstall org.tmplayer`.
 
 The original 1080p Mi TV Stick (`MiTV-AESP0`, Android TV 9) is supported. Its system is 32-bit
 ARM even though its processor is based on Cortex-A53; the universal APK carries 32-bit code for
@@ -89,16 +90,18 @@ keeps it up to date.
 
 | Key | What it does |
 | --- | --- |
-| **Left / Right** | Jump back 5 / forward 10 seconds, right on the picture with the seconds on that side; keep pressing to add more |
+| **Left / Right** | Jump back or forward 10 seconds, right on the picture with the seconds on that side; keep pressing to add more, or hold to go faster (the pace shows beside the seconds) |
 | **OK** | Play / pause in one press; a pause brings the controls up with a play sign in the middle. **Up / Down** show the controls without pausing |
 | **⏯** (if your remote has it) | Play / pause; paused, the controls stay up with a play sign in the middle |
-| **Left / Right** (on the seek bar) | Travel: 30 seconds a press, presses pile up and land as one seek a moment after the last |
+| **Left / Right** (on the seek bar) | Travel: 10 seconds a press, faster while held; presses pile up and land as one seek a moment after the last |
+| **Page Up / Page Down** (if your remote has them) | The previous or next chapter when the video has chapters, otherwise a minute back or forward |
 | **Down** (controls up) | The button row: subtitles, audio, speed (the presets, then Slower and Faster lines for 0.05x steps), picture shape (each press steps Fit, Crop, Stretch), and More at the end. More holds the lock, the previous and next chapter of a video that has chapters, picture in picture, start over, volume boost, sleep timer and the rest |
 | **0 - 9** (if your remote has them) | Jump to that tenth of the video; 5 is halfway |
 | **Up** (after a long jump) | Back to where you were before it, while the "Back to" sign is up in the corner |
-| **⏪ / ⏩** (if your remote has them) | Jump back 5 / forward 10 seconds |
-| **⏮ / ⏭** (if your remote has them) | The previous or next episode, when the chat has one; also in the More menu |
-| **Hold OK** (controls up) | Open the video in another app |
+| **⏪ / ⏩** (if your remote has them) | Jump back or forward 10 seconds, faster while held; hold ⏩ to play faster until you let go |
+| **⏮ / ⏭** (if your remote has them) | The previous or next episode, when the chat has one; also the Previous and Next buttons on the row and in the More menu |
+| **CC** (if your remote has it) | Subtitles on or off, the track you used last; press again within 3 seconds, or hold, for the subtitle list |
+| **Hold OK** (controls down) | After 1.5 seconds, choose another app to open the video in. With the controls up OK is a plain press |
 | **Back** | Close what is on top: the controls, then the player; the position is remembered |
 
 ## Using a phone
@@ -209,11 +212,13 @@ The release page shows each file's SHA-256 beside it. Check a download with `sha
 it. It is not code signed yet, so SmartScreen says **Windows protected your PC**: click
 **More info**, then **Run anyway**. Then click through the installer.
 
-If a video then opens on **Windows blocked the video engine**, Smart App Control or an
-Application Control policy refused TMPlayer's unsigned video library. Open **Windows Security,
-App and browser control, Smart App Control** and set it to **Off** (Windows lets it be turned back
-on only by reinstalling), or ask whoever manages the computer to allow `%LOCALAPPDATA%\TMPlayer`.
-Then restart TMPlayer.
+If sign in stops on **Windows blocked TMPlayer's connection to Telegram**, or a video opens on
+**Windows blocked the video engine**, Smart App Control or an Application Control policy refused
+one of TMPlayer's unsigned libraries. Open **Windows Security, App and browser control, Smart App
+Control** and set it to **Off** (Windows lets it be turned back on only by reinstalling), or ask
+whoever manages the computer to allow TMPlayer's files (the video library is unpacked to
+`%LOCALAPPDATA%\TMPlayer`, the Telegram library to a `windows-x64` folder in `%TEMP%`). Then
+restart TMPlayer.
 
 Either way it installs for your user only, into your own profile, so it never asks for an
 administrator password. A newer version installs over it in place; your sign-in, history and
@@ -244,8 +249,11 @@ user Library and are kept. To remove TMPlayer, drag it from Applications to the 
 
 ## Linux
 
-64-bit x86 only for now, and a 2024 or newer system (glibc 2.38): Ubuntu 24.04, Debian 13, Linux
-Mint 22, Fedora 39, openSUSE Tumbleweed, RHEL 10, Arch, or anything newer.
+64-bit x86 only for now, and a 2022 or newer system (glibc 2.35): Ubuntu 22.04, Debian 12,
+Linux Mint 21, Fedora 36, openSUSE Tumbleweed, RHEL 10, Arch, or anything newer. On an older one
+(Ubuntu 20.04, Pop!_OS 20.04, Mint 20, Debian 11) sign in stops on **This Linux is older
+than TMPlayer needs**: the Telegram library and the video engine TMPlayer bundles were built against
+glibc 2.35, which an app cannot bring with it. Upgrade the system to one of the releases above.
 
 1. Download `TMPlayer-<version>-x86_64.AppImage`. One file, for any distribution.
 2. Make it executable and open it:

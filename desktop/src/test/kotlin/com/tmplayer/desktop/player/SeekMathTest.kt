@@ -18,6 +18,28 @@ class SeekMathTest {
     }
 
     @Test
+    fun `the focused time bar steps 5 s, Home and End go to the ends`() {
+        val key = androidx.compose.ui.input.key.Key
+        assertEquals(57_000L, SeekMath.barKey(key.DirectionLeft, 62_000, 600_000))
+        assertEquals(67_000L, SeekMath.barKey(key.DirectionRight, 62_000, 600_000))
+        assertEquals(0L, SeekMath.barKey(key.DirectionLeft, 2_000, 600_000))
+        assertEquals(599_000L, SeekMath.barKey(key.DirectionRight, 598_000, 600_000))
+        assertEquals(0L, SeekMath.barKey(key.MoveHome, 62_000, 600_000))
+        assertEquals(599_000L, SeekMath.barKey(key.MoveEnd, 62_000, 600_000))
+        assertNull(SeekMath.barKey(key.Spacebar, 62_000, 600_000))
+    }
+
+    @Test
+    fun `the double click time is the system's, between 300 ms and a second`() {
+        assertEquals(300L, doubleClickMs { null })
+        assertEquals(300L, doubleClickMs { "slow" })
+        assertEquals(300L, doubleClickMs { 200 })
+        assertEquals(500L, doubleClickMs { 500 })
+        assertEquals(1_000L, doubleClickMs { 5_000 })
+        assertEquals(300L, doubleClickMs { error("no toolkit") })
+    }
+
+    @Test
     fun `tenths need a known length`() {
         assertNull(SeekMath.tenth(0, 5))
         assertEquals(0L, SeekMath.tenth(7_200_000, 0))
@@ -38,6 +60,24 @@ class SeekMathTest {
         assertEquals(100, SeekMath.volume(98, 5))
         assertEquals(0, SeekMath.volume(3, -5))
         assertEquals(55, SeekMath.volume(50, 5))
+    }
+
+    @Test
+    fun `up from 100 turns the boost on after a pause, down turns it off first`() {
+        val quiet = SeekMath.BOOST_QUIET_MS
+        assertEquals(SeekMath.VolumeMove(100, true), SeekMath.volumeMove(100, 5, boost = false, quietMs = quiet))
+        // A held key or a fast wheel stops at 100.
+        assertEquals(SeekMath.VolumeMove(100, null), SeekMath.volumeMove(100, 5, boost = false, quietMs = 50))
+        // Short of 100 it is the volume, and the step that reaches 100 does not cross.
+        assertEquals(SeekMath.VolumeMove(100, null), SeekMath.volumeMove(98, 5, boost = false, quietMs = quiet))
+        // On, up at 100 does nothing more; down at 100 leaves the boost, then lowers the volume.
+        assertEquals(SeekMath.VolumeMove(100, null), SeekMath.volumeMove(100, 5, boost = true, quietMs = quiet))
+        assertEquals(SeekMath.VolumeMove(100, false), SeekMath.volumeMove(100, -5, boost = true, quietMs = 0))
+        assertEquals(SeekMath.VolumeMove(95, null), SeekMath.volumeMove(100, -5, boost = false, quietMs = quiet))
+        // Muted or silent, and a stored figure out of range, never turn it on.
+        assertEquals(SeekMath.VolumeMove(5, null), SeekMath.volumeMove(0, 5, boost = false, quietMs = quiet))
+        assertEquals(SeekMath.VolumeMove(100, true), SeekMath.volumeMove(900, 5, boost = false, quietMs = quiet))
+        assertEquals(SeekMath.VolumeMove(100, null), SeekMath.volumeMove(100, 5, boost = false, quietMs = quiet, boostable = false))
     }
 
     @Test

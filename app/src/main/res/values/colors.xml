@@ -8,6 +8,8 @@
       television has no light mode and never sees the light value: Android TV runs in night mode.
     -->
     <color name="window_background">#F6FAFD</color>
+    <!-- The launch splash's ground: the icon's soft white, the same on every theme, so the icon, the splash and the app's first frame read as one step. -->
+    <color name="splash_background">#F6F7FB</color>
     <color name="accent">#2AABEE</color>
     <color name="text_primary">#EDEDF2</color>
 
@@ -20,4 +22,14 @@
     -->
     <color name="player_tonal">#B3101014</color>
     <color name="player_tonal_button">#8C101014</color>
+
+    <!--
+      The player's glass (design/player-glass): VideoGlass in ui's Surfaces.kt, the one copy of the
+      figures (PlayerGlassTest holds these equal to it). The sheets' and the floating bar's glass:
+      the dark scheme's surfaceContainerLow at Frost.FILL_ALPHA (86 per cent), and the dark
+      scheme's outlineVariant for the hairline round every piece (none on a television, as a
+      sheet there has none: values-television).
+    -->
+    <color name="player_glass_fill">#DB15181B</color>
+    <color name="player_glass_edge">#FF2E3337</color>
 </resources>

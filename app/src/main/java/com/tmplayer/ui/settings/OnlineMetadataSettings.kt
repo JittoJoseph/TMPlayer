@@ -13,7 +13,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import com.tmplayer.i18n.Translator
 import com.tmplayer.online.MetaWords
@@ -21,10 +24,14 @@ import com.tmplayer.online.OmdbState
 import com.tmplayer.online.OnlineMetadata
 import com.tmplayer.online.TmdbState
 import com.tmplayer.ui.auth.PaneField
+import com.tmplayer.ui.components.LocalConfirmField
 import com.tmplayer.ui.components.TvConfirm
+import com.tmplayer.ui.components.confirmFieldActions
+import com.tmplayer.ui.components.confirmFieldKeys
 import com.tmplayer.ui.components.rememberToast
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
+import com.tmplayer.ui.theme.TileHue
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -42,11 +49,17 @@ internal fun LazyListScope.onlineMetadataSection(
 ) {
     if (OnlineMetadata.current == null) return
     sectionTitle { LocalStrings.current.metadataTitle }
-    item { MetadataToggleRow(toggleModifier) }
-    item { SkipTimesToggleRow() }
-    item { MetadataKeyRow(onEditKey) }
-    item { OmdbKeyRow(onEditOmdbKey) }
-    item { MetadataCacheRow() }
+    // Keyed, so a row above that removes itself (Library's Clear history, WP-06) does not dispose
+    // these with their positions and drop the remote it has just handed to the posters switch.
+    switchItem(key = "metadata_toggle") { MetadataToggleRow(toggleModifier) }
+    switchItem(key = "metadata_trailers") { TrailersInAppToggleRow() }
+    switchItem(key = "metadata_skip_times") { SkipTimesToggleRow() }
+    switchItem(key = "metadata_search_only_mine") { SearchOnlyMineToggleRow() }
+    // The four kinds of skip are one Skip buttons row in Playback now (WP-08); this switch and its
+    // privacy line stay with the lookups they ride on.
+    item(key = "metadata_tmdb_key") { MetadataKeyRow(onEditKey) }
+    item(key = "metadata_omdb_key") { OmdbKeyRow(onEditOmdbKey) }
+    item(key = "metadata_cache") { MetadataCacheRow() }
 }
 
 @Composable
@@ -65,21 +78,60 @@ private fun MetadataToggleRow(modifier: Modifier) {
 }
 
 /**
- * The player's skip intro button, which rides on lookups: the title it is asked about is the one
- * the lookup matched. Shown only while lookups are on, since it means nothing without them.
+ * Trailers in TMPlayer's own player (YouTube's embed, loaded only once a trailer is chosen), or
+ * in the YouTube app and the browser. A trailer needs lookups on, but the switch stays there with
+ * them off, as the skip buttons' does, so the choice is not lost while lookups are off.
+ */
+@Composable
+private fun TrailersInAppToggleRow() {
+    val s = LocalStrings.current
+    val online = OnlineMetadata.current ?: return
+    val settings by online.settings.collectAsState()
+    ToggleRow(
+        title = s.metadataTrailersInApp,
+        subtitle = s.metadataTrailersInAppDetail,
+        icon = TmIcons.Trailer,
+        service = com.tmplayer.ui.components.Service.YouTube,
+        checked = settings.trailersInApp,
+        onToggle = { online.setTrailersInApp(!settings.trailersInApp) },
+    )
+}
+
+/**
+ * The player's skip buttons. The online lists ride on lookups (the title they are asked about is the
+ * one the lookup matched), but chapters in the file and the viewer's own marks need no lookup, so
+ * the switch is there with lookups off too; the one line under it says what is sent.
  */
 @Composable
 private fun SkipTimesToggleRow() {
     val s = LocalStrings.current
     val online = OnlineMetadata.current ?: return
     val settings by online.settings.collectAsState()
-    if (!settings.enabled) return
     ToggleRow(
         title = s.metadataSkipTimes,
-        subtitle = s.metadataSkipTimesDetail,
+        subtitle = s.metadataSkipTimesPrivacy,
         icon = TmIcons.Episodes,
         checked = settings.skipTimes,
         onToggle = { online.setSkipTimes(!settings.skipTimes) },
+    )
+}
+
+/**
+ * "Search only my chats" (issue 44): search lists the videos of the viewer's chats alone, with no
+ * online titles above them and no Where to watch. Off by default; it needs no lookups itself, so
+ * the switch is there with lookups off too.
+ */
+@Composable
+private fun SearchOnlyMineToggleRow() {
+    val s = LocalStrings.current
+    val online = OnlineMetadata.current ?: return
+    val settings by online.settings.collectAsState()
+    ToggleRow(
+        title = s.metadataSearchOnlyMine,
+        subtitle = if (settings.searchOnlyMine) s.metadataSearchOnlyMineOn else s.metadataSearchOnlyMineOff,
+        icon = TmIcons.Search,
+        checked = settings.searchOnlyMine,
+        onToggle = { online.setSearchOnlyMine(!settings.searchOnlyMine) },
     )
 }
 
@@ -95,6 +147,8 @@ private fun MetadataKeyRow(onEditKey: () -> Unit) {
         subtitle = MetaWords.key(state),
         icon = TmIcons.Lock,
         tint = if (trouble) Tone.caution else Color.Unspecified,
+        // The caution tint is the signal while the key is in trouble, so the logo waits.
+        service = if (trouble) null else com.tmplayer.ui.components.Service.Tmdb,
         onClick = onEditKey,
     )
 }
@@ -111,6 +165,7 @@ private fun OmdbKeyRow(onEdit: () -> Unit) {
         subtitle = MetaWords.omdbKey(state),
         icon = TmIcons.Lock,
         tint = if (state == OmdbState.OwnKeyRefused) Tone.caution else Color.Unspecified,
+        service = if (state == OmdbState.OwnKeyRefused) null else com.tmplayer.ui.components.Service.Omdb,
         onClick = onEdit,
     )
 }
@@ -135,6 +190,7 @@ private fun MetadataCacheRow() {
         title = s.metadataClearCache,
         subtitle = if (bytes > 0) s.metadataCacheDetail(Translator.messages.formatter.size(bytes)) else s.metadataCacheEmpty,
         icon = TmIcons.Delete,
+        hue = TileHue.Red,
         onClick = { if (bytes > 0) asking = true else clear() },
     )
     if (asking) {
@@ -157,6 +213,7 @@ fun MetadataKeyDialog(onClose: () -> Unit) {
     val s = LocalStrings.current
     val online = OnlineMetadata.current ?: return onClose()
     var key by remember { mutableStateOf(online.store.now.ownKey) }
+    val field = remember { FocusRequester() }
     TvConfirm(
         title = s.metadataKeyTitle,
         message = MetaWords.keyMessage(online.buildHasKey),
@@ -164,18 +221,24 @@ fun MetadataKeyDialog(onClose: () -> Unit) {
         confirmLabel = s.commonOk,
         destructive = false,
         icon = TmIcons.Lock,
+        focusField = field,
         onDismiss = onClose,
         onConfirm = {
             online.setOwnKey(key)
             onClose()
         },
         extra = {
+            val prompt = LocalConfirmField.current
             PaneField(
                 value = key,
-                onValueChange = { key = it },
+                onValueChange = {
+                    key = it
+                    prompt?.typed()
+                },
                 placeholder = s.metadataKey,
-                modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth().focusRequester(field).confirmFieldKeys(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done, autoCorrectEnabled = false),
+                keyboardActions = confirmFieldActions(),
             )
         },
     )
@@ -187,6 +250,7 @@ fun OmdbKeyDialog(onClose: () -> Unit) {
     val s = LocalStrings.current
     val online = OnlineMetadata.current ?: return onClose()
     var key by remember { mutableStateOf(online.store.now.omdbKey) }
+    val field = remember { FocusRequester() }
     TvConfirm(
         title = s.metadataOmdbKeyTitle,
         message = MetaWords.omdbKeyMessage(online.buildHasOmdbKey),
@@ -194,18 +258,24 @@ fun OmdbKeyDialog(onClose: () -> Unit) {
         confirmLabel = s.commonOk,
         destructive = false,
         icon = TmIcons.Lock,
+        focusField = field,
         onDismiss = onClose,
         onConfirm = {
             online.setOmdbKey(key)
             onClose()
         },
         extra = {
+            val prompt = LocalConfirmField.current
             PaneField(
                 value = key,
-                onValueChange = { key = it },
+                onValueChange = {
+                    key = it
+                    prompt?.typed()
+                },
                 placeholder = s.metadataOmdbKey,
-                modifier = Modifier.fillMaxWidth(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false),
+                modifier = Modifier.fillMaxWidth().focusRequester(field).confirmFieldKeys(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Done, autoCorrectEnabled = false),
+                keyboardActions = confirmFieldActions(),
             )
         },
     )

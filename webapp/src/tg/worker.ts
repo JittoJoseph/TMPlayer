@@ -2,13 +2,21 @@
 // main thread. The page talks to it through `api` below by message (./rpc.ts), and never loads
 // mtcute itself.
 import { BaseTelegramClient, SentCode as MtSentCode, TelegramClient, User, type Message, type tl } from '@mtcute/web'
-import { rules } from '../rules'
+import { rules, type Rules, type Video } from '../rules'
+import { holdTouches } from './touchCache'
 import { cryptoProvider } from './crypto'
-import { homePage } from './home'
-import { archivedList, chatList, chatPage, forgetAll, rankChats, recentPage, searchAll, videoCounts, watchInfo } from './library'
+import { findChatSubtitles, forgetChatSubtitles } from './chatsubs'
+import { homePage, rowShown } from './home'
+import { chatPage, forgetAll, joinedFor, listTiles, searchAll, setCopyContext, videoCounts, watchInfo } from './library'
+import { archivedList, chatList, rankChats, topicSources } from './dialogs'
+import { recentPage } from './recent'
+import { messageLink, telegramLook, type LinkAnswer } from './links'
+import { findTopics, keepWhole, keptTopics, telegramTopics, topicWords } from './topics'
 import { clickSponsored, reportSponsored, viewSponsored } from './sponsored'
+import { deleteEverything, deleteMessages, readFiles, writeFile, type FoundFile } from './syncfile'
 import { chatProtects, files, itemOf, rawOf, thumbnails, toItem } from './media'
-import type { ChatInfo, ChatItem, ChatPage, ChatsEvent, ChatView, Country, Found, HomePage, HomeView, ListView, Me, RecentPage, QrEvent, RpcError, SentCode, SponsoredReport, VideoItem, WatchInfo } from './types'
+import { storageOfWorker } from '../ui/accountBook'
+import type { ChatInfo, ChatItem, ChatPage, ChatSubtitle, ChatsEvent, ChatView, Country, Found, HomePage, HomeView, ListView, Me, RecentPage, QrEvent, RpcError, SentCode, SponsoredReport, Tile, TopicsFound, VideoItem, WatchInfo } from './types'
 
 // `VITE_TG_TEST=1 pnpm dev` signs in on Telegram's test servers (numbers 99966XYYYY, the code
 // is X five times), with its own storage, to try the sign in steps without a real account.
@@ -18,7 +26,8 @@ const base = new BaseTelegramClient({
     apiId: __TG_API_ID__,
     apiHash: __TG_API_HASH__,
     crypto: cryptoProvider(),
-    storage: testMode ? 'tmplayer-test' : 'tmplayer',
+    // The profile's own session (HX88), from the name the page gave this worker: the adopted profile's is `tmplayer` as always.
+    storage: storageOfWorker(self.name, testMode),
     testMode,
     initConnectionOptions: {
         deviceModel: 'TMPlayer Web',
@@ -38,9 +47,15 @@ const base = new BaseTelegramClient({
     },
 })
 const tg = new TelegramClient({ client: base })
+// The line to Telegram as mtcute reports it, for the page's "Can't reach Telegram" banner (net.ts).
+base.onConnectionState.add((link) => postMessage({ link }))
 
 /** How long a sign out waits for Telegram before forgetting the account on this device anyway. */
 const LOG_OUT_WAIT_MS = 5_000
+/** A 1 MiB read that has not answered by now is asked again (see chunk): slower than 35 KB/s plays nothing anyway. */
+const CHUNK_TIMEOUT_MS = 30_000
+/** A profile's picture is kept in the page's storage: a small one only. */
+const PHOTO_MAX = 60_000
 
 // The app's rules start loading beside the connection, so the first list does not wait for them.
 const rulesStarted = performance.now()
@@ -53,6 +68,50 @@ rules().then(
     },
     (e) => console.warn('[rules] not loaded', e),
 )
+
+/** Language catalogs handed to the rules, so each is fetched once. */
+const spoken = new Set<string>()
+
+/**
+ * Runs `run` with the rules speaking `tag`: the page's own catalog for that language (the hashed
+ * file `url` the page has already fetched, so it comes from the cache) laid over English, key by
+ * key. A tag or address that is not the page's own, or a catalog that does not come, leaves
+ * English. Nothing awaits between switching and switching back, so no other rule call ever runs
+ * in the other language.
+ */
+async function inLanguage<T>(tag: string, url: string | null, run: (r: Rules) => T): Promise<T> {
+    const r = await rules()
+    let use = 'en'
+    if (typeof tag === 'string' && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(tag) && tag !== 'en' && typeof url === 'string' && sameOrigin(url)) {
+        try {
+            if (!spoken.has(tag)) {
+                const answer = await fetch(url)
+                if (answer.ok) {
+                    r.provideCatalog(tag, await answer.text())
+                    spoken.add(tag)
+                }
+            }
+            if (spoken.has(tag)) use = tag
+        } catch (e) {
+            console.warn('[rules] catalog', tag, e)
+        }
+    }
+    r.useLanguage(use)
+    try {
+        return run(r)
+    } finally {
+        r.useLanguage('en')
+    }
+}
+
+/** An address on this site: what the page hands over is never fetched from elsewhere. */
+function sameOrigin(url: string): boolean {
+    try {
+        return new URL(url, self.location.href).origin === self.location.origin
+    } catch {
+        return false
+    }
+}
 
 /** What a call gets besides its arguments: its abort signal, and a way to talk to the page while it runs. */
 export interface Ctx {
@@ -125,6 +184,26 @@ export const api = {
     },
 
     /** The signed in user as Telegram has it now; a 401 (ended on another device) signs the page out. */
+    /**
+     * The signed in account's small Telegram photo, for its profile's round picture on the picker
+     * (HX88); null when it has none, or one too big to keep beside the profile.
+     */
+    async myPhoto(_: Ctx): Promise<ArrayBuffer | null> {
+        const small = (await tg.getMe()).photo?.small
+        if (!small) return null
+        const bytes = await tg.downloadAsBuffer(small)
+        return bytes.byteLength > 0 && bytes.byteLength <= PHOTO_MAX ? own(bytes) : null
+    },
+
+    /**
+     * The account's own 18+ setting (account.getContentSettings), read only: this app never sets it (LG8).
+     * An answer that fails is thrown, and the page treats that as "not enabled".
+     */
+    async contentSettings(_: Ctx): Promise<{ enabled: boolean; canChange: boolean }> {
+        const r = await tg.call({ _: 'account.getContentSettings' })
+        return { enabled: r.sensitiveEnabled === true, canChange: r.sensitiveCanChange === true }
+    },
+
     async whoami(_: Ctx): Promise<Me | null> {
         try {
             return me(await tg.getMe())
@@ -226,7 +305,8 @@ export const api = {
         return me(await tg.checkPassword(password))
     },
 
-    async logOut(_: Ctx): Promise<void> {
+    /** True when Telegram confirmed the logout; false when it did not answer in time or refused (this device forgets the account anyway). */
+    async logOut(_: Ctx): Promise<boolean> {
         // A session Telegram ended answers auth.logOut with a 401, or over a line that will not
         // come up never answers (HX23): either way this device forgets the account, rather than
         // keeping a session that opens signed in and is refused on every call.
@@ -239,6 +319,7 @@ export const api = {
         thumbnails.clear()
         forgetAll()
         warmedDcs.clear()
+        return told
     },
 
     /** Every chat outside the archive, pinned first; pages of it arrive as `ChatsEvent`s while it loads. */
@@ -257,18 +338,49 @@ export const api = {
     },
 
     /** The Add chats picker's rough video count for each listed chat, three at a time (see library.ts videoCounts). */
-    async videoCounts(_: Ctx, chatIds: number[]): Promise<Record<number, number>> {
-        return videoCounts(tg, chatIds)
+    async videoCounts(ctx: Ctx, chatIds: number[]): Promise<Record<number, number>> {
+        return videoCounts(tg, chatIds, ctx.signal)
     },
 
     /** A chat's grid as the app arranges it (see library.ts for the modes). */
-    async chat(_: Ctx, chatId: number, view: ChatView, mode: 'open' | 'more' | 'refresh' | 'view'): Promise<ChatPage> {
-        return chatPage(tg, chatId, view, mode)
+    async chat(ctx: Ctx, chatId: number, view: ChatView, mode: 'open' | 'more' | 'refresh' | 'view' | 'later'): Promise<ChatPage> {
+        // The page left this chat or topic (LS-28): the call ends at once and is not waited for. The chat's own read goes on into its
+        // kept state, one at a time per chat, so coming back finds it read; nothing else waits on it.
+        ctx.signal.throwIfAborted()
+        return Promise.race([
+            chatPage(tg, chatId, view, mode),
+            new Promise<never>((_, reject) => ctx.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })),
+        ])
     },
 
     /** Videos across every chat within the size limits, grouped as a chat's are, newest first. */
-    async search(_: Ctx, query: string, view: ListView): Promise<Found> {
-        return searchAll(tg, query, view)
+    async search(ctx: Ctx, query: string, view: ListView, everyChat = false, withSpellings = false): Promise<Found> {
+        // The added chats are read one by one: each finished chat is told to the page as a
+        // `SearchProgress` event ("Searching your chats: 12 of 40"), and other words typed abort the read.
+        return searchAll(tg, query, view, everyChat, {
+            signal: ctx.signal,
+            onProgress: (read, total) => ctx.emit({ kind: 'searchProgress', read, total }),
+        }, withSpellings)
+    },
+
+    /**
+     * Topics whose names answer `query` ("Chat > Topic", U14), among the forum chats of `added` (null: every chat),
+     * inside the apps' budget (topics.ts). Groups answer one by one as `TopicsFound` events; aborting the call
+     * (a new letter, leaving the page) stops the asking. Answers are kept two minutes.
+     */
+    async topics(ctx: Ctx, query: string, added: number[] | null): Promise<TopicsFound> {
+        const words = topicWords(query)
+        if (!words) return { hits: [], asked: 0, refused: 0, partial: false, searching: false }
+        const chats = Array.isArray(added) ? added.filter((id) => Number.isSafeInteger(id)).slice(0, 20_000) : null
+        const key = `${chats ? [...chats].sort((a, b) => a - b).join() : '*'}\n${words.toLowerCase()}`
+        const kept = keptTopics(key)
+        if (kept) return kept
+        const [r, sources] = await Promise.all([rules(), topicSources(tg, chats, ctx.signal)])
+        ctx.signal.throwIfAborted()
+        const found = await findTopics({ rules: r, ask: telegramTopics(tg), ...sources, added: chats, includeArchived: true, query: words, signal: ctx.signal, onPartial: (f) => ctx.emit(f) })
+        // A search in which a group was skipped (a flood wait past thirty seconds, a refusal) is not kept: asking again asks again.
+        keepWhole(key, found)
+        return found
     },
 
     /** Recently added's See all, read on a page at a time (see library.ts recentPage for the modes). */
@@ -279,6 +391,11 @@ export const api = {
     /** Home's rows as the app builds them; Home so far arrives as `HomePage` events while the chats answer. */
     async home(ctx: Ctx, view: HomeView): Promise<HomePage> {
         return homePage(tg, view, ctx.signal, (page) => ctx.emit(page))
+    },
+
+    /** A Home row stayed on screen or left it (HX54): the open Home reads it, or drops its read that has not started. */
+    async homeRow(_: Ctx, chatId: number, on: boolean): Promise<void> {
+        rowShown(chatId, on)
     },
 
     /** A sponsored message was on screen: Telegram counts it once. */
@@ -296,20 +413,95 @@ export const api = {
         return reportSponsored(tg, id, option)
     },
 
-    /** The size slider's stops (no minimum, the quick minimums, then every 100 MB to no limit), where each sits and its label. */
-    async sizeScale(_: Ctx): Promise<{ min: number; max: number; stops: { bytes: number; at: number; label: string }[]; quick: number[] }> {
+    /** The size switch's numbers and words: "Hide small clips" hides under clipMin, which is also the default smallest size. */
+    async sizeLimits(_: Ctx): Promise<{ clipMin: number; ceiling: number; clipLabel: string }> {
         const r = await rules()
         const l = r.sizeLimits()
-        const sizes = new Set([l.floor, l.defaultMin, ...l.quick])
-        for (let b = l.step; b <= l.ceiling; b += l.step) sizes.add(b)
-        sizes.add(l.ceiling)
-        const stops = [...sizes].sort((a, b) => a - b).map((bytes) => ({ bytes, at: r.sizeFraction(bytes), label: r.sizeLabel(bytes) }))
-        return { min: l.defaultMin, max: l.defaultMax, stops, quick: l.quick }
+        return { clipMin: l.clipMin, ceiling: l.ceiling, clipLabel: r.sizeLabel(l.clipMin) }
+    },
+
+    /** The size limit rows: each choice with its words, the value set and the line saying what is left out. */
+    async sizeChoices(_: Ctx, minBytes: number, maxBytes: number): Promise<{ mins: { bytes: number; label: string }[]; maxs: { bytes: number; label: string }[]; min: number; max: number; line: string }> {
+        const c = (await rules()).sizeChoices(minBytes, maxBytes)
+        return { mins: [...c.mins].map((x) => ({ bytes: x.bytes, label: x.label })), maxs: [...c.maxs].map((x) => ({ bytes: x.bytes, label: x.label })), min: c.min, max: c.max, line: c.line }
+    },
+
+    /** The smallest video shown asked for `bytes` against the largest now set: what to store, or the plain sentence why not. */
+    async sizeCheckMin(_: Ctx, bytes: number, maxBytes: number): Promise<{ stored: number; refusal: string }> {
+        const c = (await rules()).sizeCheckMin(bytes, maxBytes)
+        return { stored: c.stored, refusal: c.refusal }
+    },
+
+    /** The largest video shown asked for `bytes` against the smallest now set. */
+    async sizeCheckMax(_: Ctx, bytes: number, minBytes: number): Promise<{ stored: number; refusal: string }> {
+        const c = (await rules()).sizeCheckMax(bytes, minBytes)
+        return { stored: c.stored, refusal: c.refusal }
+    },
+
+    /** What the Hide small clips switch writes when pressed (the apps' SizeFilter.clipSwitchFloor), checked against the largest. */
+    async sizeClipSwitch(_: Ctx, storedMin: number, maxBytes: number, on: boolean): Promise<{ stored: number; refusal: string }> {
+        const c = (await rules()).sizeClipSwitch(storedMin, maxBytes, on)
+        return { stored: c.stored, refusal: c.refusal }
+    },
+
+    /** The words of a size, "50 MB" or "1.5 GB". */
+    async sizeLabel(_: Ctx, bytes: number): Promise<string> {
+        return (await rules()).sizeLabel(bytes)
     },
 
     /** "You'll see videos from 50 MB upwards." */
     async sizeRange(_: Ctx, minBytes: number, maxBytes: number): Promise<string> {
         return (await rules()).sizeRange(minBytes, maxBytes)
+    },
+
+    /** The Last played order's times (ids and milliseconds), held under `version`; a chat view or the watch page names the version instead of posting them. */
+    async setTouches(_: Ctx, version: number, ids: string[], times: number[]): Promise<boolean> {
+        return holdTouches(version, ids, times)
+    },
+
+    /** A chat's stored filter line as the Sort menu's chips read it (U6): each part the rules cannot read is that filter off. */
+    async facets(_: Ctx, line: string): Promise<{ length: string; picture: string; hdr: boolean; subtitles: boolean; language: string | null; added: string; count: number }> {
+        const f = (await rules()).facetsRead(line.slice(0, 200))
+        return { length: f.length, picture: f.picture, hdr: f.hdr, subtitles: f.subtitles, language: f.language ?? null, added: f.added, count: f.count }
+    },
+
+    /** `line` with one filter changed, as the line the page stores ("clear" drops them all). */
+    async facetsWith(_: Ctx, line: string, field: string, value: string | null): Promise<string> {
+        return (await rules()).facetsWith(line.slice(0, 200), field, value)
+    },
+
+    /**
+     * Which of the loaded videos "Play random" plays (U16, the apps' rule): an unwatched one while
+     * any is left, never `last` again while another is there. `ids` are the videos on screen, so a
+     * chat of 20,000 costs nothing extra; null for none.
+     */
+    async randomPick(_: Ctx, ids: string[], watched: string[], last: string | null): Promise<string | null> {
+        // The rule reads a video's id and nothing else of it.
+        const videos = ids.slice(0, 50_000).map((id) => ({ id }) as Video)
+        return (await rules()).playRandom(videos, watched.slice(0, 200_000), last) ?? null
+    },
+
+    /**
+     * The ids of the rows the apps' Settings search finds for `query` among `only` (the rows this
+     * page draws), best first, in the language `tag` so a viewer searches in the words the page
+     * shows (U20, WB20).
+     */
+    async settingsSearch(_: Ctx, query: string, form: string, only: string[], tag: string, url: string | null): Promise<string[]> {
+        const ids = only.slice(0, 200).filter((id) => typeof id === 'string' && id.length < 64)
+        return inLanguage(tag, url, (r) => [...r.settingsSearch(String(query).slice(0, 200), form === 'phone' ? 'phone' : 'desktop', ids)])
+    },
+
+    /** What the apps' "What's new" sheet says, in the language `tag`. */
+    async whatsNew(_: Ctx, tag: string, url: string | null): Promise<{ version: string; changelog: string; highlights: string[]; sections: { title: string; lines: string[] }[] }> {
+        return inLanguage(tag, url, (r) => {
+            const n = r.whatsNew()
+            return {
+                version: n.version,
+                changelog: n.changelog,
+                highlights: [...n.highlights],
+                sections: [...n.sections].map((x) => ({ title: x.title, lines: [...x.lines] })),
+            }
+        })
     },
 
     /** Settings' rewind choices in milliseconds, 0 for off, and the default. */
@@ -355,6 +547,48 @@ export const api = {
         return info
     },
 
+    /** The link to a video's message (WB16, the apps' Copy link): public or private form, its forum topic between; or why there is none. */
+    async messageLink(_: Ctx, chatId: number, messageId: number): Promise<LinkAnswer> {
+        return messageLink(telegramLook(tg), await rules(), chatId, messageId)
+    },
+
+    /** A named list's cards (HX43), grouped as a chat's grid, from the videos the page keeps. */
+    async listTiles(_: Ctx, lines: { item: VideoItem; show?: string }[]): Promise<Tile[]> {
+        return listTiles(lines)
+    },
+
+    /**
+     * Resume across devices (src/sync): every sync file in the viewer's own Saved Messages, read.
+     * Asked for only once the viewer turned the sync on. `known` is the message the last sync used.
+     */
+    async syncFiles(_: Ctx, known: number): Promise<FoundFile[]> {
+        return readFiles(tg, known)
+    },
+
+    /** The sync file written: `target` edited in place, else sent once and pinned. `gone`: the message was deleted meanwhile. */
+    async syncWrite(_: Ctx, target: number | null, bytes: Uint8Array, caption: string): Promise<{ id: number } | { gone: true }> {
+        return writeFile(tg, target, bytes, caption)
+    },
+
+    /** Other copies of the sync file, once merged in. */
+    async syncDelete(_: Ctx, ids: number[]): Promise<void> {
+        await deleteMessages(tg, ids)
+    },
+
+    /** "Turn off and delete the sync file": the file and an older TMPlayer's message gone from Saved Messages. */
+    async syncDeleteAll(_: Ctx, known: number): Promise<boolean> {
+        return deleteEverything(tg, known)
+    },
+
+    /** What the page says of the viewer's copies (HX38): the device, what the browser cannot play natively, "Not the same video", the copies chosen. */
+    async copyContext(_: Ctx, context: unknown): Promise<void> {
+        await setCopyContext(context)
+    },
+    /** The quality line (QualityHabit) with one more play at `height` noted: what the page keeps as the quality usually played. */
+    async habitNoted(_: Ctx, habit: string | null, height: number | null): Promise<string> {
+        const h = typeof height === 'number' && Number.isSafeInteger(height) && height > 0 && height <= 8_640 ? height : null
+        return (await rules()).habitNoted(typeof habit === 'string' ? habit.slice(0, 400) : null, h)
+    },
     /** One message's video, for a watch page opened by its address. Null when it is gone or not a video. */
     async video(_: Ctx, chatId: number, messageId: number): Promise<VideoItem | null> {
         const [msg] = await tg.getMessages(chatId, messageId)
@@ -363,7 +597,12 @@ export const api = {
         const r = await rules()
         const raw = rawOf(msg as Message, chatProtects(msg as Message))
         const [v] = raw ? r.screen([raw]).videos : []
-        return (v && itemOf(msg as Message, v.title, r.posterAsk(v), r.continueTitle(v))) || toItem(msg as Message)
+        return (v && itemOf(msg as Message, v.title, r.posterAsk(v), r.continueTitle(v), undefined, r.tileTag(v))) || toItem(msg as Message)
+    },
+
+    /** The pieces of the video a message is one piece of (a cut video, a split ZIP), for a player opened on that message alone. Null when it is not a set. */
+    async joined(_: Ctx, chatId: number, messageId: number): Promise<VideoItem | null> {
+        return joinedFor(tg, chatId, messageId)
     },
 
     /** The watch page's parts round the player: episodes and the ones either side, or more from the chat. Null when the message is gone. */
@@ -372,6 +611,44 @@ export const api = {
     },
 
     /** Where a video saved at `savedMs` opens, and what to keep when it is left at `positionMs` (the app's ResumeRewind). */
+    /** The subtitle files posted next to a video, best first (the apps' ChatSubtitles), from one search of its chat. */
+    async chatSubtitles(_: Ctx, chatId: number, messageId: number, fileName: string, caption: string, preferred: string[]): Promise<ChatSubtitle[]> {
+        return findChatSubtitles(tg, chatId, messageId, fileName, caption, preferred)
+    },
+
+    /**
+     * The keys a video's remembered online subtitle is filed under, most exact first (HX25, core's
+     * SubtitlePickKeys): this post, then the video itself (a film's title and year, a show's episode),
+     * so a re-post or another copy finds the pick. The page keeps the picks; the rule is core's.
+     */
+    async subtitlePickKeys(_: Ctx, chatId: number, messageId: number, title: string, fileName: string): Promise<string[]> {
+        const r = await rules()
+        return r.subtitlePickKeys({
+            id: `${chatId}:${messageId}`,
+            chatId,
+            messageId,
+            title: String(title).slice(0, 500),
+            fileName: String(fileName).slice(0, 500),
+            caption: '',
+            mimeType: 'video/mp4',
+            size: 0,
+            duration: 0,
+            width: 0,
+            height: 0,
+            date: 0,
+            topicId: 0,
+            albumId: null,
+            albumPhoto: false,
+            canBeSaved: true,
+            round: false,
+        })
+    },
+
+    /** A listed file that is no longer there: the next lookup of this video asks again. */
+    async chatSubtitlesForget(_: Ctx, chatId: number, messageId: number): Promise<void> {
+        forgetChatSubtitles(chatId, messageId)
+    },
+
     async resumeStart(_: Ctx, savedMs: number, rewindMs: number | null): Promise<number> {
         const r = await rules()
         return r.resumeStart(savedMs, r.rewindSetting(rewindMs))
@@ -380,6 +657,11 @@ export const api = {
     async resumeKept(_: Ctx, savedMs: number | null, positionMs: number, rewindMs: number | null): Promise<number> {
         const r = await rules()
         return r.resumeKept(savedMs, positionMs, r.rewindSetting(rewindMs))
+    },
+
+    /** Retry on the banner: the connections to Telegram are opened again, as when the browser says it is back online. */
+    async reconnect(_: Ctx): Promise<void> {
+        base.mt.network.notifyNetworkChanged(true)
     },
 
     /** Whether this worker knows where a file is (a page reloaded on a list item's state may outlive it). */
@@ -402,7 +684,13 @@ export const api = {
             try {
                 const res = await tg.call(
                     { _: 'upload.getFile', location: f.location, offset, limit },
-                    { dcId: f.dcId, kind: 'download', abortSignal: ctx.signal, floodSleepThreshold: 30 },
+                    // A timeout, because mtcute's own is Infinity: a connection to a data centre that went quiet
+                    // (idle for a while, a link that dropped without saying so) answers nothing and nothing
+                    // fails, so the read hung for good ('This video hasn't started', Reload the same) until
+                    // the page was closed. Timed out, the reader's own retries ask again over a fresh send.
+                    // floodSleepThreshold 0: mtcute never sleeps through a flood wait of any length here. The error
+                    // reaches the reader, which waits it out while the other reads go on, and the page says how long.
+                    { dcId: f.dcId, kind: 'download', abortSignal: ctx.signal, floodSleepThreshold: 0, timeout: CHUNK_TIMEOUT_MS },
                 )
                 if (res._ !== 'upload.file') throw new Error('Telegram sent a CDN redirect, which browsers cannot follow.')
                 const want = Math.min(limit, f.size - offset)

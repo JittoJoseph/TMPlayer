@@ -46,6 +46,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -102,13 +103,13 @@ internal fun TvTopBar(
     // picture's.
     var wasOpen by remember { mutableStateOf(false) }
     LaunchedEffect(state.profileOpen) {
-        if (wasOpen && !state.profileOpen) runCatching { bar.picture.requestFocus() }
+        if (wasOpen && !state.profileOpen) { val _ = runCatching { bar.picture.requestFocus() } }
         wasOpen = state.profileOpen
     }
     // The search across chats is the bar's Search: closing it lands back there.
     var paletteWasOpen by remember { mutableStateOf(false) }
     LaunchedEffect(state.paletteOpen) {
-        if (paletteWasOpen && !state.paletteOpen && state.nowPlaying == null) runCatching { bar.search.requestFocus() }
+        if (paletteWasOpen && !state.paletteOpen && !state.playerUp) { val _ = runCatching { bar.search.requestFocus() } }
         paletteWasOpen = state.paletteOpen
     }
     // Nothing is behind the bar but the page: Home's carousel picture runs up under it, and only
@@ -120,6 +121,19 @@ internal fun TvTopBar(
         Motion.standard(Motion.Fast),
         label = "tvBarGround",
     )
+    // Back from Choose chats lands on the button that opened it, not on the page behind. Opened
+    // from Settings' row it is left alone: Settings has the remote back.
+    var chooseChatsWasOpen by remember { mutableStateOf(false) }
+    val chooseChatsOpen = com.tmplayer.ui.browse.AddChatsState.open
+    LaunchedEffect(chooseChatsOpen) {
+        if (chooseChatsWasOpen && !chooseChatsOpen && bar.chooseChatsPressed) {
+            bar.chooseChatsPressed = false
+            // A frame for the page behind to settle first, then the button takes the remote.
+            androidx.compose.runtime.withFrameNanos { }
+            val _ = runCatching { bar.chooseChats.requestFocus() }
+        }
+        chooseChatsWasOpen = chooseChatsOpen
+    }
     Box(
         modifier
             .fillMaxWidth()
@@ -138,7 +152,7 @@ internal fun TvTopBar(
                 .focusProperties {
                     onEnter = {
                         if (requestedFocusDirection != FocusDirection.Enter) {
-                            runCatching { bar.requesterFor(navPlaceOf(state)).requestFocus() }
+                            val _ = runCatching { bar.requesterFor(navPlaceOf(state)).requestFocus() }
                         }
                     }
                 }
@@ -157,12 +171,11 @@ internal fun TvTopBar(
                 account = account,
                 chosen = current == null && !state.paletteOpen,
                 open = state.profileOpen,
-                badge = when {
-                    update != null -> Tone.caution
-                    inFlight > 0 -> Tone.accent
-                    else -> null
-                },
-                label = s.navProfile,
+                badge = if (update != null) Tone.caution else null,
+                // "<name>, @<username>", as the Android TV bar says it; "Account" while none is known.
+                label = account?.name?.takeIf { it.isNotBlank() }?.let { name ->
+                    account.username.takeIf { it.isNotBlank() }?.let { "$name, @$it" } ?: name
+                } ?: s.navAccount,
                 onClick = { state.profileOpen = !state.profileOpen },
                 modifier = Modifier
                     .focusRequester(bar.picture)
@@ -183,6 +196,23 @@ internal fun TvTopBar(
                 TvTab(s.navChats, TmIcons.Chats, current == NavPlace.Chats, Modifier.focusRequester(bar.chats)) {
                     val open = state.chatSection
                     state.showChats(if (open.onChatsPage) open else BrowseSection.of(BrowseTab.Chats))
+                }
+                // Downloads, with the number running (R2): a place of its own, after Chats.
+                TvTab(s.navDownloads, TmIcons.Download, current == NavPlace.Downloads, Modifier.focusRequester(bar.downloads), badge = inFlight) {
+                    state.toggleDownloads()
+                }
+                // Add or remove chats: an action rather than a place, so an icon named under the
+                // remote's focus, a Right from Chats away. Only on Chats (and in Settings), not on
+                // Home; not while the setup or the gate is up.
+                if (state.chooseChatsAllowed && current == NavPlace.Chats) {
+                    com.tmplayer.ui.components.ChooseChatsButton(
+                        focus = bar.chooseChats,
+                        size = TV_CLUSTER_ITEM,
+                        shortcut = CHOOSE_CHATS_SHORTCUT,
+                        onClick = {
+                            bar.chooseChatsPressed = state.chooseChats()
+                        },
+                    )
                 }
             }
             Spacer(Modifier.width(18.dp))
@@ -205,7 +235,7 @@ internal fun TvTopBar(
 
 /** One of the bar's places: its icon and name in a pill, the icon filled while its page is shown. */
 @Composable
-private fun TvTab(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun TvTab(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier = Modifier, badge: Int = 0, onClick: () -> Unit) {
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusVisibleAsState()
     val pressed by interactions.collectIsPressedAsState()
@@ -243,7 +273,8 @@ private fun TvTab(label: String, icon: ImageVector, selected: Boolean, modifier:
                 .focusRing(focused, CircleShape)
                 .clickable(interactionSource = interactions, indication = null, role = Role.Tab, onClick = onClick)
                 .semantics {
-                    contentDescription = label
+                    // "Downloads, 2": the count is read with the name.
+                    contentDescription = if (badge > 0) "$label, $badge" else label
                     this.selected = selected
                 }
                 .padding(horizontal = 14.dp),
@@ -258,6 +289,19 @@ private fun TvTab(label: String, icon: ImageVector, selected: Boolean, modifier:
                 color = ink,
                 maxLines = 1,
             )
+            if (badge > 0) {
+                Text(
+                    if (badge > 99) "99+" else badge.toString(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Tone.onAccent,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Tone.accent)
+                        .padding(horizontal = 7.dp, vertical = 1.dp)
+                        .testTag(NAV_BADGE_TAG),
+                )
+            }
         }
     }
 }

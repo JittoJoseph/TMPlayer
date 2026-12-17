@@ -10,6 +10,7 @@ import { legacyCss } from './legacy-css'
 import { coreJs, notices } from './notices.config'
 import { createHandler } from './tmdb/handler.ts'
 import { PAGE_STRINGS } from './strings.config'
+import { LANGUAGES } from './src/ui/language'
 
 // The app's own api_id and hash: from the environment in CI, else from the repo's local.properties
 // (the same secrets the Gradle builds read). Never a sample one.
@@ -27,6 +28,22 @@ function secret(name: string): string {
 }
 
 const CATALOG = new URL('../core/src/commonMain/resources/i18n/en.json', import.meta.url)
+const catalogOf = (tag: string) => new URL(`../core/src/commonMain/resources/i18n/${tag}.json`, import.meta.url)
+
+/** The PAGE_STRINGS sections and lines of one catalog; [missing] hears each entry it lacks. */
+function pick(all: Record<string, unknown>, missing: (entry: string) => void): Record<string, Record<string, unknown>> {
+    const out: Record<string, Record<string, unknown>> = {}
+    for (const entry of PAGE_STRINGS) {
+        const [section, key] = entry.split('.')
+        const from = all[section]
+        if (typeof from !== 'object' || from === null || (key && (from as Record<string, unknown>)[key] === undefined)) {
+            missing(entry)
+            continue
+        }
+        out[section] = key ? { ...out[section], [key]: (from as Record<string, unknown>)[key] } : (from as Record<string, unknown>)
+    }
+    return out
+}
 
 function pageStrings(): Plugin {
     const id = 'virtual:strings'
@@ -36,15 +53,62 @@ function pageStrings(): Plugin {
         load(source) {
             if (source !== `\0${id}`) return null
             this.addWatchFile(CATALOG.pathname)
-            const all = JSON.parse(readFileSync(CATALOG, 'utf8'))
-            const out: Record<string, Record<string, unknown>> = {}
-            for (const entry of PAGE_STRINGS) {
-                const [section, key] = entry.split('.')
-                const from = all[section]
-                if (from === undefined || (key && from[key] === undefined)) this.error(`en.json has no ${entry}`)
-                out[section] = key ? { ...out[section], [key]: from[key] } : from
-            }
+            const out = pick(JSON.parse(readFileSync(CATALOG, 'utf8')), (entry) => this.error(`en.json has no ${entry}`))
             return `export default ${JSON.stringify(out)}`
+        },
+    }
+}
+
+/**
+ * The other 21 catalogs' page strings (WB12), each its own hashed `assets/strings-<tag>-<hash>.json`
+ * that src/i18n.ts fetches only for the language shown, after the first paint's code: the first
+ * load carries English alone. A line a catalog lacks is left out, and the page shows English for
+ * it. `virtual:catalogs` maps each tag to its file's address; `pnpm dev` serves them from memory.
+ */
+function pageCatalogs(): Plugin {
+    const id = 'virtual:catalogs'
+    let serving = false
+    const tags = LANGUAGES.map((l) => l.tag).filter((tag) => tag !== 'en')
+    const json = (tag: string): string => {
+        let all: Record<string, unknown> = {}
+        try {
+            const parsed = JSON.parse(readFileSync(catalogOf(tag), 'utf8'))
+            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) all = parsed
+        } catch (e) {
+            // The user's catalog, half written: that language shows in English until it is whole again.
+            console.warn(`[strings] ${tag}.json does not read (${String(e)}): the page shows English for it`)
+        }
+        return JSON.stringify(pick(all, () => {}))
+    }
+    const fileOf = (tag: string, text: string) => `assets/strings-${tag}-${createHash('sha256').update(text).digest('hex').slice(0, 8)}.json`
+    return {
+        name: 'tmplayer-page-catalogs',
+        configResolved: (config) => void (serving = config.command === 'serve'),
+        resolveId: (source) => (source === id ? `\0${id}` : null),
+        load(source) {
+            if (source !== `\0${id}`) return null
+            const urls: Record<string, string> = {}
+            for (const tag of tags) {
+                this.addWatchFile(catalogOf(tag).pathname)
+                if (serving) {
+                    urls[tag] = `__strings/${tag}.json`
+                    continue
+                }
+                const text = json(tag)
+                const fileName = fileOf(tag, text)
+                this.emitFile({ type: 'asset', fileName, source: text })
+                urls[tag] = fileName
+            }
+            return `const base = import.meta.env.BASE_URL\nexport default {${tags.map((tag) => `${JSON.stringify(tag)}: base + ${JSON.stringify(urls[tag])}`).join(', ')}}`
+        },
+        configureServer(server) {
+            server.middlewares.use((req, res, next) => {
+                const m = /\/__strings\/([\w-]+)\.json(?:\?|$)/.exec(req.url ?? '')
+                if (!m || !tags.includes(m[1])) return next()
+                res.setHeader('Content-Type', 'application/json')
+                res.setHeader('Cache-Control', 'no-store')
+                res.end(json(m[1]))
+            })
         },
     }
 }
@@ -60,6 +124,53 @@ function tooOldStrings(): Plugin {
                 .replace('%TOO_OLD_TITLE%', escape(web.too_old_title))
                 .replace('%TOO_OLD_BODY%', escape(web.too_old_body))
                 .replace('%APP_GET%', escape(web.app_get))
+                .replace("'%RTL_TAGS%'", JSON.stringify(LANGUAGES.filter((l) => l.rtl).map((l) => l.tag)))
+                .replace("'%LANGUAGE_TAGS%'", JSON.stringify(LANGUAGES.map((l) => l.tag)))
+        },
+    }
+}
+
+/**
+ * `import { A, B as C } from '@hugeicons/core-free-icons'` becomes one import per icon from the
+ * package's own subpaths. The package's index re-exports all 6,000 icons: the dev server turned it
+ * into one 21 MB module for every cold page and Node aborted on it in the middle of an end to end
+ * run (V8 "Lazy deopt after a fast API call", 2026-11-27). The build tree-shakes either way.
+ */
+function hugeiconsPerIcon(): Plugin {
+    const from = /import\s*\{([^}]*)\}\s*from\s*(['"])@hugeicons\/core-free-icons\2/g
+    const dir = fileURLToPath(new URL('./node_modules/@hugeicons/core-free-icons/dist/esm/', import.meta.url))
+    // An icon has several names (Cancel01Icon, CancelIcon, Cancel ...): the index says which file holds each.
+    let files: Map<string, string> | null = null
+    const fileOf = (name: string): string | undefined => {
+        if (!files) {
+            files = new Map()
+            const index = readFileSync(`${dir}index.js`, 'utf8')
+            for (const m of index.matchAll(/export \{([^}]*)\} from '\.\/([^']+)'/g)) {
+                for (const e of m[1].split(',')) {
+                    const alias = e.trim().split(/\s+as\s+/)[1]
+                    if (alias) files.set(alias, m[2])
+                }
+            }
+        }
+        return files.get(name)
+    }
+    return {
+        name: 'tmplayer-hugeicons-per-icon',
+        enforce: 'pre',
+        transform(code, id) {
+            if (id.includes('/node_modules/') || !/\.(tsx?|jsx?)(\?|$)/.test(id) || !code.includes('@hugeicons/core-free-icons')) return null
+            const out = code.replace(from, (whole, names: string) => {
+                const parts = names.split(',').map((n) => n.trim()).filter(Boolean)
+                if (parts.some((n) => n.startsWith('type '))) return whole
+                const lines = parts.map((n) => {
+                    const [name, alias] = n.split(/\s+as\s+/)
+                    const file = fileOf(name)
+                    return file ? `import ${alias ?? name} from '${dir}${file}'` : null
+                })
+                // A name the index does not list stays as it was, so the build says so.
+                return lines.some((l) => l === null) ? whole : lines.join('\n')
+            })
+            return out === code ? null : { code: out, map: null }
         },
     }
 }
@@ -116,9 +227,10 @@ function needsApiId(): Plugin {
  * Built files the service worker leaves for later, fetched (and then kept) only for the videos that
  * need them: the sound decoders, movi-player (player-*, about 10 MB), hevc.js (hevc-*) and the
  * subtitle fonts but Malayalam's (subfont-*, for a script the system has no font for), which MSone's
- * subtitles need offline.
+ * subtitles need offline. And the 21 languages' page strings (strings-*): only the one shown is
+ * fetched, and kept from then on.
  */
-const NOT_IN_SHELL = /^mediabunny-(ac3|aac-encoder|dts)-|^player-|^hevc-|^subfont-(?!ml-)|\.map$/
+const NOT_IN_SHELL = /^mediabunny-(ac3|aac-encoder|dts)-|^player-|^hevc-|^subfont-(?!ml-)|^strings-|\.map$/
 
 /**
  * Writes the built file list and a version made from it into dist/sw.js, which keeps them for
@@ -243,6 +355,37 @@ function tvLegacy(inWorker = false): Plugin {
  * `TV_BASE=/` builds it for the root, as served from this computer for the LAN wrappers (tv/README.md).
  */
 const TV_BASE = process.env.TV_BASE || '/tv/'
+
+/**
+ * The build the page says it is (WP-104): the first 7 of the commit CI built (`GITHUB_SHA`), else
+ * the checkout's own, else `dev`, and the UTC day it was built. The web deploys from main with no
+ * release number, so "web" plus these two is its version line.
+ */
+function appBuild(): string {
+    const fromCi = (process.env.GITHUB_SHA ?? '').trim().slice(0, 7)
+    if (/^[0-9a-f]{7}$/.test(fromCi)) return fromCi
+    try {
+        const sha = execFileSync('git', ['rev-parse', '--short=7', 'HEAD'], { cwd: dirname(fileURLToPath(import.meta.url)), stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim()
+        if (/^[0-9a-f]{7}$/.test(sha)) return sha
+    } catch {}
+    return 'dev'
+}
+/**
+ * The release number the compact version row shows ("v1.28.7"): TM_VERSION when the build is given
+ * one, a tag build's own name, else the newest `v*` tag of the checkout; '' when none is known and
+ * the row says "web". Only digits are kept, so a branch name or a tag's suffix never reaches the page.
+ */
+function appRelease(): string {
+    const pick = (raw: string) => /^v?(\d{1,4}\.\d{1,4}(?:\.\d{1,4})?)(?![\d.])/.exec(raw.trim())?.[1] ?? ''
+    const given = pick(process.env.TM_VERSION ?? '') || pick(process.env.GITHUB_REF_TYPE === 'tag' ? (process.env.GITHUB_REF_NAME ?? '') : '')
+    if (given) return given
+    try {
+        const tag = execFileSync('git', ['describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*'], { cwd: dirname(fileURLToPath(import.meta.url)), stdio: ['ignore', 'pipe', 'ignore'] }).toString()
+        return pick(tag)
+    } catch {
+        return ''
+    }
+}
 let tvBuild = false
 const licences = notices(() => (tvBuild ? [coreJs()] : []))
 
@@ -251,11 +394,15 @@ export default defineConfig(({ mode }) => {
     tvBuild = tv
     return {
         base: tv ? TV_BASE : '/',
-        plugins: [solid(), pageStrings(), tooOldStrings(), needsApiId(), tmdbProxy(), ...licences.page, tv ? tvLegacy() : offlineShell()],
+        plugins: [hugeiconsPerIcon(), solid(), pageStrings(), pageCatalogs(), tooOldStrings(), needsApiId(), tmdbProxy(), ...licences.page, tv ? tvLegacy() : offlineShell()],
         define: {
             __TG_API_ID__: JSON.stringify(Number(secret('TG_API_ID')) || 0),
             __TG_API_HASH__: JSON.stringify(secret('TG_API_HASH')),
             __MSONE_GATEWAY_KEY__: JSON.stringify(secret('MSONE_GATEWAY_KEY')),
+            __LOG_UPLOAD_URL__: JSON.stringify(secret('LOG_UPLOAD_URL')),
+            __APP_BUILD__: JSON.stringify(appBuild()),
+            __APP_BUILT__: JSON.stringify(new Date().toISOString().slice(0, 10)),
+            __APP_RELEASE__: JSON.stringify(appRelease()),
         },
         css: tv ? { postcss: { plugins: [legacyCss()] } } : {},
         worker: { format: tv ? 'iife' : 'es', plugins: () => (tv ? [tvLegacy(true), ...licences.worker()] : licences.worker()) },

@@ -32,6 +32,9 @@ import com.tmplayer.data.batched
 import com.tmplayer.data.VideoChanges
 import com.tmplayer.data.VideoBatch
 import com.tmplayer.data.TdSession
+import com.tmplayer.data.ChatSync
+import com.tmplayer.data.WorkStatus
+import com.tmplayer.data.WorkStatusWords
 import com.tmplayer.ui.components.StateAction
 import com.tmplayer.ui.components.UiState
 import com.tmplayer.ui.icons.TmIcons
@@ -52,25 +55,40 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 
-/** The chat list plus who is signed in; both are needed before the browser can draw. */
+/**
+ * The chat list plus who is signed in; both are needed before the browser can draw.
+ *
+ * @param chats the chats the viewer added (or every chat under "All chats"), after the kids lock:
+ *   what Chats lists.
+ * @param withStarred [chats] and the starred chats the viewer did not add, in the same order, after
+ *   the kids lock (HX86): a star is the viewer's own act, so Favourites and Home's starred rows
+ *   show it whether or not the chat is ticked. Chats never lists the extras.
+ */
 data class BrowseData(
     val chats: List<ChatSummary>,
     val account: Account? = null,
-    /** True while the folders' members are still being read: a folder page is not empty yet, only unknown. */
-    val foldersPending: Boolean = false,
-    /** The folders whose members could not be read (HX32): their pages say so, with Try again, never "nothing in this folder". */
-    val foldersFailed: Set<Int> = emptySet(),
+    val withStarred: List<ChatSummary> = chats,
 ) {
+    /** The chats [section] draws from: Favourites also takes the starred chats the viewer did not add. */
+    fun chatsFor(section: BrowseSection): List<ChatSummary> =
+        if (section == BrowseSection.of(BrowseTab.Favorites)) withStarred else chats
+}
+
+/** Whether a folder's members are known: an empty folder may only say "nothing here" when [Loaded]. */
+enum class FolderRead { Loading, NotLoaded, Loaded }
+
+/**
+ * How reading the folders' members went (HX29): [pending] while they are on their way, [failed]
+ * the folders that could not be read (HX32), which are not empty folders.
+ */
+data class FolderStatus(val pending: Boolean = false, val failed: Set<Int> = emptySet()) {
     /** How reading [folderId]'s members went. */
-    fun folderRead(folderId: Int): FolderRead = when {
-        folderId in foldersFailed -> FolderRead.NotLoaded
-        foldersPending -> FolderRead.Loading
+    fun read(folderId: Int): FolderRead = when {
+        folderId in failed -> FolderRead.NotLoaded
+        pending -> FolderRead.Loading
         else -> FolderRead.Loaded
     }
 }
-
-/** Whether a folder's members are known: an empty folder page may only say "nothing here" when [Loaded]. */
-enum class FolderRead { Loading, NotLoaded, Loaded }
 
 /**
  * @param settings where the cold-start snapshot lives. Null in the contexts that have no
@@ -87,6 +105,16 @@ class ChatListViewModel(
 
     private val _state = MutableStateFlow<UiState<BrowseData>>(UiState.Loading(LOADING_CHATS))
     val state: StateFlow<UiState<BrowseData>> = _state.asStateFlow()
+
+    // Above the init block, which paints the remembered list through publish() before the
+    // properties declared under it exist (the desktop's immediate main dispatcher crashed on that once).
+    private val _folderStatus = MutableStateFlow(FolderStatus())
+
+    /** When the folders' members are read (HX29); declared here for the same reason. */
+    private val folderReads = FolderReads()
+
+    /** How reading the folders' members is going, for the picker's folder filters (HX29). */
+    val folderStatus: StateFlow<FolderStatus> = _folderStatus.asStateFlow()
 
     /**
      * True once the store has said there is no list from an earlier launch, which makes this the
@@ -108,7 +136,22 @@ class ChatListViewModel(
         viewModelScope.launch {
             ChatGate.browsing.collect { publish() }
         }
+        // The stars, because a starred chat the viewer did not add still belongs on Favourites
+        // (HX86): a star added or taken off changes who is in [BrowseData.withStarred].
+        val store = settings ?: return
+        viewModelScope.launch {
+            val _ = runCatching {
+                store.favorites.collect { stars ->
+                    if (stars == starred) return@collect
+                    starred = stars
+                    publish()
+                }
+            }
+        }
     }
+
+    /** The starred chats, as the store holds them: [publish] lets the ones the viewer did not add through to Favourites. */
+    private var starred: Set<Long> = emptySet()
 
     /**
      * Draws yesterday's list now, so the screen is not empty while TDLib opens its database.
@@ -339,10 +382,28 @@ class ChatListViewModel(
 
     private var loadJob: Job? = null
 
+    /** Quiet tries for a load that failed for a reason that passes ([QuietRetry]). */
+    private val quiet = QuietRetry(viewModelScope)
+
     private val _refreshing = MutableStateFlow(false)
 
     /** Whether a load is running, so a refresh button can keep turning until the list is in. */
     val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
+
+    private val _listStatus = MutableStateFlow<WorkStatus>(WorkStatus.Idle)
+
+    /**
+     * What the chat list's sync is doing while chats are on screen, for the status line (WP-93,
+     * LS-01): Syncing while [load] runs with a list held ([ChatListStatus.SYNC_BOX_MS] at most),
+     * then Updated when the viewer asked ([refreshUnlessRateLimited]) or Idle; Failed with the time
+     * of the list kept when the sync failed, until the next success; RateLimited for a flood wait;
+     * Partial when the archive or some chats did not load; Offline when no line came in time (the
+     * offline banner says it). Idle while nothing is held: the page's own skeleton and error speak.
+     */
+    val listStatus: StateFlow<WorkStatus> = _listStatus.asStateFlow()
+
+    /** The refresh running now was pressed for: only that one ends in "Up to date". */
+    private var asked = false
 
     /**
      * The header's own channel to the drawer, because [publish] cannot carry it until the chat
@@ -479,8 +540,12 @@ class ChatListViewModel(
      */
     fun refreshUnlessRateLimited(): Int {
         val waiting = Td.floodWaitRemainingSeconds()
-        if (waiting > 0) return waiting
-        load()
+        if (waiting > 0) {
+            // Said on the line too, with its countdown, while the toast says it once (WP-93).
+            if (chats != null) WorkStatus.rateLimited(waiting, System.currentTimeMillis())?.let { _listStatus.value = it }
+            return waiting
+        }
+        load(pressed = true)
         return 0
     }
 
@@ -497,10 +562,34 @@ class ChatListViewModel(
     private var membership: com.tmplayer.data.FolderMembership? = null
     private var foldersJob: Job? = null
 
-    /** True when the folders could not be read at all (no connection, a failed read): their pages offer Try again. */
+    /** True when the folders could not be read at all (no connection, a failed read): the picker offers Try again. */
     private var foldersGaveUp = false
 
-    /** Reads the folders' members again, from a folder page's Try again (HX32). */
+    /**
+     * True once the picker has asked for the folders (HX29). Their members are read for the picker
+     * and a chosen folder chip alone: on a database TDLib has not filled yet that asks Telegram for
+     * every chat of the account, so nothing reads them ahead of it, and a list read later keeps them
+     * current only once they have been asked for.
+     */
+    private fun folderIds(): List<Int> = Td.folders.value.map { it.id }
+
+    /**
+     * The picker is open, or the Chats page shows a folder chip ([by]): reads the folders' members
+     * unless they are already read, and again when a folder has appeared since (an unread folder
+     * is loading, never an empty one).
+     */
+    fun wantFolders(by: FolderReader = FolderReader.Picker) {
+        folderReads.want(by)
+        if (folderReads.readOnWant(folderIds())) retryFolders() else publish()
+    }
+
+    /** [by] left: once no screen wants them, loads stop reading the folders and a read in flight is cancelled. */
+    fun unwantFolders(by: FolderReader = FolderReader.Picker) {
+        folderReads.unwant(by)
+        if (!folderReads.wanted) foldersJob?.cancel()
+    }
+
+    /** Reads the folders' members again, from the picker's Try again (HX32). */
     fun retryFolders() {
         if (foldersJob?.isActive == true) return
         foldersGaveUp = false
@@ -527,6 +616,7 @@ class ChatListViewModel(
     }
 
     private suspend fun readFolders(repository: ChatRepository, session: com.tmplayer.data.TdSession) {
+        val asked = folderIds()
         val found = try {
             repository.folderMembership()
         } catch (cancelled: CancellationException) {
@@ -543,10 +633,15 @@ class ChatListViewModel(
         }
         foldersGaveUp = false
         membership = found
-        val current = chats ?: return
-        val next = com.tmplayer.data.ChatListLoad.withFolders(current, found)
-        if (next != current) chats = next
+        folderReads.markRead(asked)
+        val current = chats
+        if (current != null) {
+            val next = com.tmplayer.data.ChatListLoad.withFolders(current, found)
+            if (next != current) chats = next
+        }
         publish()
+        // A folder appeared while this read ran: it is read too, as long as the picker is open.
+        if (folderReads.readOnWant(folderIds())) readFolders(repository, session)
     }
 
     /**
@@ -563,13 +658,41 @@ class ChatListViewModel(
         val store = settings ?: return
         // On the background scope rather than this one: it outlives the screen on purpose, since
         // the whole value of the write is to the launch after this one.
-        Background.scope.launch { runCatching { store.saveChatSnapshot(chats) } }
+        // As the profile whose chats these are (HX88): a snapshot never lands in the next profile.
+        Background.scope.launch(com.tmplayer.data.AccountOwner(com.tmplayer.data.Accounts.stamp)) { val _ = runCatching { store.saveChatSnapshot(chats) } }
     }
 
-    fun load() {
+    private var syncBox: Job? = null
+
+    /** [listStatus] says Syncing, once a list is held, for [ChatListStatus.SYNC_BOX_MS] at most. */
+    private fun syncingNow() {
+        if (chats == null || _listStatus.value is WorkStatus.Syncing) return
+        _listStatus.value = WorkStatus.Syncing()
+        syncBox?.cancel()
+        syncBox = viewModelScope.launch {
+            kotlinx.coroutines.delay(ChatListStatus.SYNC_BOX_MS)
+            if (_listStatus.value is WorkStatus.Syncing) _listStatus.value = WorkStatus.Idle
+        }
+    }
+
+    /** [listStatus] after the sync ended, the time box with it. */
+    private fun syncEnded(status: WorkStatus) {
+        syncBox?.cancel()
+        syncBox = null
+        _listStatus.value = status
+        asked = false
+    }
+
+    /** When the list on screen was last whole from Telegram, for "Showing what was here at"; null when not this run. */
+    private fun keptAt(): Long? = syncedAt.takeIf { it > 0 }
+
+    /** Reads the list again; [pressed] when the viewer asked for it, so its end says "Up to date". */
+    fun load(pressed: Boolean = false) {
         loadJob?.cancel()
         if (chats == null) _state.value = loading()
         _refreshing.value = true
+        asked = pressed
+        syncingNow()
         val job = viewModelScope.launch {
             val session = Td.awaitAuthorizedSession()
             val repository = ChatRepository(session.client)
@@ -605,6 +728,8 @@ class ChatListViewModel(
                 }
                 if (!session.isCurrent()) return@launch
                 if (chats != null) publish()
+                // The list from the disk is up: what follows is Telegram catching up behind it.
+                syncingNow()
 
                 // The local database is the first answer. Telegram is then synchronized when its
                 // socket is ready, without holding the saved library behind a connection wait.
@@ -613,8 +738,15 @@ class ChatListViewModel(
                 val connected = Td.awaitConnectedSessionOrNull()
                 if (connected == null) {
                     if (session.isCurrent() && chats == null) {
-                        _state.value = UiState.Error(Failures.OFFLINE)
+                        // Nothing cached and no line yet: the skeleton stays under a quiet "Connecting"
+                        // and the load runs again when the line is up, with no error to dismiss.
+                        _listStatus.value = quiet.status()
+                        quiet.awaitLine()
+                        load(pressed = asked)
+                        return@launch
                     }
+                    // No line in time: the offline banner says so, and the list stays.
+                    syncEnded(if (chats != null) WorkStatus.Offline(keptAt()) else WorkStatus.Idle)
                     giveUpOnFolders()
                     return@launch
                 }
@@ -623,7 +755,7 @@ class ChatListViewModel(
                 // cold-start snapshot, whose photo id is a placeholder. Written down afterwards
                 // for the next launch; content-equal writes are skipped in the store.
                 account = runCatching { Td.me(session) }.getOrNull() ?: account
-                account?.let { fresh ->
+                val _ = account?.let { fresh ->
                     settings?.let { store -> runCatching { store.saveAccountSnapshot(fresh) } }
                 }
                 // Handed what the local read already produced, so the sync fetches only chats it
@@ -636,6 +768,10 @@ class ChatListViewModel(
                 if (sync.complete || sync.chats.isNotEmpty()) chats = foldered(sync.chats)
                 if (sync.complete) syncedAt = System.currentTimeMillis()
                 if (session.isCurrent()) publish()
+                // Never silent while chats are on screen (LS-01): a failure says what is kept.
+                if (session.isCurrent()) {
+                    syncEnded(ChatListStatus.afterSync(sync, held = chats != null, keptAt = keptAt(), asked = asked, now = System.currentTimeMillis()))
+                }
                 // The retired hidden chats are folded into the added chats (AddedChats.foldHiddenChats).
                 // Under "every chat" the fold keeps every chat but the hidden ones, so it is handed
                 // the list only once it is whole; a pick folds without it.
@@ -651,14 +787,26 @@ class ChatListViewModel(
                     failure = L.chatsSomeNotLoaded.takeIf { sync.partial },
                     partial = sync.partial,
                 )
-                if (session.isCurrent()) fillFolders(repository, session)
+                if (session.isCurrent() && folderReads.readAfterLoad(folderIds())) fillFolders(repository, session)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
+                // A failure that passes by itself ("Request aborted", a timeout) is tried again
+                // quietly: the cached list or the skeleton stays and the status line says so.
+                if (session.isCurrent() && quiet.again(error) { _listStatus.value = it }) {
+                    load(pressed = asked)
+                    return@launch
+                }
                 if (session.isCurrent() && chats == null) {
                     _state.value = UiState.Error(Failures.humanise(error))
                 }
-                _paging.value = _paging.value.copy(loading = false)
+                // With chats on screen the failure is said (LS-01): on the status line, and in the
+                // list's foot with Try again, which reads the whole list again.
+                val now = System.currentTimeMillis()
+                val status = if (session.isCurrent()) ChatListStatus.afterError(error, held = chats != null, keptAt = keptAt(), now = now) else WorkStatus.Idle
+                syncEnded(status)
+                val foot = ChatListStatus.footWords(status, error, now)
+                _paging.value = if (foot != null) _paging.value.copy(loading = false, failure = foot, partial = true) else _paging.value.copy(loading = false)
                 giveUpOnFolders()
             }
         }
@@ -681,20 +829,23 @@ class ChatListViewModel(
         foldersJob?.cancel()
         membership = null
         foldersGaveUp = false
+        folderReads.reset()
+        _folderStatus.value = FolderStatus()
         pendingNewChats.clear()
         account = null
         chats = null
         syncedAt = 0L
         limit = ChatRepository.CHAT_LIMIT
+        syncEnded(WorkStatus.Idle)
         _paging.value = ChatPaging()
         _state.value = loading()
         // The cold-start snapshots go with it: they exist so the next launch opens on the last
         // sync, and after a sign-out "the last sync" is somebody else's name, face and chats.
         settings?.let { store ->
-            Background.scope.launch { runCatching { store.clearColdStartSnapshots() } }
+            Background.scope.launch { val _ = runCatching { store.clearColdStartSnapshots() } }
         }
         // And Home's copy of its rows, for the same reason.
-        Background.scope.launch { runCatching { com.tmplayer.data.HomeCache.clear() } }
+        Background.scope.launch { val _ = runCatching { com.tmplayer.data.HomeCache.clear() } }
     }
 
     private companion object {
@@ -721,14 +872,15 @@ class ChatListViewModel(
         val LOADING_CHATS: String get() = L.browseLoadingChats
     }
 
-    /** Whether the folders' members are still on their way: a folder's page may not call itself empty yet. */
-    private fun foldersPending(): Boolean = membership == null && !foldersGaveUp && Td.folders.value.isNotEmpty()
+    /** Whether the folders' members are still on their way: a folder may not call itself empty yet. */
+    private fun foldersPending(): Boolean = !foldersGaveUp && folderReads.unread(folderIds())
 
     /** The folders that could not be read: the failed ones of the last read, or all of them when it never happened. */
     private fun foldersFailed(): Set<Int> = membership?.failed
         ?: if (foldersGaveUp) Td.folders.value.mapTo(HashSet()) { it.id } else emptySet()
 
     private fun publish() {
+        _folderStatus.value = FolderStatus(foldersPending(), foldersFailed())
         val everything = chats ?: return
         // Kept whole, before the kids lock and the added chats, which are applied below on each
         // read. The picker reads this list, so it must stay whole: a chat
@@ -737,8 +889,9 @@ class ChatListViewModel(
         _everything.value = everything
         val allowed = ChatGate.browsing.value
         val loaded = KidsLock.chats(everything, allowed)
+        val withStarred = mergeStarred(everything, loaded, starred, ChatGate.allowed.value)
         _state.value = when {
-            loaded.isNotEmpty() -> UiState.Content(BrowseData(loaded, account, foldersPending(), foldersFailed()))
+            loaded.isNotEmpty() || withStarred.isNotEmpty() -> UiState.Content(BrowseData(loaded, account, withStarred))
             // Nothing added yet (HX27), which is a choice to make rather than a fault: a first run
             // that skipped the picker, or every added chat since left. Asked before the kids lock,
             // since a locked app with nothing added should still say what to do about it.
@@ -751,6 +904,19 @@ class ChatListViewModel(
             else -> UiState.Empty(L.browseNoChats, StateAction.Refresh, icon = TmIcons.ChatsMany)
         }
     }
+}
+
+/**
+ * [loaded] and the starred chats of [everything] the viewer did not add, in [everything]'s order, the
+ * kids lock ([kids]) still applied (HX86). [loaded] itself when no star reaches past it, so the
+ * common case allocates nothing and compares equal.
+ */
+fun mergeStarred(everything: List<ChatSummary>, loaded: List<ChatSummary>, stars: Set<Long>, kids: Set<Long>?): List<ChatSummary> {
+    if (stars.isEmpty()) return loaded
+    val have = loaded.mapTo(HashSet()) { it.id }
+    if (stars.none { it !in have }) return loaded
+    val merged = everything.filter { (it.id in have || it.id in stars) && KidsLock.allows(kids, it.id) }
+    return if (merged.size == loaded.size) loaded else merged
 }
 
 /**
@@ -768,6 +934,48 @@ data class ChatPaging(
     /** The list is short of the account for a reason other than its length (HX32): Try again reads it all again. */
     val partial: Boolean = false,
 )
+
+/**
+ * How a chat list sync ends on the status line ([ChatListViewModel.listStatus], WP-93), as plain
+ * functions so the tests need no TDLib. Nothing is said while no list is held ([held] false): the
+ * page's skeleton and its error page are the first load's.
+ */
+object ChatListStatus {
+
+    /** The longest the list says Syncing; a deep archive walk past it goes on quietly. */
+    const val SYNC_BOX_MS = 60_000L
+
+    /**
+     * The main list failing is Failed with the list kept from [keptAt] (or Telegram's wait, past
+     * [WorkStatus.QUIET_WAIT_SECONDS]); the archive or some chats missing is Partial; a whole list
+     * is Updated when the viewer [asked] for it, and Idle when it came by itself.
+     */
+    fun afterSync(sync: ChatSync, held: Boolean, keptAt: Long?, asked: Boolean, now: Long): WorkStatus = when {
+        !held -> WorkStatus.Idle
+        sync.failure != null -> WorkStatus.ofFailure(sync.failure, now, keptAt)
+        sync.partial -> WorkStatus.Partial(
+            okCount = sync.chats.size,
+            failedCount = sync.dropped.coerceAtLeast(0),
+            what = L.chatsSomeNotLoaded,
+        )
+        asked -> WorkStatus.Updated(now)
+        else -> WorkStatus.Idle
+    }
+
+    /** A load that threw: said with the list kept, or nothing while no list is held. */
+    fun afterError(error: Throwable, held: Boolean, keptAt: Long?, now: Long): WorkStatus =
+        if (held) WorkStatus.ofFailure(error, now, keptAt) else WorkStatus.Idle
+
+    /**
+     * What the list's foot says for [status] beside its Try again, or null when the foot has
+     * nothing to add (offline: the banner says it; nothing failed).
+     */
+    fun footWords(status: WorkStatus, error: Throwable?, now: Long): String? = when (status) {
+        is WorkStatus.Failed -> WorkStatusWords.line(status, now)
+        is WorkStatus.RateLimited -> Failures.humanise(error)
+        else -> null
+    }
+}
 
 /**
  * Shown under the first chat list on a device, which is the slow one: every launch after it opens
@@ -809,6 +1017,23 @@ data class TopicBar(val topics: List<ForumTopicSummary>, val selected: Int = 0) 
     fun nameOf(id: Int): String? = if (id == 0) null else topics.firstOrNull { it.id == id }?.name
 }
 
+/** Where a chat grid's pages come from: Telegram's through the signed in session, or a test's own. */
+fun interface GridPages {
+    suspend fun page(cursors: MediaCursors, query: String, topicId: Int): MediaPage
+}
+
+/** The walk back through a chat that the size limits keep empty, and how it counts under the skeleton (WP-94, LS-10). */
+object GridWalk {
+    /** The skeleton's label becomes "Looked through N posts so far" from here. */
+    const val LABEL_AFTER_MS = 3_000L
+
+    /** And is changed at most this often, so a big chat does not redraw the skeleton page by page. */
+    const val LABEL_EVERY_MS = 2_000L
+
+    /** What one page read of the chat: every video, archive and self-destructing one, before the size limits. */
+    fun readIn(page: MediaPage): Int = page.items.size + page.archives.size + page.hiddenSelfDestructing
+}
+
 data class MediaListState(
     val items: List<MediaItem> = emptyList(),
     val sponsored: SponsoredBatch? = null,
@@ -822,6 +1047,13 @@ data class MediaListState(
     val archives: List<com.tmplayer.data.ArchiveFile> = emptyList(),
     /** The last page asked for failed: the foot says so with Try again ([MediaListViewModel.retryMore]). */
     val moreFailed: Boolean = false,
+    /**
+     * A search's word at the foot of what it found: only the newest part of the chat was read, or
+     * only what is on this device. Null for a listing, and for a search Telegram answered.
+     */
+    val searchNote: String? = null,
+    /** The search read the chat back only so far: Keep looking ([MediaListViewModel.searchDeeper]) goes on. */
+    val canSearchDeeper: Boolean = false,
 )
 
 /**
@@ -844,6 +1076,15 @@ class MediaListViewModel(
      * viewer was in rather than back on all of them. Null where nothing is remembered.
      */
     private val topicMemory: TopicMemory? = null,
+    /**
+     * What a search of this chat asks, for the chat and the topic shown: TDLib's
+     * `searchChatMessages` and `getChatHistory` unless a test passes its own.
+     */
+    private val searchSource: ((chatId: Long, topicId: Int) -> com.tmplayer.data.ChatSearchSource)? = null,
+    /** The videos the app has seen anywhere (Home, Continue watching), for a search's first answer. */
+    private val knownVideos: () -> List<MediaItem> = { com.tmplayer.online.KnownMedia.all() },
+    /** Where the pages of a listing come from: Telegram's through the signed in session unless a test passes its own. */
+    private val pages: GridPages? = null,
 ) : ViewModel(com.tmplayer.platform.JobFailures.viewModelScope("MediaList")) {
 
     /** Where [MediaListViewModel] keeps the topic picked in each group. */
@@ -862,6 +1103,9 @@ class MediaListViewModel(
 
     private var cursors = MediaCursors()
     private var pageJob: Job? = null
+
+    /** Quiet tries for the chat's first page and its searches ([QuietRetry]). */
+    private val quiet = QuietRetry(viewModelScope, line = if (pages != null) RetryLine.None else RetryLine.Telegram)
     private var availabilityJob: Job? = null
     private var sponsoredJob: Job? = null
     private var recordJob: Job? = null
@@ -894,43 +1138,20 @@ class MediaListViewModel(
     private val _sizeHidden = MutableStateFlow(0)
 
     /**
-     * How many videos the size limits have kept out of the pages read so far, the count behind
-     * [hiddenNotice] and the empty state. Always 0 during a search, which ignores the limits.
+     * How many videos the size floor ("Hide small clips") has kept out of the pages read so far:
+     * the hidden set this listing filtered itself, counted in one pass as each page is read, so
+     * it is exact once the chat has been read to its start ([MediaListState.endReached]) and a
+     * lower bound before. Always 0 during a search, which ignores the floor.
      */
     val sizeHidden: StateFlow<Int> = _sizeHidden.asStateFlow()
 
-    /** Set once [hiddenNotice] has had something to say for this opening of the chat. */
-    private var toldHidden = false
-
-    private val _hiddenNotice = MutableStateFlow(0)
-
-    /**
-     * How many videos the size limits hid, for a one-off message that says so and points to
-     * Settings, where the limits are changed. Raised once per opening of the chat, when a listing
-     * without a search first settles with videos hidden, and never again as more pages add to the
-     * count. Kept here rather than in the screen, so turning the phone does not say it twice; the
-     * screen calls [hiddenNoticeShown] once it has. 0 means nothing to say.
-     */
-    val hiddenNotice: StateFlow<Int> = _hiddenNotice.asStateFlow()
-
-    /** The screen has shown [hiddenNotice]. */
-    fun hiddenNoticeShown() {
-        _hiddenNotice.value = 0
-    }
-
-    /**
-     * Raises [hiddenNotice] the first time a listing of the whole chat settles with videos left out
-     * by the size limits. An empty listing already says so in its own words, so it is not told
-     * twice; a search ignores the limits.
-     */
-    private fun watchHidden() {
+    /** Notes what this chat's grid holds, for "Choose the right poster" to offer to the others of a title. */
+    private fun watchSiblings() {
         viewModelScope.launch {
             _state.collect { state ->
-                if (toldHidden || query.isNotBlank() || state !is UiState.Content) return@collect
-                val hidden = hiddenBySize
-                if (hidden <= 0) return@collect
-                toldHidden = true
-                _hiddenNotice.value = hidden
+                // The videos this chat's grid holds, for "Choose the right poster" to offer the same
+                // pick to the others of a title. A search's narrowed list is not the chat.
+                if (state is UiState.Content && query.isBlank()) com.tmplayer.data.SiblingVideos.note(chatId, state.value.items)
             }
         }
     }
@@ -963,6 +1184,102 @@ class MediaListViewModel(
     private val _state = MutableStateFlow<UiState<MediaListState>>(UiState.Loading(L.browseFindingVideos))
     val state: StateFlow<UiState<MediaListState>> = _state.asStateFlow()
 
+    // Declared above the init blocks, which start the first load.
+    private val _status = MutableStateFlow<WorkStatus>(WorkStatus.Idle)
+
+    /**
+     * What the listing is doing behind a grid that is on screen (WP-94): Syncing while a kept
+     * listing is revalidated or a Refresh runs, Failed with the time the grid was fresh when that
+     * failed with the previous grid kept, Updated after a Refresh the viewer asked for. Idle
+     * otherwise, and always for a first load, which the skeleton and its label say.
+     */
+    val status: StateFlow<WorkStatus> = _status.asStateFlow()
+
+    private val _statusAsked = MutableStateFlow(false)
+
+    /** [status] is the answer to a press (Refresh, Try again), so its words show at once and "Up to date" follows. */
+    val statusAsked: StateFlow<Boolean> = _statusAsked.asStateFlow()
+
+    /**
+     * Which listing is current. Every start of a listing (a topic, a refresh, a search) counts up,
+     * and every answer is dropped when its number is no longer the current one, so a slow answer
+     * from the topic or the listing left behind never lands over the one now shown.
+     */
+    private var runGen = 0
+
+    /** Messages read by the walk back through a chat since the listing last started over ([watchScan]). */
+    private var scanned = 0
+    private var scanJob: Job? = null
+    private var syncBox: Job? = null
+
+    init {
+        // Each settled listing is read once for covers that are an uploader's advert
+        // ([com.tmplayer.data.PromoCovers]), off the main thread, so the tiles can draw the generated
+        // cover over them. A state flow keeps only the newest, so a listing replaced meanwhile is the one read next.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            _state.collect { state ->
+                val items = (state as? UiState.Content)?.value?.items ?: return@collect
+                val _ = runCatching { com.tmplayer.ui.components.PromoCoverBook.observe(items) }
+            }
+        }
+    }
+
+    /** What one read of this chat's pages stands on: the session it began under and how it asks. */
+    private class PageRun(val isCurrent: () -> Boolean, val page: suspend (MediaCursors, String, Int) -> MediaPage)
+
+    private suspend fun openRun(): PageRun {
+        pages?.let { source -> return PageRun({ true }) { cursors, text, topic -> source.page(cursors, text, topic) } }
+        val session = Td.awaitAuthorizedSession()
+        val repository = ChatRepository(session.client)
+        return PageRun(session::isCurrent) { cursors, text, topic -> repository.mediaPage(chatId, cursors, text, topicId = topic) }
+    }
+
+    /** [status] says Syncing, for [ChatListStatus.SYNC_BOX_MS] at most, so nothing spins for ever. */
+    private fun working(asked: Boolean) {
+        syncBox?.cancel()
+        _statusAsked.value = asked
+        _status.value = WorkStatus.Syncing()
+        val gen = runGen
+        syncBox = viewModelScope.launch {
+            delay(ChatListStatus.SYNC_BOX_MS)
+            if (gen == runGen && _status.value is WorkStatus.Syncing) _status.value = WorkStatus.Idle
+        }
+    }
+
+    /** [status] after the work ended, the time box with it. */
+    private fun worked(status: WorkStatus) {
+        syncBox?.cancel()
+        syncBox = null
+        _status.value = status
+    }
+
+    /** The work ended well: "Up to date" after a press, nothing after the quiet kind. */
+    private fun finished() = worked(if (_statusAsked.value) WorkStatus.Updated(System.currentTimeMillis()) else WorkStatus.Idle)
+
+    /** When the listing under [key] was last fresh from Telegram, for "Showing what was here at". */
+    private fun keptAt(key: QueryKey.ChatMedia): Long? = cache.entry(key)?.updatedAt?.takeIf { it > 0 }
+
+    /**
+     * While the walk back through a chat holds the skeleton, its label says how far it has read
+     * ("Looked through 1,200 posts so far"): from [GridWalk.LABEL_AFTER_MS] on, changed at most
+     * every [GridWalk.LABEL_EVERY_MS], and it stops by itself once the skeleton is gone.
+     */
+    private fun watchScan(gen: Int) {
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            delay(GridWalk.LABEL_AFTER_MS)
+            var said = -1
+            while (gen == runGen) {
+                val now = _state.value as? UiState.Loading ?: break
+                if (scanned > 0 && scanned != said) {
+                    said = scanned
+                    _state.value = now.copy(label = L.gridLookedThrough(count = scanned))
+                }
+                delay(GridWalk.LABEL_EVERY_MS)
+            }
+        }
+    }
+
     /** The chat held open in TDLib for as long as this listing lives; see [Td.watchChat]. */
     private var watching: AutoCloseable? = null
 
@@ -993,7 +1310,7 @@ class MediaListViewModel(
         }
         loadTopics()
         followChanges()
-        watchHidden()
+        watchSiblings()
         // Nothing but the videos is listed over a chat's grid any more (user, 2026-10-22: TMPlayer
         // plays videos): its audio, its round video messages and its pinned post (CP81) are not
         // fetched, so no request is spent on them and every platform's grid starts with the videos.
@@ -1065,14 +1382,20 @@ class MediaListViewModel(
         if (id == topicId) return
         topicId = id
         PageQueries.noteTopic(chatId, id)
-        topicMemory?.let { memory -> viewModelScope.launch { runCatching { memory.remember(chatId, id) } } }
+        topicMemory?.let { memory -> viewModelScope.launch { val _ = runCatching { memory.remember(chatId, id) } } }
         recordJob?.cancel()
         load(preserveContent = false)
     }
 
     override fun onCleared() {
+        // A chat that is left stops reading at once, not at the end of the page it was waiting for.
+        runGen++
+        listOf(pageJob, availabilityJob, sponsoredJob, recordJob, typeJob, scanJob, syncBox).forEach { it?.cancel() }
         watching?.close()
         watching = null
+        // And keeps only its first pages in memory: a grid scrolled (or read by itself) through
+        // thousands of videos held them all until the cache let it go (Mi TV, 2026-12-06).
+        val _ = runCatching { PageQueries.release(gridKey()) }
     }
 
     /**
@@ -1183,6 +1506,10 @@ class MediaListViewModel(
         StateAction.SearchAllChats -> SearchRequest.ask(query)
         // Opens the picker, which each platform hosts itself (HX27).
         StateAction.AddChats -> AddChatsRequest.ask()
+        // The filters are the screen's, kept in its settings: it clears them itself.
+        StateAction.ClearFilters -> Unit
+        // Show them: the size floor is the screen's too (it lists again with no floor for this visit).
+        StateAction.ShowSmall -> Unit
     }
 
     /** What the viewer searched this chat for, for a screen offering the same words everywhere. */
@@ -1193,11 +1520,16 @@ class MediaListViewModel(
      * starting again at the newest message and reading the same empty pages a second time.
      */
     private fun keepLooking() {
+        if (searchRun != null) {
+            searchDeeper()
+            return
+        }
         if (_state.value !is UiState.Empty || pageJob?.isActive == true) return
         _state.value = UiState.Loading(if (query.isNotBlank()) L.browseSearching else L.browseFindingVideos)
+        val gen = runGen
+        watchScan(gen)
         pageJob = viewModelScope.launch {
-            val session = Td.awaitAuthorizedSession()
-            pageMore(session, ChatRepository(session.client), emptyList(), endReached = false)
+            pageMore(openRun(), emptyList(), endReached = false, gen = gen)
         }
     }
 
@@ -1211,7 +1543,7 @@ class MediaListViewModel(
         recordJob?.cancel()
         recordJob = viewModelScope.launch {
             delay(RECORD_AFTER_MS)
-            if (searched == query) runCatching { record(searched) }
+            if (searched == query) { val _ = runCatching { record(searched) } }
         }
     }
 
@@ -1225,13 +1557,27 @@ class MediaListViewModel(
      * pages scrolled through last time are all there.
      */
     private fun load(preserveContent: Boolean, force: Boolean = false, keepOnFailure: Boolean = true) {
+        // Counted first: whatever the listing left behind is still reading, and its answer is the
+        // old topic's or the old listing's, never this one's.
+        val gen = ++runGen
+        scanJob?.cancel()
+        scanned = 0
         _topics.value?.let { bar -> if (bar.selected != topicId) _topics.value = bar.copy(selected = topicId) }
+        // A search has its own way through the chat ([ChatSearchRun]); the listing's kept pages are
+        // what it answers from first.
+        if (query.isNotBlank()) {
+            worked(WorkStatus.Idle)
+            startSearch()
+            return
+        }
+        searchRun = null
+        searchGen++
         val key = gridKey()
         val kept = if (force) null else cache.peek<ChatGrid>(key, PageQueries.GRID_STALE_MS)
         if (kept != null) {
             pageJob?.cancel()
             loadSponsored()
-            showKept(key, kept.data, revalidate = kept.stale)
+            showKept(key, kept.data, revalidate = kept.stale, gen = gen, keptAt = kept.updatedAt)
             return
         }
         askedTelegram = true
@@ -1243,22 +1589,51 @@ class MediaListViewModel(
         archives = emptyList()
         val searching = query.isNotBlank()
         if (previous == null) {
+            // The subject changed (another topic, or the chat's first look): the skeleton, with
+            // its words from a second on and a count while the walk goes on.
             _state.value = UiState.Loading(if (searching) L.browseSearching else L.browseFindingVideos)
+            worked(WorkStatus.Idle)
+            watchScan(gen)
+        } else {
+            // A Refresh or Try again over the grid on screen: it stays, and the foot says Updating.
+            working(asked = force)
         }
         pageJob?.cancel()
         loadSponsored()
         pageJob = viewModelScope.launch {
-            val session = Td.awaitAuthorizedSession()
-            val repository = ChatRepository(session.client)
+            val session = openRun()
             serverQuery = query
-            runCatching { firstPage(repository) }
+            runCatching {
+                var page: MediaPage
+                while (true) {
+                    try {
+                        page = firstPage(session)
+                        break
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Throwable) {
+                        // The skeleton (or the grid kept) stays; the status line says what waits.
+                        if (!session.isCurrent() || gen != runGen || !quiet.again(error) { worked(it) }) throw error
+                    }
+                }
+                page
+            }
                 .onSuccess { rawPage ->
-                    if (!session.isCurrent()) return@onSuccess
+                    if (!session.isCurrent() || gen != runGen) return@onSuccess
+                    scanned += GridWalk.readIn(rawPage)
                     _selfDestructing.value += rawPage.hiddenSelfDestructing
                     val seen = rawPage.copy(items = marked(rawPage.items))
+                    // A Refresh, a Try again or Telegram coming back over a listing read further
+                    // down: the first page brings the newest videos up to date and the pages read
+                    // below it stay, with their cursors ([ChatGrid.refreshed]), as when a kept
+                    // listing is read again. It used to keep and list the first page alone: 240
+                    // videos read with Keep looking went back to 39 each time the stick's Wi-Fi came
+                    // back (Mi TV, 2026-12-07).
+                    val old = cache.data<ChatGrid>(key)
+                    val grid = if (old == null) ChatGrid.of(seen, serverQuery) else ChatGrid.refreshed(old, seen)
                     // Kept before the size limits, which are applied again on every read.
-                    cache.put(key, ChatGrid.of(seen, serverQuery))
-                    val page = seen.copy(items = keep(seen.items))
+                    cache.put(key, grid)
+                    val page = MediaPage(keep(grid.items), grid.cursors, grid.endReached, archives = grid.archives)
                     cursors = page.cursors
                     archives = com.tmplayer.data.Archives.merge(archives, page.archives)
                     // A first page can come back empty while older pages still hold videos: a chat
@@ -1273,11 +1648,12 @@ class MediaListViewModel(
                     // be a blank body for the whole walk, with nothing to point the remote at, and
                     // that reads as a chat with no videos rather than one still being searched.
                     if (page.items.isEmpty() && !page.endReached) {
-                        pageMore(session, repository, emptyList(), page.endReached, key)
+                        pageMore(session, emptyList(), page.endReached, key, gen)
+                        if (gen == runGen) finished()
                         return@onSuccess
                     }
                     if (page.items.isNotEmpty()) recordSearch(query)
-                    _state.value = if (page.items.isEmpty() && sponsored == null && archives.isEmpty()) {
+                    _state.value = if (page.items.isEmpty() && sponsored == null && com.tmplayer.data.Archives.listed(archives).isEmpty()) {
                         nothingFound()
                     } else {
                         UiState.Content(
@@ -1285,19 +1661,23 @@ class MediaListViewModel(
                                 items = page.items,
                                 sponsored = sponsored,
                                 endReached = page.endReached,
-                                archives = archives,
+                                archives = com.tmplayer.data.Archives.listed(archives),
                             ),
                         )
                     }
+                    finished()
                 }
                 .onFailure {
                     if (it is CancellationException) throw it
-                    if (session.isCurrent()) {
+                    if (session.isCurrent() && gen == runGen) {
                         if (previous != null && keepOnFailure) {
                             cursors = previousCursors
                             _state.value = UiState.Content(previous)
+                            // The old grid is back, and the foot says it is the old one, since when, with Try again.
+                            worked(WorkStatus.ofFailure(it, System.currentTimeMillis(), keptAt(key)))
                         } else {
                             _state.value = UiState.Error(Failures.humanise(it))
+                            worked(WorkStatus.Idle)
                         }
                     }
                 }
@@ -1310,43 +1690,63 @@ class MediaListViewModel(
      * answer over the pages kept ([ChatGrid.refreshed]). A kept listing the size limits empty
      * entirely walks on from its cursors, as a first page would.
      */
-    private fun showKept(key: QueryKey.ChatMedia, grid: ChatGrid, revalidate: Boolean) {
+    private fun showKept(key: QueryKey.ChatMedia, grid: ChatGrid, revalidate: Boolean, gen: Int, keptAt: Long?) {
         val walking = show(grid)
         if (walking) {
+            // Every kept page is outside the size limits: the walk goes on under the skeleton, counting.
+            worked(WorkStatus.Idle)
+            watchScan(gen)
             pageJob = viewModelScope.launch {
-                val session = Td.awaitAuthorizedSession()
-                pageMore(session, ChatRepository(session.client), emptyList(), endReached = false, key = key)
+                pageMore(openRun(), emptyList(), endReached = false, key = key, gen = gen)
             }
             return
         }
         if (!revalidate) {
+            worked(WorkStatus.Idle)
             refreshLocalAvailability()
             return
         }
+        // The kept grid is on screen while it is read again: quiet for 3 s, then "Updating…".
+        working(asked = false)
         pageJob = viewModelScope.launch {
-            val fresh = runCatching {
+            val result = runCatching {
                 cache.fetch(key) {
-                    if (key.query.isEmpty()) {
+                    val source = pages
+                    if (source != null) {
+                        val page = source.page(MediaCursors(), key.query, key.topicId)
+                        val old = cache.data<ChatGrid>(key)
+                        if (old == null) ChatGrid.of(page, key.query) else ChatGrid.refreshed(old, page)
+                    } else if (key.query.isEmpty()) {
                         PageQueries.refreshGrid(key)
                     } else {
-                        val session = Td.awaitAuthorizedSession()
+                        val session = openRun()
                         serverQuery = query
-                        val page = firstPage(ChatRepository(session.client)).let { it.copy(items = marked(it.items)) }
+                        val page = firstPage(session).let { it.copy(items = marked(it.items)) }
                         if (!session.isCurrent()) throw CancellationException("signed out")
                         ChatGrid.of(page, serverQuery)
                     }
                 }
-            }.onFailure { if (it is CancellationException && key == gridKey()) throw it }
-                // A refresh that failed keeps the kept listing up: it is still the best answer.
-                .getOrNull() ?: return@launch
-            if (key != gridKey()) return@launch
+            }
+            val failure = result.exceptionOrNull()
+            if (failure != null) {
+                if (failure is CancellationException && key == gridKey()) throw failure
+                // A refresh that failed keeps the kept listing up, still the best answer, and says so.
+                if (failure !is CancellationException && gen == runGen) {
+                    worked(WorkStatus.ofFailure(failure, System.currentTimeMillis(), keptAt))
+                }
+                return@launch
+            }
+            val fresh = result.getOrThrow()
+            if (key != gridKey() || gen != runGen) return@launch
             val seen = fresh.copy(items = marked(fresh.items))
             if (seen.items != fresh.items) cache.update<ChatGrid>(key) { if (it === fresh) seen else it }
             if (show(seen)) {
-                val session = Td.awaitAuthorizedSession()
-                pageMore(session, ChatRepository(session.client), emptyList(), endReached = false, key = key)
+                watchScan(gen)
+                pageMore(openRun(), emptyList(), endReached = false, key = key, gen = gen)
+                if (gen == runGen) finished()
                 return@launch
             }
+            finished()
             refreshLocalAvailability()
         }
     }
@@ -1366,11 +1766,11 @@ class MediaListViewModel(
             _state.value = UiState.Loading(if (query.isNotBlank()) L.browseSearching else L.browseFindingVideos)
             return true
         }
-        _state.value = if (items.isEmpty() && sponsored == null && archives.isEmpty()) {
+        _state.value = if (items.isEmpty() && sponsored == null && com.tmplayer.data.Archives.listed(archives).isEmpty()) {
             nothingFound(grid.endReached)
         } else {
             UiState.Content(
-                MediaListState(items = items, sponsored = sponsored, endReached = grid.endReached, archives = archives),
+                MediaListState(items = items, sponsored = sponsored, endReached = grid.endReached, archives = com.tmplayer.data.Archives.listed(archives)),
             )
         }
         return false
@@ -1388,25 +1788,133 @@ class MediaListViewModel(
      * becomes the paging query from then on, so scrolling keeps working with the cursors it has,
      * and every page is ranked locally against what the viewer actually typed.
      */
-    private suspend fun firstPage(repository: ChatRepository): MediaPage {
-        val whole = repository.mediaPage(chatId, MediaCursors(), query, topicId = topicId)
-        if (whole.items.isNotEmpty() || query.isBlank()) return whole
+    private suspend fun firstPage(session: PageRun): MediaPage =
+        session.page(MediaCursors(), query, topicId)
 
-        val words = Fuzzy.tokens(query)
-            .filter { it.length >= MIN_FALLBACK_WORD }
-            .sortedByDescending { it.length }
-            .take(MAX_FALLBACK_WORDS)
-        if (words.size < 2 && Fuzzy.tokens(query).size < 2) return whole
+    /** The search under way, for the words in [query]; null while the chat is listed. */
+    private var searchRun: com.tmplayer.data.ChatSearchRun? = null
 
-        for (word in words) {
-            if (word == query) continue
-            val page = repository.mediaPage(chatId, MediaCursors(), word, topicId = topicId)
-            if (page.items.isNotEmpty()) {
-                serverQuery = word
-                return page
+    /**
+     * Which search is current. Every answer carries the number it was asked under and is dropped
+     * when the words have changed since, so a slow answer never lands over a newer one.
+     */
+    private var searchGen = 0
+
+    private fun searchSourceFor(): com.tmplayer.data.ChatSearchSource =
+        searchSource?.invoke(chatId, topicId) ?: TdChatSearch(chatId, topicId)
+
+    /**
+     * What the app already holds of this chat, for a search's first answer: every page of the
+     * listing loaded so far (kept in [cache]), the listing on screen, and the videos seen anywhere
+     * else. Bounded by those: the kept pages and [com.tmplayer.online.KnownMedia]'s 1,500.
+     */
+    private fun loadedForSearch(): List<MediaItem> {
+        val listed = cache.data<ChatGrid>(QueryKey.ChatMedia(chatId, topicId, ""))?.items.orEmpty()
+        val shown = (_state.value as? UiState.Content)?.value?.items.orEmpty()
+        val known = runCatching { knownVideos() }.getOrDefault(emptyList())
+        return listed + shown + known
+    }
+
+    /**
+     * Searches the chat for [query]: what is loaded answers at once, then Telegram's answer is
+     * added under it (never reordering what is listed), or, when Telegram finds nothing or cannot
+     * be asked, the newest part of the chat is read back and matched here.
+     */
+    private fun startSearch() {
+        val gen = ++searchGen
+        pageJob?.cancel()
+        holdsJob?.cancel()
+        hiddenBySize = 0
+        _selfDestructing.value = 0
+        archives = emptyList()
+        cursors = MediaCursors()
+        loadSponsored()
+        val run = com.tmplayer.data.ChatSearchRun(searchSourceFor(), query, loadedForSearch(), chatId, topicId)
+        searchRun = run
+        val local = run.local()
+        when {
+            local.items.isNotEmpty() -> show(local, still = true)
+            // The listing from before stays up under the spinner rather than flashing a skeleton.
+            _state.value !is UiState.Content -> _state.value = UiState.Loading(L.browseSearching)
+        }
+        _searching.value = true
+        pageJob = viewModelScope.launch {
+            try {
+                var answer = run.first()
+                // Telegram's failure to answer is tried again quietly before the error is shown.
+                while (answer.items.isEmpty() && answer.failed != null && gen == searchGen && quiet.again(answer.failed) { worked(it) }) {
+                    answer = run.first()
+                }
+                if (gen != searchGen) return@launch
+                if (_status.value is WorkStatus.Connecting) worked(WorkStatus.Idle)
+                show(answer.copy(items = marked(answer.items)), still = false)
+                // A pasted link is not a search worth remembering, and a private post's number stays out of the list.
+                if (answer.items.isNotEmpty() && com.tmplayer.data.ChatSearch.linkIn(query) == null) recordSearch(query)
+            } finally {
+                if (gen == searchGen) _searching.value = false
             }
         }
-        return whole
+    }
+
+    /** The next part of a search: Telegram's next page ([deeper] false) or another round of the history. */
+    private fun continueSearch(deeper: Boolean) {
+        val run = searchRun ?: return
+        if (pageJob?.isActive == true) return
+        val gen = searchGen
+        val current = (_state.value as? UiState.Content)?.value
+        if (current != null) _state.value = UiState.Content(current.copy(loadingMore = true, moreFailed = false))
+        else _state.value = UiState.Loading(L.browseSearching)
+        pageJob = viewModelScope.launch {
+            var answer = if (deeper) run.deeper() else run.more()
+            while (answer.items.isEmpty() && answer.failed != null && gen == searchGen && quiet.again(answer.failed) { worked(it) }) {
+                answer = if (deeper) run.deeper() else run.more()
+            }
+            if (gen != searchGen) return@launch
+            if (_status.value is WorkStatus.Connecting) worked(WorkStatus.Idle)
+            show(answer.copy(items = marked(answer.items)), still = false)
+        }
+    }
+
+    /** Keep looking under a search that read only the newest part of the chat. */
+    fun searchDeeper() = continueSearch(deeper = true)
+
+    /** A search's answer as the listing, its empty state or its failure. [still] while Telegram has not answered. */
+    private fun show(answer: com.tmplayer.data.ChatSearchAnswer, still: Boolean) {
+        val note = when {
+            still -> null
+            answer.how == com.tmplayer.data.ChatSearchHow.Offline -> L.browseSearchOffline
+            answer.how == com.tmplayer.data.ChatSearchHow.Scanned && answer.canGoDeeper -> L.browseSearchScanned(answer.scanned)
+            else -> null
+        }
+        val failed = answer.failed
+        _state.value = when {
+            answer.items.isEmpty() && failed != null -> UiState.Error(Failures.humanise(failed))
+            answer.items.isEmpty() && !still -> {
+                val topic = _topics.value?.nameOf(topicId)
+                val said = when {
+                    // A pasted post link says what became of it rather than "nothing matches" a link.
+                    answer.link == com.tmplayer.data.ChatSearchLink.OtherChat -> L.browseLinkOtherChat
+                    answer.link == com.tmplayer.data.ChatSearchLink.NotFound -> L.linkNotFound
+                    topic != null -> L.gridTopicNoMatch(topic, query)
+                    else -> L.browseNoMatch(query)
+                }
+                if (note != null && answer.canGoDeeper) UiState.Empty("$said\n\n$note", StateAction.KeepLooking, icon = TmIcons.SearchRemove)
+                else if (note != null) UiState.Empty("$said\n\n$note", StateAction.SearchAllChats, icon = TmIcons.SearchRemove)
+                else UiState.Empty(said, StateAction.SearchAllChats, icon = TmIcons.SearchRemove)
+            }
+            answer.items.isEmpty() -> UiState.Loading(L.browseSearching)
+            else -> UiState.Content(
+                MediaListState(
+                    items = answer.items,
+                    sponsored = sponsored,
+                    // Not the end while Telegram is still to answer: the foot stays open.
+                    endReached = !still && answer.endReached,
+                    moreFailed = failed != null,
+                    searchNote = note,
+                    canSearchDeeper = !still && answer.canGoDeeper,
+                ),
+            )
+        }
     }
 
     /**
@@ -1527,15 +2035,42 @@ class MediaListViewModel(
      * emptied it, it says so and points to Settings, where they are changed.
      */
     /** [emptyState]: with nothing listed over the videos, an empty chat always says why. */
-    private fun nothingFound(reachedEnd: Boolean = true): UiState<MediaListState> = emptyState(reachedEnd)
+    private fun nothingFound(reachedEnd: Boolean = true): UiState<MediaListState> {
+        val empty = emptyState(reachedEnd)
+        // "No playable videos" with nothing hiding any: say what the chat does hold (U18).
+        if (query.isBlank() && reachedEnd && hiddenBySize == 0) sayWhatItHolds(empty)
+        return empty
+    }
+
+    private var holdsJob: Job? = null
+
+    /**
+     * Adds what the chat holds besides videos under [empty], once the three counts are in and only
+     * if that very page is still the one on screen. Nothing is added when it holds none of them
+     * or the counts did not come back: the plain message stands.
+     */
+    private fun sayWhatItHolds(empty: UiState.Empty) {
+        holdsJob?.cancel()
+        val chat = chatId
+        val topic = topicId
+        holdsJob = viewModelScope.launch {
+            val session = runCatching { Td.awaitAuthorizedSession() }.getOrNull() ?: return@launch
+            val held = runCatching { ChatRepository(session.client).holds(chat, topic) }.getOrNull() ?: return@launch
+            val said = held.under(empty.message)
+            if (said != empty.message && _state.value == empty) _state.value = empty.copy(message = said)
+        }
+    }
 
     private fun emptyState(reachedEnd: Boolean = true): UiState.Empty {
-        // Say which knob is hiding things, rather than claiming the chat is empty when it is the
-        // filter doing the work, and where that knob is: the size limits live in Settings only.
-        val hidden = if (query.isBlank() && hiddenBySize > 0) {
-            "${L.browseHiddenBySize(hiddenBySize)} ${L.browseSizeLimitsInSettings}"
-        } else {
-            null
+        // Say what is hiding things, rather than claiming the chat is empty when it is the size
+        // floor doing the work, and give the way out: Show them (StateAction.ShowSmall).
+        val hiding = query.isBlank() && hiddenBySize > 0
+        val smallClips = minSizeBytes == SizeFilter.CLIP_MIN
+        val hidden = when {
+            !hiding -> null
+            smallClips && reachedEnd -> L.gridSmallHiddenAll(hiddenBySize)
+            smallClips -> L.gridSmallHiddenSomeAll
+            else -> L.browseHiddenBySize(hiddenBySize)
         }
         // Inside a topic, the empty answer names it: "nothing here" in a group of ten sections
         // reads as the whole group being empty.
@@ -1546,7 +2081,8 @@ class MediaListViewModel(
             query.isNotBlank() -> UiState.Empty(L.browseNoMatch(query), StateAction.SearchAllChats, icon = TmIcons.SearchRemove)
             !reachedEnd && hidden != null -> UiState.Empty("$STILL_MORE_TO_SEARCH\n\n$hidden", StateAction.KeepLooking, icon = TmIcons.FilterHorizontal)
             !reachedEnd -> UiState.Empty(STILL_MORE_TO_SEARCH, StateAction.KeepLooking)
-            hidden != null -> UiState.Empty("${noVideosWithin(minSizeBytes, maxSizeBytes)}\n\n$hidden", icon = TmIcons.FilterHorizontal)
+            hidden != null && smallClips -> UiState.Empty(hidden, StateAction.ShowSmall, icon = TmIcons.FilterHorizontal)
+            hidden != null -> UiState.Empty("${noVideosWithin(minSizeBytes, maxSizeBytes)}\n\n$hidden ${L.browseSizeLimitsInSettings}", StateAction.ShowSmall, icon = TmIcons.FilterHorizontal)
             topic != null -> UiState.Empty(L.gridTopicEmpty(topic))
             else -> UiState.Empty(L.browseNoPlayableVideos)
         }
@@ -1593,12 +2129,16 @@ class MediaListViewModel(
         val current = _state.value as? UiState.Content ?: return
         if (current.value.loadingMore || current.value.endReached) return
         if (pageJob?.isActive == true) return
+        // A search pages through Telegram's answer; the history it read goes on only by Keep looking.
+        if (searchRun != null) {
+            if (!current.value.moreFailed) continueSearch(deeper = false)
+            return
+        }
 
         _state.value = UiState.Content(current.value.copy(loadingMore = true, moreFailed = false))
+        val gen = runGen
         pageJob = viewModelScope.launch {
-            val session = Td.awaitAuthorizedSession()
-            val repository = ChatRepository(session.client)
-            pageMore(session, repository, current.value.items, endReached = false)
+            pageMore(openRun(), current.value.items, endReached = false, gen = gen)
         }
     }
 
@@ -1608,6 +2148,12 @@ class MediaListViewModel(
      */
     fun retryMore() {
         val current = _state.value as? UiState.Content ?: return
+        val run = searchRun
+        if (run != null) {
+            pageJob?.cancel()
+            continueSearch(deeper = run.readingHistory)
+            return
+        }
         if (current.value.endReached) return
         pageJob?.cancel()
         _state.value = UiState.Content(current.value.copy(loadingMore = false, moreFailed = false))
@@ -1622,12 +2168,13 @@ class MediaListViewModel(
      * both callers want exactly the same published shape.
      */
     private suspend fun pageMore(
-        session: TdSession,
-        repository: ChatRepository,
+        session: PageRun,
         startingFrom: List<MediaItem>,
         endReached: Boolean,
         /** The listing the pages are kept under, appended to as they arrive. */
         key: QueryKey.ChatMedia = gridKey(),
+        /** The listing this walk belongs to ([runGen]): once another has started, nothing it reads lands. */
+        gen: Int = runGen,
     ) {
         var items = startingFrom
         var reachedEnd = endReached
@@ -1641,10 +2188,14 @@ class MediaListViewModel(
             items.size == startingFrom.size &&
             !reachedEnd &&
             !failed &&
+            gen == runGen &&
             attempts++ < MAX_EMPTY_PAGES
         ) {
-            runCatching { repository.mediaPage(chatId, cursors, serverQuery, topicId = topicId) }
+            runCatching { session.page(cursors, serverQuery, topicId) }
                 .onSuccess { rawPage ->
+                    // The chat or topic left behind: its page is nobody's now (and the loop ends).
+                    if (gen != runGen) return@onSuccess
+                    scanned += GridWalk.readIn(rawPage)
                     _selfDestructing.value += rawPage.hiddenSelfDestructing
                     val seen = rawPage.copy(items = marked(rawPage.items))
                     // Appended to the kept listing only while it is still there: a page added to
@@ -1653,7 +2204,7 @@ class MediaListViewModel(
                     val page = seen.copy(items = keep(seen.items))
                     cursors = page.cursors
                     archives = com.tmplayer.data.Archives.merge(archives, page.archives)
-                    items = (items + page.items).distinctBy { it.messageId }
+                    items = com.tmplayer.data.PageHorizon.append(items, page.items)
                     reachedEnd = page.endReached
                 }
                 .onFailure {
@@ -1662,19 +2213,19 @@ class MediaListViewModel(
                 }
         }
 
-        if (!session.isCurrent()) return
+        if (!session.isCurrent() || gen != runGen) return
         if (startingFrom.isEmpty() && items.isNotEmpty()) recordSearch(query)
         // An empty listing has to say something, whether the chat ran out or the walk gave up
         // after MAX_EMPTY_PAGES. A Content with no items is a blank screen, and a blank screen
         // asks the viewer to guess which of the two happened.
-        _state.value = if (items.isEmpty() && sponsored == null && archives.isEmpty()) {
+        _state.value = if (items.isEmpty() && sponsored == null && com.tmplayer.data.Archives.listed(archives).isEmpty()) {
             nothingFound(reachedEnd)
         } else {
             UiState.Content(
                 MediaListState(
                     items = items,
                     sponsored = sponsored,
-                    archives = archives,
+                    archives = com.tmplayer.data.Archives.listed(archives),
                     loadingMore = false,
                     // Nothing new and the page failed: said, with Try again, not dropped.
                     moreFailed = failed && items.size == startingFrom.size,
@@ -1696,11 +2247,36 @@ class MediaListViewModel(
         /** Live posts are gathered this long, so a burst of episodes lands as one redraw. */
         const val LIVE_WINDOW_MS = 2_000L
 
-        /** Shorter than this and a word is "the" or "s02": it narrows nothing. */
-        const val MIN_FALLBACK_WORD = 3
+    }
+}
 
-        /** Three retries is already three round trips; past that the wait is the worse answer. */
-        const val MAX_FALLBACK_WORDS = 3
+/**
+ * A chat search through TDLib: `searchChatMessages` (through [ChatRepository.mediaPage]) and
+ * `getChatHistory`, on the signed in session. Online means a connection within
+ * [ONLINE_CHECK_MS]: TDLib holds a request until it can reach Telegram, and offline that would
+ * leave the search spinning with no end.
+ */
+private class TdChatSearch(private val chatId: Long, private val topicId: Int) : com.tmplayer.data.ChatSearchSource {
+    private suspend fun repository() = ChatRepository(Td.awaitAuthorizedSession().client)
+
+    override suspend fun search(query: String, cursors: MediaCursors, limit: Int): MediaPage =
+        repository().mediaPage(chatId, cursors, query, pageSize = limit, topicId = topicId)
+
+    override suspend fun history(fromMessageId: Long, limit: Int, onlyLocal: Boolean): com.tmplayer.data.ChatHistoryPage =
+        repository().historyPage(chatId, fromMessageId, limit, onlyLocal)
+
+    override suspend fun online(): Boolean = Td.awaitConnectedSessionOrNull(ONLINE_CHECK_MS) != null
+
+    /** The link looked up through `getMessageLinkInfo`, which only reads: nothing is joined or written. */
+    override suspend fun post(link: com.tmplayer.data.TgLink.Post): com.tmplayer.data.ResolvedPost? =
+        when (val open = repository().openPost(link)) {
+            is com.tmplayer.data.PostOpen.Play -> com.tmplayer.data.ResolvedPost(open.item.chatId, open.item)
+            is com.tmplayer.data.PostOpen.OpenChat -> com.tmplayer.data.ResolvedPost(open.chat.id, null)
+            is com.tmplayer.data.PostOpen.Refused -> null
+        }
+
+    private companion object {
+        const val ONLINE_CHECK_MS = 3_000L
     }
 }
 

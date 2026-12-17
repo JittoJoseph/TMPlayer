@@ -1,0 +1,242 @@
+package com.tmplayer
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import org.junit.Assert.assertNotEquals
+import android.content.pm.ServiceInfo
+import androidx.test.core.app.ApplicationProvider
+import com.tmplayer.data.DownloadRelocationService
+import com.tmplayer.data.FolderExportService
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import android.util.TypedValue
+import androidx.compose.ui.graphics.toArgb
+import com.tmplayer.ui.theme.TmSchemes
+import org.junit.Assert.assertFalse
+import java.io.File
+import com.tmplayer.data.Store
+import org.junit.Assert.assertSame
+import org.junit.Assume.assumeFalse
+import org.junit.Assume.assumeTrue
+import org.junit.Assert.assertNull
+
+/**
+ * Crashes Sentry saw that the merged manifest and the foreground services must keep ending.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ManifestCrashGuardsTest {
+
+    private val context: Context = ApplicationProvider.getApplicationContext()
+
+    /** TMPLAYER-ANDROID-9: no MediaButtonReceiver, so a media button never starts a missing service. */
+    @Test
+    fun `no media button receiver is declared`() {
+        val pm = context.packageManager
+        val receivers = pm.queryBroadcastReceivers(Intent(Intent.ACTION_MEDIA_BUTTON).setPackage(context.packageName), 0)
+        assertTrue(receivers.map { it.activityInfo.name }.toString(), receivers.isEmpty())
+        val info = pm.getPackageInfo(context.packageName, PackageManager.GET_RECEIVERS)
+        assertTrue(info.receivers.orEmpty().none { it.name == "androidx.media3.session.MediaButtonReceiver" })
+    }
+
+    /** TMPLAYER-ANDROID-22: a data sync service stops itself when Android 15 says its time is up. */
+    @Test
+    fun `a folder export stops at once when its data sync time is up`() {
+        val service = Robolectric.buildService(FolderExportService::class.java).create().startCommand(0, 1).get()
+        service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertTrue(shadowOf(service).isForegroundStopped)
+    }
+
+    @Test
+    fun `a downloads move stops at once when its data sync time is up`() {
+        val service = Robolectric.buildService(DownloadRelocationService::class.java).create().startCommand(0, 1).get()
+        service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertTrue(shadowOf(service).isForegroundStopped)
+    }
+
+    /** LG11: the stream to another app is a data sync service; Android 15's time limit ends it cleanly. */
+    @Test
+    fun `an external stream stops at once when its data sync time is up`() {
+        val service = Robolectric.buildService(com.tmplayer.player.ExternalStreamService::class.java).create().startCommand(0, 1).get()
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, com.tmplayer.player.ExternalStreamService.FOREGROUND_TYPE)
+        service.onTimeout(1, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertTrue(shadowOf(service).isForegroundStopped)
+        assertNull(com.tmplayer.player.ExternalStreams.current())
+    }
+
+    @Test
+    fun `the data sync services are declared with their type`() {
+        for (type in listOf(FolderExportService::class.java, DownloadRelocationService::class.java, com.tmplayer.player.ExternalStreamService::class.java)) {
+            val info = context.packageManager.getServiceInfo(ComponentName(context, type), 0)
+            assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, info.foregroundServiceType)
+        }
+        assertNotNull(context.packageManager.getServiceInfo(ComponentName(context.packageName, "com.tmplayer.data.DownloadService"), 0))
+    }
+
+    // Moved from SplashResourcesTest: same tests, same assertions.
+    /**
+     * The launch splash (androidx.core.splashscreen): a still mark on the window colour that leaves on
+     * the app's first frame, the same colour as the first Compose frame so nothing flashes between the
+     * two, light, dark and on a television (UX2, 2026-12-06).
+     */
+
+    private val res = File("src/main/res")
+
+    private fun windowColour(folder: String): Int {
+        val text = File(res, "$folder/colors.xml").readText()
+        val hex = Regex("""name="window_background">#([0-9A-Fa-f]{6})<""").find(text)!!.groupValues[1]
+        return (0xFF000000 or hex.toLong(16)).toInt()
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `the launcher activity starts on the splash theme and no other activity does`() {
+        val info = context.packageManager.getActivityInfo(ComponentName(context, MainActivity::class.java), 0)
+        assertEquals(R.style.Theme_TMPlayer_Starting, info.theme)
+        val manifest = File("src/main/AndroidManifest.xml").readText()
+        assertEquals("only MainActivity", 1, Regex("Theme\\.TMPlayer\\.Starting").findAll(manifest).count())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `the splash theme is the soft white ground, the still mark, and hands over to the app theme`() {
+        val theme = context.resources.newTheme()
+        theme.applyStyle(R.style.Theme_TMPlayer_Starting, true)
+        val value = TypedValue()
+        assertTrue(theme.resolveAttribute(androidx.core.splashscreen.R.attr.windowSplashScreenBackground, value, true))
+        assertEquals(context.getColor(R.color.splash_background), value.data)
+        assertTrue(theme.resolveAttribute(androidx.core.splashscreen.R.attr.windowSplashScreenAnimatedIcon, value, true))
+        assertEquals(R.drawable.splash_icon, value.resourceId)
+        assertTrue(theme.resolveAttribute(androidx.core.splashscreen.R.attr.postSplashScreenTheme, value, true))
+        assertEquals(R.style.Theme_TMPlayer, value.resourceId)
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `the window colour is the first frame's own ground, light dark and television`() {
+        // The loader's ground and the screens' background (TmSchemes) are the colour the window had.
+        assertEquals(TmSchemes.Light.background.toArgb(), windowColour("values"))
+        assertEquals(TmSchemes.Dark.background.toArgb(), windowColour("values-night"))
+        // A television is dark whatever it reports about night mode.
+        assertEquals(TmSchemes.Dark.background.toArgb(), windowColour("values-television"))
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `the splash mark is the launcher's foreground inside the 192 dp circle, still`() {
+        val icon = File(res, "drawable/splash_icon.xml").readText()
+        val foreground = File(res, "drawable/ic_launcher_foreground.xml").readText()
+        val marks = Regex("""android:pathData="([^"]+)"""").findAll(foreground).map { it.groupValues[1] }.toList()
+        assertTrue(marks.isNotEmpty())
+        marks.forEach { assertTrue("the launcher's path is in the splash mark: $it", icon.contains(it)) }
+        // 288 dp canvas on a 108 unit viewport: the disc of radius 36 units is 192 dp across, the
+        // circle Android 12 cuts a splash icon to, so 12 and later and 6 to 11 draw the same disc.
+        assertTrue(icon.contains("""android:width="288dp""""))
+        assertTrue(icon.contains("""android:viewportWidth="108""""))
+        assertTrue(icon.contains("A36,36 0 1 1 54,90"))
+        // No animation: a still vector, no animated-vector or objectAnimator anywhere.
+        assertFalse(icon.contains("animated-vector"))
+        assertFalse(icon.contains("objectAnimator"))
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `the activity installs the splash before super onCreate and never holds it`() {
+        val source = File("src/main/java/com/tmplayer/MainActivity.kt").readText()
+        val install = source.indexOf("installSplashScreen()")
+        val create = source.indexOf("super.onCreate(savedInstanceState)")
+        assertTrue(install in 1 until create)
+        // Waiting on TDLib or the network would be a fake wait: the splash goes on the first frame.
+        assertFalse(source.contains("setKeepOnScreenCondition"))
+        // The in-app loader has no splash of its own to repeat the mark: it stays a bare ground.
+        assertFalse(File("../ui/src/shared/kotlin/com/tmplayer/ui/components/BrandLoader.kt").readText().contains("splash_icon"))
+    }
+
+    /**
+     * No build sells anything: no BILLING permission and no Play Billing activity in the merged
+     * manifest, in the Google Play build too (the donation surfaces were removed 2026-12-14).
+     */
+    @Test
+    @Config(sdk = [34])
+    fun `no build declares a billing permission or a billing activity`() {
+        val info = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS or PackageManager.GET_ACTIVITIES,
+        )
+        val permissions = info.requestedPermissions.orEmpty().toList()
+        assertFalse(permissions.toString(), permissions.any { it == "com.android.vending.BILLING" })
+        val activities = info.activities.orEmpty().map { it.name }
+        assertTrue(activities.toString(), activities.none { it.startsWith("com.android.billingclient") })
+    }
+
+    /** LG2: no Play In-App Updates and no SMS auto-fill library in the catalog or the app's build script. */
+    @Test
+    fun `no Play update or SMS auto fill library is declared`() {
+        val text = File("build.gradle.kts").readText() + File("../gradle/libs.versions.toml").readText()
+        for (name in listOf("com.google.android.play", "play-app-update", "auth-api-phone", "playAppUpdate")) {
+            assertFalse(name, text.contains(name))
+        }
+    }
+
+    /**
+     * The reviewer demo (CP35) is the Google Play build's alone: every other build has no demo
+     * entry, no demo activity or service in its merged manifest, and no shipped source that names
+     * one (src/demo is compiled into those builds' unit tests only).
+     */
+    @Test
+    @Config(sdk = [34])
+    fun `a build without Play ships no demo`() {
+        assumeFalse("the Google Play build carries the demo on purpose", BuildConfig.STORE_UPDATES)
+        assertNull(com.tmplayer.data.createDemoEntry())
+        assertNull(Store.demo)
+        val info = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES,
+        )
+        val components = info.activities.orEmpty().map { it.name } + info.services.orEmpty().map { it.name }
+        assertTrue(components.toString(), components.none { it.startsWith("com.tmplayer.demo.") })
+        val shipped = listOf(File("src/main"), File("src/noplay/java"), File("src/fdroid"))
+            .filter { it.isDirectory }
+            .flatMap { dir -> dir.walk().filter { it.isFile && (it.extension == "kt" || it.extension == "java" || it.extension == "xml") }.toList() }
+        assertTrue("found the sources", shipped.size > 100)
+        val named = Regex("""com\.tmplayer\.demo|\bDemo(Session|Activity|PlayerActivity|DownloadService|Downloads|Clip)\b""")
+        val offenders = shipped.filter { named.containsMatchIn(it.readText()) }
+        assertTrue(offenders.toString(), offenders.isEmpty())
+    }
+
+    @Test
+    @Config(sdk = [34])
+    fun `the Play build declares the demo's screens and download service, none exported`() {
+        assumeTrue("only the Google Play build has the demo", BuildConfig.STORE_UPDATES)
+        assertSame(com.tmplayer.demo.DemoSession, com.tmplayer.data.createDemoEntry())
+        assertSame(com.tmplayer.demo.DemoSession, Store.demo)
+        val pm = context.packageManager
+        for (type in listOf(com.tmplayer.demo.DemoActivity::class.java, com.tmplayer.demo.DemoPlayerActivity::class.java)) {
+            assertFalse(type.name, pm.getActivityInfo(ComponentName(context, type), 0).exported)
+        }
+        assertEquals(R.style.Theme_TMPlayer_Player, pm.getActivityInfo(ComponentName(context, com.tmplayer.demo.DemoPlayerActivity::class.java), 0).theme)
+        // Its own task and singleTask, so a tap on the launcher icon (MainActivity is singleTask) cannot clear it.
+        val demo = pm.getActivityInfo(ComponentName(context, com.tmplayer.demo.DemoActivity::class.java), 0)
+        val main = pm.getActivityInfo(ComponentName(context, com.tmplayer.MainActivity::class.java), 0)
+        assertEquals(ActivityInfo.LAUNCH_SINGLE_TASK, demo.launchMode)
+        assertNotEquals(main.taskAffinity, demo.taskAffinity)
+        // A left demo must not stay in Recents: its card would start a new demo from the sign in's back.
+        assertTrue(demo.flags and ActivityInfo.FLAG_AUTO_REMOVE_FROM_RECENTS != 0)
+        val service = pm.getServiceInfo(ComponentName(context, com.tmplayer.demo.DemoDownloadService::class.java), 0)
+        assertFalse(service.exported)
+        assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
+    }
+}

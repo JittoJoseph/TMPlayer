@@ -1,12 +1,14 @@
 package com.tmplayer
 
+import com.tmplayer.ui.components.ToastKind
 import com.tmplayer.ui.components.TopMessageHost
 import androidx.compose.ui.zIndex
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.enableEdgeToEdge
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.activity.compose.LocalActivity
@@ -34,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.material3.Text
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -44,7 +47,16 @@ import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -56,6 +68,7 @@ import com.tmplayer.data.AuthState
 import com.tmplayer.data.LegacyDownloads
 import com.tmplayer.data.LocalDownloads
 import com.tmplayer.i18n.L
+import com.tmplayer.ui.components.pageBackScale
 import com.tmplayer.i18n.Translator
 import com.tmplayer.platform.CoalescingTransferNotifier
 import com.tmplayer.data.CacheShelf
@@ -138,9 +151,9 @@ import com.tmplayer.ui.downloads.DownloadsScreen
 import com.tmplayer.ui.components.UiState
 import com.tmplayer.ui.components.ConnectionNotice
 import com.tmplayer.ui.components.ConnectionStatus
+import com.tmplayer.ui.components.tvPillSlot
 import com.tmplayer.ui.components.rememberToast
 import com.tmplayer.ui.onboarding.Setup
-import com.tmplayer.ui.onboarding.SetupAndTour
 import com.tmplayer.ui.onboarding.TourOnly
 import com.tmplayer.ui.update.UpdateDialog
 import com.tmplayer.ui.update.LinkQrDialog
@@ -151,27 +164,30 @@ import com.tmplayer.ui.settings.SettingsScreen
 import com.tmplayer.ui.settings.CoffeeDialog
 import com.tmplayer.ui.settings.LanguageDialog
 import com.tmplayer.ui.settings.LanguageNoticeCard
+import com.tmplayer.ui.onboarding.TipsCard
+import com.tmplayer.ui.settings.LayoutNudgeHost
 import com.tmplayer.ui.settings.WhatsNewDialog
 import com.tmplayer.ui.i18n.rememberLanguageNotice
 import com.tmplayer.ui.i18n.rememberWhatsNew
 import com.tmplayer.data.WhatsNew
 import com.tmplayer.data.AppLocales
-import com.tmplayer.ui.settings.SupportDialog
 import com.tmplayer.ui.theme.TMPlayerTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import androidx.compose.runtime.snapshotFlow
 import com.tmplayer.data.guardedLifecycleScope as lifecycleScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** How long a first press of Back stays armed before it is forgotten. */
-private const val EXIT_WINDOW_MS = 2_000L
-
 /**
  * The mandatory chat choice's picker ([com.tmplayer.data.ChatsGate]) keeps its view model under
- * this fixed run, apart from every opening from Settings, so a rotation mid-choice keeps the ticks.
+ * this run (counting down by one for each time the gate is answered), apart from every opening
+ * from Settings, so a rotation mid-choice keeps the ticks and a later sign in starts clean.
  */
 private const val GATE_RUN = -1
 
@@ -183,12 +199,9 @@ private const val GATE_RUN = -1
  * before the viewer has decided their press was missed.
  */
 
-/** A small store for asks that happen once per install, and so are not settings or in backups. */
-private const val ONCE_PREFS = "once"
-private const val ASKED_NOTIFICATIONS = "asked_notifications"
 
 /** Where the user is. Deliberately three screens deep and no more. */
-private sealed interface Screen {
+internal sealed interface Screen {
     data object Chats : Screen
     data class Media(val chat: ChatSummary) : Screen
     data object Settings : Screen
@@ -206,7 +219,7 @@ private sealed interface Screen {
  * needs restored, so only the fields the media screen actually reads are written down and the row
  * is rebuilt from them. The picture reappears the moment the chat list lands.
  */
-private val ScreenSaver = listSaver<Screen, Any>(
+internal val ScreenSaver = listSaver<Screen, Any>(
     save = { screen ->
         when (screen) {
             is Screen.Chats -> listOf(SCREEN_CHATS)
@@ -242,6 +255,85 @@ private val ScreenSaver = listSaver<Screen, Any>(
         }
     },
 )
+
+/** The last window ground and 1-byte lock/launch flags, read synchronously on frame 1 before DataStore emits. */
+private const val LAUNCH_PREFS = "launch"
+private const val LAUNCH_GROUND = "ground"
+private const val LAUNCH_HAS_LOCK_ON_OPEN = "has_lock_on_open"
+private const val LAUNCH_OPEN_LAST_CHAT_PREFIX = "open_last_chat:"
+
+/**
+ * Synchronous 1-byte launch flags mirrored in [LAUNCH_PREFS] so unlocked sessions with
+ * `openLastChat == false` render cached [HomeRow]s on frame 1 (`0 ms`) without waiting on DataStore,
+ * while locked or uninitialized installs fail safe (`hasLockOnOpen == true`) until DataStore answers.
+ */
+internal object LaunchFastPrefs {
+    private var hooksInstalled = false
+
+    private fun openLastChatKey(folder: String?): String =
+        LAUNCH_OPEN_LAST_CHAT_PREFIX + (folder?.takeIf { it.isNotEmpty() } ?: "main")
+
+    fun install(context: android.content.Context) {
+        val app = context.applicationContext
+        SettingsStore.onLaunchFlagsChanged = { folder, hasLockOnOpen, openLastChat ->
+            val prefs = app.getSharedPreferences(LAUNCH_PREFS, android.content.Context.MODE_PRIVATE)
+            prefs.edit()
+                .putBoolean(LAUNCH_HAS_LOCK_ON_OPEN, hasLockOnOpen)
+                .putBoolean(openLastChatKey(folder), openLastChat)
+                .apply()
+        }
+        if (!hooksInstalled) {
+            hooksInstalled = true
+            com.tmplayer.data.Accounts.onPurge { purgedFolder ->
+                clearProfile(app, purgedFolder.ifEmpty { null })
+            }
+        }
+    }
+
+    /**
+     * True when app lock on open, kids lock, an active profile PIN, or the multi-profile launch
+     * picker requires gating before frame-1 cached Home can render, or when never recorded yet.
+     */
+    fun hasLockOnOpen(context: android.content.Context): Boolean {
+        val prefs = context.getSharedPreferences(LAUNCH_PREFS, android.content.Context.MODE_PRIVATE)
+        // Never recorded, or not a boolean (a damaged file): locked until the store answers.
+        val mirrored = runCatching { prefs.takeIf { it.contains(LAUNCH_HAS_LOCK_ON_OPEN) }?.getBoolean(LAUNCH_HAS_LOCK_ON_OPEN, true) }.getOrNull()
+        return mirrored != false || profileGates(com.tmplayer.data.Accounts.active, com.tmplayer.data.Accounts.book?.list?.value)
+    }
+
+    /** Whether the profiles ask first: the open one's PIN not entered yet, or the picker at launch. */
+    fun profileGates(active: com.tmplayer.data.Profile, list: com.tmplayer.data.AccountList?): Boolean =
+        (active.pin != null && !com.tmplayer.data.ProfileUnlock.isUnlocked(active.id)) ||
+            (list != null && com.tmplayer.data.ProfilePicker.atLaunch(list))
+
+    fun setHasLockOnOpen(context: android.content.Context, locked: Boolean) {
+        context.getSharedPreferences(LAUNCH_PREFS, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(LAUNCH_HAS_LOCK_ON_OPEN, locked)
+            .apply()
+    }
+
+    /** The mirrored "open the last chat" setting of [folder], or null before it was ever recorded. */
+    fun openLastChat(context: android.content.Context, folder: String?): Boolean? {
+        val prefs = context.getSharedPreferences(LAUNCH_PREFS, android.content.Context.MODE_PRIVATE)
+        val key = openLastChatKey(folder)
+        return runCatching { if (prefs.contains(key)) prefs.getBoolean(key, false) else null }.getOrNull()
+    }
+
+    fun setOpenLastChat(context: android.content.Context, folder: String?, enabled: Boolean) {
+        context.getSharedPreferences(LAUNCH_PREFS, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(openLastChatKey(folder), enabled)
+            .apply()
+    }
+
+    fun clearProfile(context: android.content.Context, folder: String?) {
+        context.getSharedPreferences(LAUNCH_PREFS, android.content.Context.MODE_PRIVATE)
+            .edit()
+            .remove(openLastChatKey(folder))
+            .apply()
+    }
+}
 
 private const val SCREEN_CHATS = "chats"
 private const val SCREEN_MEDIA = "media"
@@ -307,18 +399,51 @@ private data class RoomPrompt(
     val reclaimBytes: Long,
     val shortfallBytes: Long,
     val chatTitle: String,
-    /** Low storage mode is off and the video would stream, so the message names the mode. */
+    /** Playing videos is on Download while playing and the video would stream, so the message names Stream. */
     val lowStorageOff: Boolean = false,
 )
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+
+    // The TV resources follow the app's layout, not only the system's UI mode (HX78).
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(newBase)
+        FormFactor.uiModeOverride(newBase)?.let { wanted ->
+            runCatching { applyOverrideConfiguration(wanted) }
+                .onFailure { com.tmplayer.platform.Logger.w("tm-form", "ui mode override failed", it) }
+            forcedTv = FormFactor.isTv(newBase)
+        }
+    }
+
+    /** The TV layout on a device the system does not call a TV: a box, or a tablet set to TV (HX78). */
+    private var forcedTv = false
+
+    /**
+     * Google Play's consent screen for an in-app update (StoreUpdates, the Play build only). Registered
+     * with the activity, not with the dialog, so a result that arrives after the dialog closed is
+     * still heard.
+     */
+    private val storeUpdateLauncher = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result -> com.tmplayer.data.Store.updates.onFlowResult(result.resultCode) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        com.tmplayer.platform.Logger.i(
+            "tm-form",
+            "MainActivity ui mode type=${resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK}",
+        )
+        // The TV layout is drawn for a landscape screen; a phone or tablet set to it turns to one.
+        if (forcedTv) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         // Asked for rather than inherited. API 35 and above draws behind the bars anyway, but the
         // stick and half the phones this runs on are older, so this makes the two the same
         // everywhere. Every screen already handles its own insets.
         enableEdgeToEdge()
+        // The launch splash, before super.onCreate (the library swaps the theme back to
+        // Theme.TMPlayer there). Nothing holds it: it leaves on the first frame of the app, never on
+        // TDLib or the network, so what the viewer waits on is drawn behind it (HomeCache's rows).
+        installSplashScreen()
         super.onCreate(savedInstanceState)
+        if (Updates.viaStore) com.tmplayer.data.Store.updates.attach(storeUpdateLauncher)
         // `--ez lowend true` on a debug build: the low-end device verdict, short of memory and of
         // storage, so the setup step, the Settings card and the hint can be seen anywhere (CP68).
         if (BuildConfig.DEBUG && intent?.hasExtra("lowend") == true) {
@@ -331,6 +456,8 @@ class MainActivity : ComponentActivity() {
             com.tmplayer.ui.browse.DebugFakeChats.on = intent.getBooleanExtra("fakechats", false)
         }
         Td.start(this)
+        // A PIN profile stays out of the recents screen (HX88).
+        com.tmplayer.ui.profiles.SecureWindow.follow(this)
         // A debug or promo build can force the support card on, to check it by eye:
         // `adb shell am start -n com.tmplayer/.MainActivity --ez support_reminder true`.
         if (BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_SUPPORT_REMINDER, false) == true) {
@@ -352,6 +479,17 @@ class MainActivity : ComponentActivity() {
             }
         }
         noteRequestedScreen(intent)
+        LaunchFastPrefs.install(this)
+        // The retired mini player switch (T12): an old stored value is dropped, never read.
+        lifecycleScope.launch { val _ = runCatching { SettingsStore(this@MainActivity).dropRetiredMiniPlayer() } }
+        // The window's ground from the theme the viewer chose, before the first frame (WP-44): the launch
+        // resource follows the system's night mode only, so a dark choice under a light system (or the
+        // reverse) flashed the wrong colour for a few frames. Mirrored from the shell's own ground below,
+        // one synchronous read of a small file. A television paints its own ground and keeps none.
+        if (!FormFactor.isTv(this)) {
+            val ground = getSharedPreferences(LAUNCH_PREFS, MODE_PRIVATE).getInt(LAUNCH_GROUND, 0)
+            if (ground != 0) window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(ground))
+        }
         setContent {
             TMPlayerTheme {
                 // Shared screens (a video's copies) open their sheets as the phone's own sheet.
@@ -361,14 +499,44 @@ class MainActivity : ComponentActivity() {
                     // Where each tap lands, for a page it opens to grow out of (see PageMotion).
                     // On a TV, banners and lines with buttons are reached from the screen's edge (HX22).
                     androidx.compose.foundation.layout.Box(androidx.compose.ui.Modifier.fillMaxSize().noteTouchOrigin().tvReachRoot()) {
+                        // What sits over the gate shows only while the open profile's shell does (HX88).
+                        val shellShown = com.tmplayer.ui.lock.profileShellShown(
+                            androidx.compose.runtime.remember { com.tmplayer.ui.profiles.AndroidProfiles.flow(this@MainActivity) },
+                        )
                         // The last runs crashed as they started: the question alone, then the shell.
                         val holding by CrashReports.holdShell.collectAsStateWithLifecycle()
                         // On a remote, a list keeps still while the focused item is in full view.
                         com.tmplayer.ui.components.StillWhenVisible(enabled = !com.tmplayer.ui.components.isTouch()) {
-                            if (holding) StartupCrashQuestion() else Root()
+                            // Trailers play in the app's own full screen player (TRAILERS-PLAN T3), from every detail page.
+                            // The profiles (HX88): Who's watching? at launch with two or more, the
+                            // shell keyed on the open profile. One profile: Root as it always was.
+                            // Trailers, offline downloads and title reports inside the profiles, keyed
+                            // on the open profile like the shell: a switch or a lock closes them, and
+                            // nothing of one profile is drawn over the PIN pad or the next profile.
+                            if (holding) StartupCrashQuestion() else ProfilesRoot {
+                                com.tmplayer.ui.trailer.TrailerPlayerRoot {
+                                    com.tmplayer.ui.browse.OfflineDownloadsHost { com.tmplayer.ui.sponsor.SponsorRoot { Root() } }
+                                }
+                            }
+                            // Once per safe start, over the shell, after any crash question is answered.
+                            if (!holding) SafeModeNotice()
                         }
                         // Messages at the top, clear of the floating bar and the buttons at the foot.
-                        TopMessageHost()
+                        TopMessageHost(suppressed = !shellShown)
+                        // The layout nudge (HX78), over every screen: a box shown the touch layout
+                        // meets it on the sign in screen already.
+                        LayoutNudgeHost()
+                        // "Wrong title?" and the question after a rename (N1): one place, over every
+                        // screen, so it outlives the page whose rename asked it.
+                        // Over everything as before, but only while the open profile's shell is
+                        // what shows (HX88): never over its PIN or the picker, and keyed on the open
+                        // profile, so a report never carries over a switch. One profile: as before.
+                        if (shellShown) {
+                            val openFolder by com.tmplayer.data.Accounts.activeFolder.collectAsStateWithLifecycle()
+                            androidx.compose.runtime.key(openFolder) {
+                                com.tmplayer.ui.components.TitleReportHost(tvPanel = { st, actions -> com.tmplayer.ui.components.TitleReportTvPanel(st, actions) })
+                            }
+                        }
                     }
                 }
             }
@@ -398,6 +566,11 @@ class MainActivity : ComponentActivity() {
         // An entry published before the kids lock went on (CP57) still names its chat; one the
         // lock leaves out opens the app instead of the video.
         lifecycleScope.launch {
+            // The app lock that asks when the app opens: a tap on the widget (or a Play next entry)
+            // that was drawn before the lock went on must not open a video past it. The app opens on
+            // its lock instead, and the next tap, from a widget now drawn locked, goes through it.
+            val lock = runCatching { SettingsStore(this@MainActivity).appLock.first() }.getOrNull()
+            if (lock?.onOpen == true && !AppLockSession.unlocked.value) return@launch
             if (!com.tmplayer.data.KidsLock.allows(com.tmplayer.data.ChatGate.awaitReady(), video.chatId)) return@launch
             // Known gone from Telegram this session (HX21) and not downloaded: the app says so
             // rather than opening a player that can only fail. The row itself goes with the entry.
@@ -429,13 +602,22 @@ class MainActivity : ComponentActivity() {
         lastInputAt = android.os.SystemClock.elapsedRealtime()
     }
 
+    override fun onDestroy() {
+        if (Updates.viaStore) com.tmplayer.data.Store.updates.attach(null)
+        super.onDestroy()
+    }
+
     override fun onResume() {
         super.onResume()
+        // Play's update may have downloaded while the app was away, or an immediate one stalled.
+        if (Updates.viaStore) com.tmplayer.data.Store.updates.onResume()
         // Back from the player (or never left): no press of Play is still on its way.
         com.tmplayer.ui.components.PlayPress.end()
+        // A tap on the launcher icon while the reviewer demo is open: the demo, not this sign in.
+        com.tmplayer.data.Store.demo?.bringBack(this)
         lifecycleScope.launch {
             val store = SettingsStore(this@MainActivity)
-            runCatching { AppLocales.adopt(this@MainActivity, store.language.first())?.let { store.setLanguage(it) } }
+            val _ = runCatching { AppLocales.adopt(this@MainActivity, store.language.first())?.let { store.setLanguage(it) } }
         }
     }
 
@@ -454,11 +636,14 @@ class MainActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         debugHangOnInput(event.action == android.view.KeyEvent.ACTION_DOWN)
+        // A remote on the touch layout: offer the TV one (HX78). The key still goes through.
+        val _ = runCatching { com.tmplayer.ui.settings.LayoutNudge.onKey(this, event) }
         return super.dispatchKeyEvent(event)
     }
 
     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
         debugHangOnInput(event.actionMasked == android.view.MotionEvent.ACTION_DOWN)
+        val _ = runCatching { com.tmplayer.ui.settings.LayoutNudge.onTouch(this, event) }
         return super.dispatchTouchEvent(event)
     }
 
@@ -469,14 +654,37 @@ class MainActivity : ComponentActivity() {
      * television, whose remote has a Back of its own.
      */
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (SearchKeyGuard.swallows(keyCode)) return true
         if (keyCode == android.view.KeyEvent.KEYCODE_ESCAPE && !FormFactor.isTv(this)) {
             event.startTracking()
+            return true
+        }
+        // Ctrl+A in a chat's grid ticks every video it has loaded (a tablet or Chromebook keyboard, as
+        // on the desktop). Not in a text field: the field has focus and takes the key before it comes here.
+        if (keyCode == android.view.KeyEvent.KEYCODE_A && event.isCtrlPressed && !FormFactor.isTv(this) &&
+            com.tmplayer.ui.browse.GridKeys.askSelectAll()
+        ) {
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (SearchKeyGuard.swallows(keyCode)) return true
+        // The remote's Menu key, when no screen took it (a tile's actions do, so does the bar). On a
+        // television with the bar on screen it opens the account's menu for every profile count (WP-02:
+        // an empty Home, the carousel's background, a page where nothing claims Menu), the picker being
+        // a button of it. Where no bar is shown (Settings, a phone) it is the profiles, with two or
+        // more on this device (HX88); one profile: the key does what it always did.
+        if (keyCode == android.view.KeyEvent.KEYCODE_MENU) {
+            val flow = com.tmplayer.ui.profiles.AndroidProfiles.flow(this)
+            val free = flow == null || (flow.entered && !flow.asked)
+            if (free && com.tmplayer.ui.browse.TvBarSignals.askAccountMenu()) return true
+            if (flow != null && com.tmplayer.data.ProfilePicker.atLaunch(flow.switcher.profiles.value) && flow.entered && !flow.asked) {
+                flow.ask()
+                return true
+            }
+        }
         if (keyCode == android.view.KeyEvent.KEYCODE_ESCAPE && !FormFactor.isTv(this)) {
             if (event.isTracking && !event.isCanceled) onBackPressedDispatcher.onBackPressed()
             return true
@@ -508,6 +716,19 @@ class MainActivity : ComponentActivity() {
                 intent.action = Intent.ACTION_MAIN
             }
         }
+        // A link shared to TMPlayer (WP-42): the first Telegram link in the text goes to the link flow; a
+        // text with none is answered with what TMPlayer opens. Taken off the intent like a VIEW.
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty().take(MAX_SHARED_TEXT)
+            val link = com.tmplayer.data.TelegramLinks.find(shared)
+            if (link != null) {
+                com.tmplayer.ui.browse.LinkRequests.ask(link)
+            } else {
+                com.tmplayer.ui.components.showMessage(this, L.linkShareNotALink)
+            }
+            intent.removeExtra(Intent.EXTRA_TEXT)
+            intent.action = Intent.ACTION_MAIN
+        }
         // A new videos notification: the chat it is about, or the list (0). Taken off the intent,
         // so a rotation does not open it again.
         if (intent?.hasExtra(com.tmplayer.data.BackgroundChecks.EXTRA_OPEN_CHAT) == true) {
@@ -515,10 +736,12 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(com.tmplayer.data.BackgroundChecks.EXTRA_OPEN_CHAT)
         }
         val asked = intent?.getStringExtra(EXTRA_OPEN) ?: return
-        // The sponsor reminder: the Buy Me a Coffee window, once the shell is free for it.
+        // The sponsor reminder: the Buy Me a Coffee window, once the shell is free for it. Any app
+        // can send this extra, so a build without the notification (Play) opens nothing; the
+        // kids lock and a PIN profile are checked again when the window would open.
         if (asked == com.tmplayer.data.BackgroundChecks.OPEN_SUPPORT) {
             intent.removeExtra(EXTRA_OPEN)
-            SupportReminder.requestOpen()
+            if (SupportReminder.mayOpenFromIntent()) SupportReminder.requestOpen()
             return
         }
         requestedScreen.value = asked
@@ -532,6 +755,9 @@ class MainActivity : ComponentActivity() {
 
         /** Which screen a launch is asking for, when it is asking for one. */
         const val EXTRA_OPEN = "com.tmplayer.extra.OPEN"
+
+        /** A shared text longer than this is cut before it is searched for a link: nothing outside is trusted to be small. */
+        private const val MAX_SHARED_TEXT = 8_000
 
         /** Debug and promo builds only: show the support card now. See [SupportReminder.forced]. */
         const val EXTRA_SUPPORT_REMINDER = "support_reminder"
@@ -593,7 +819,41 @@ class MainActivity : ComponentActivity() {
  * tip. A sign out still empties them, through the auth effect in [Root].
  */
 private object ShellViewModels : ViewModelStoreOwner {
-    override val viewModelStore = ViewModelStore()
+    private var profile: String? = null
+    private var store = ViewModelStore()
+
+    /**
+     * The open profile's (HX88): a switch clears the last profile's view models, so the chat list
+     * and Home are built again for the profile the shell is now keyed on, never shown from the
+     * last one's memory.
+     */
+    override val viewModelStore: ViewModelStore
+        get() = synchronized(this) {
+            val now = com.tmplayer.data.Accounts.active.id
+            if (profile != null && profile != now) {
+                store.clear()
+                store = ViewModelStore()
+            }
+            profile = now
+            store
+        }
+}
+
+/**
+ * [content] behind the profiles (HX88, [com.tmplayer.ui.lock.ProfilesGate]): the picker at launch
+ * with two profiles or more, and the shell keyed on the open profile. With one, nothing changes.
+ */
+@Composable
+private fun ProfilesRoot(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val flow = remember { com.tmplayer.ui.profiles.AndroidProfiles.flow(context) }
+    val auth by Td.auth.collectAsStateWithLifecycle()
+    com.tmplayer.ui.lock.ProfilesGate(
+        flow,
+        signInStep = Setup.isSignInStep(auth),
+        sendLogs = { com.tmplayer.ui.settings.SendLogsButton() },
+        content = content,
+    )
 }
 
 @Composable
@@ -641,6 +901,8 @@ private fun Root() {
             return@LaunchedEffect
         }
         activity?.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(ground.toArgb()))
+        // Kept for the next cold start (onCreate reads it before the first frame).
+        activity?.getSharedPreferences(LAUNCH_PREFS, android.content.Context.MODE_PRIVATE)?.edit()?.putInt(LAUNCH_GROUND, ground.toArgb())?.apply()
     }
 
     // The setup after sign in (CP67), armed by a sign in screen. False until the store answers,
@@ -648,18 +910,24 @@ private fun Root() {
     val setupPending by settings.setupPending.collectAsStateWithLifecycle(initialValue = false)
     // The quick tour (CP69). Done until the store answers, so the offer never flashes up.
     val tourState by settings.tourState.collectAsStateWithLifecycle(initialValue = SettingsStore.TourState.Done)
+    // Settings' "Run the setup again": the one question asked again as the ordinary picker.
+    val setupReplay by settings.setupReplay.collectAsStateWithLifecycle(initialValue = false)
+    // The first run's last page, the sponsor card, once the chats step is over.
+    val setupCard by settings.setupCard.collectAsStateWithLifecycle(initialValue = false)
     // The favourites the kids lock lets through, as the Favourites tab lists them, so every count
     // of them (the badge, Clear all) says the same number.
     val storedFavorites by settings.favorites.collectAsStateWithLifecycle(initialValue = emptySet())
-    // The Favourites tab lists the starred chats the gate shows: the kids lock and the chats
-    // the viewer added (HX27). A star on a chat they removed stays stored, for when it is back.
-    val allowedChats by com.tmplayer.data.ChatGate.browsing.collectAsStateWithLifecycle()
+    // The Favourites tab lists the starred chats the kids lock shows, whether or not the viewer
+    // added the chat in the picker (HX86): a star is their own act, in "All chats" and in picks.
+    val allowedChats by com.tmplayer.data.ChatGate.allowed.collectAsStateWithLifecycle()
     val favorites = remember(storedFavorites, allowedChats) { com.tmplayer.data.KidsLock.favourites(storedFavorites, allowedChats) }
     val watchProgress by settings.watchProgress.collectAsStateWithLifecycle(initialValue = emptyMap())
     val continueWatching by settings.continueWatching.collectAsStateWithLifecycle(initialValue = emptyList())
     val watchedVideos by watchedStore.watched.collectAsStateWithLifecycle(initialValue = emptyMap())
     val watchedHistory by watchedStore.history.collectAsStateWithLifecycle(initialValue = emptyList())
     val watchLater by watchedStore.watchLater.items.collectAsStateWithLifecycle(initialValue = emptyList())
+    // The named lists (HX43): Home's rows of them and the lists' page.
+    val namedLists by watchedStore.lists.visible.collectAsStateWithLifecycle(initialValue = null)
     val lastChatId by settings.lastChatId.collectAsStateWithLifecycle(initialValue = 0L)
     val openLastChat by settings.openLastChat.collectAsStateWithLifecycle(initialValue = false)
     val minSize by settings.minSizeBytes.collectAsStateWithLifecycle(initialValue = SizeFilter.DEFAULT_MIN)
@@ -679,23 +947,44 @@ private fun Root() {
     // never flash up over an app that has no PIN.
     val appLock by settings.appLock.collectAsStateWithLifecycle(initialValue = null)
     val appUnlocked by AppLockSession.unlocked.collectAsStateWithLifecycle()
-    // Settings asks once per visit: back to the chats and it asks again.
-    var settingsUnlocked by rememberSaveable { mutableStateOf(false) }
-    // Leaving the app locks the session, and Settings with it: whoever opens the app next, or
-    // the activity restored after the process died, must not find Settings already open.
-    LaunchedEffect(appUnlocked) {
-        if (!appUnlocked) settingsUnlocked = false
+    val activeProfileFolder by com.tmplayer.data.Accounts.activeFolder.collectAsStateWithLifecycle()
+    val launchHasLock = remember(activeProfileFolder, appUnlocked) { LaunchFastPrefs.hasLockOnOpen(context) }
+    val launchOpenLastChat = remember(activeProfileFolder) { LaunchFastPrefs.openLastChat(context, activeProfileFolder) }
+    LaunchedEffect(appLock) {
+        val lock = appLock ?: return@LaunchedEffect
+        LaunchFastPrefs.setHasLockOnOpen(context, lock.onOpen || lock.kids)
     }
+    // Mirrored from the store itself, not from [openLastChat]: that one reads false until the store
+    // answers, and writing it would make the next launch skip the jump into the last chat.
+    LaunchedEffect(activeProfileFolder) {
+        val stored = runCatching { settings.openLastChat.first() }.getOrNull() ?: return@LaunchedEffect
+        LaunchFastPrefs.setOpenLastChat(context, activeProfileFolder, stored)
+    }
+    // Settings asks once per visit (SettingsUnlock, process wide: a rotation keeps it, a process
+    // that died asks again). Leaving Settings for anything but its own pages locks it, and so does
+    // the app leaving the screen whatever the lock's options (App.LockOnLeave, SEC-03).
+    val settingsUnlocked by com.tmplayer.data.SettingsUnlock.unlocked.collectAsStateWithLifecycle()
 
     val toast = rememberToast()
+    val historyRemoval = com.tmplayer.ui.browse.rememberHistoryRemoval()
+    val touch = com.tmplayer.ui.components.isTouch()
+    var markWatchedAsk by remember { mutableStateOf<Triple<MediaItem, String, () -> Unit>?>(null) }
 
     // The update check, on every launch and before sign in too: ten seconds after the first
     // frame, then every six hours (see UpdateScheduler). Nothing is said unless there is genuinely
     // a newer release; the drawer and the rail are where it turns up.
-    val updateState by Updates.state.collectAsStateWithLifecycle()
+    val updateState = Updates.state.collectAsStateWithLifecycle()
     var showUpdate by remember { mutableStateOf(false) }
     val updates = remember { updateScheduler(context) }
     LaunchedEffect(Unit) {
+        // The Play build asks Play, which onResume already did on the way in; a TV left on for days
+        // asks again every six hours, as the GitHub check does.
+        if (Updates.viaStore) {
+            while (true) {
+                delay(UpdateScheduler.REPEAT_MS)
+                val _ = runCatching { com.tmplayer.data.Store.updates.check(skipped = settings.updatePrefs.skippedVersion()) }
+            }
+        }
         // Never in a build a store keeps up to date (Updates.enabled, the F-Droid build).
         if (!Updates.enabled) return@LaunchedEffect
         withFrameNanos { }
@@ -703,8 +992,15 @@ private fun Root() {
     }
     // Whatever stage the update is at, the item stays and reopens the popup. A skipped version
     // that Settings re-offered stays out of the drawer and the rail.
-    val offeredUpdate = updateState.release?.version
-        ?.takeUnless { (updateState as? UpdateState.Available)?.skipped == true }
+    // Read through a derived value: the download's progress moves this state a whole percent at a
+    // time, and read here in the body it recomposed the whole shell on every step (an ANR in
+    // Root on a TV box during an update). The version only changes when the offer does.
+    val offeredUpdate by remember {
+        derivedStateOf {
+            val now = updateState.value
+            now.release?.version?.takeUnless { (now as? UpdateState.Available)?.skipped == true }
+        }
+    }
     // Given the settings store so the chat list can paint from the last sync's snapshot before
     // TDLib has finished opening its database. Held by the process rather than the activity, as is
     // Home below: the system destroys this activity behind the player whenever it is short of
@@ -722,18 +1018,46 @@ private fun Root() {
     // asked before the app, once the setup is done. While it is up (or briefly waits for the chat
     // list), nothing of the shell's own is offered: no update popup, What's new, language card,
     // tour offer or support prompt over or before it.
-    val chatsGate = com.tmplayer.ui.browse.rememberChatsGate(chatsViewModel, setupPending)
+    val gateMove = com.tmplayer.ui.browse.rememberChatsGate(chatsViewModel, setupPending, signedIn = auth is AuthState.Ready)
+    // While the setup is armed it is the one question (SetupFlow), shown through the same gate
+    // bookkeeping: the question is a shown gate, every wait a wait.
+    val setupFlow = com.tmplayer.ui.browse.rememberSetupFlow(chatsViewModel, setupPending, setupReplay, signedIn = auth is AuthState.Ready, card = setupCard)
+    val chatsGate = if (setupPending) com.tmplayer.data.SetupFlow.toMove(setupFlow) else gateMove
     val gateUp = com.tmplayer.data.ChatsGate.up(chatsGate)
+    // The gate's picker model lives in the activity under its run. Once the gate has been answered
+    // the next one gets a new run, so a second sign in in this process (Sign out does not recreate
+    // the activity) meets a fresh picker, not the saved one of the old account, whose Done
+    // returned at once and did nothing.
+    var gateRun by rememberSaveable { mutableStateOf(GATE_RUN) }
+    var gateShown by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(chatsGate) {
+        val next = com.tmplayer.data.ChatsGate.advance(com.tmplayer.data.ChatsGate.Run(gateRun, gateShown), chatsGate)
+        gateRun = next.run
+        gateShown = next.shown
+    }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val inShell = auth is AuthState.Ready && !setupPending && !gateUp && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
     // The popup follows the item, once per version, two seconds after it appears. Not over the
     // sign in screens and not over the player (another activity, which leaves this one stopped):
     // either way the wait starts again once the shell is in front.
-    LaunchedEffect(offeredUpdate, inShell) {
+    // Play's update that is downloaded and waits for a restart asks again, once for each launch of
+    // the shell, whatever the once-per-version rule says: leaving it holds the space it took.
+    val storeWaiting by remember { derivedStateOf { updateState.value is UpdateState.Downloaded } }
+    var restartAsked by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(offeredUpdate, inShell, storeWaiting) {
         val version = offeredUpdate ?: return@LaunchedEffect
         if (!inShell) return@LaunchedEffect
         delay(UpdateScheduler.POPUP_DELAY_MS)
-        if (updates.shouldPopUp(version)) {
+        if (Updates.viaStore && storeWaiting && !restartAsked) {
+            restartAsked = true
+            showUpdate = true
+            return@LaunchedEffect
+        }
+        // Play's update that has only just reached Play does not interrupt: the dot says it, and the
+        // dialog opens by itself after a few days or at once for an important one (StoreUpdatePolicy).
+        val storeOk = !Updates.viaStore ||
+            com.tmplayer.data.Store.updates.offer.value?.let(com.tmplayer.data.StoreUpdatePolicy::popsUp) != false
+        if (storeOk && updates.shouldPopUp(version)) {
             updates.popupShown(version)
             showUpdate = true
         }
@@ -750,7 +1074,7 @@ private fun Root() {
     LaunchedEffect(inShell) {
         if (!inShell) return@LaunchedEffect
         val updated = runCatching { com.tmplayer.data.AfterUpdate.onLaunch(context) }.getOrNull() ?: return@LaunchedEffect
-        toast(com.tmplayer.i18n.L.updateUpdatedTo(version = updated))
+        toast(com.tmplayer.i18n.L.updateUpdatedTo(version = updated), ToastKind.Success)
     }
     var changelogQr by remember { mutableStateOf(false) }
 
@@ -766,31 +1090,35 @@ private fun Root() {
             newVideoOffer = true
         }
     }
+    // Retired first-run steps are folded away, once per launch and for each profile that becomes active.
+    LaunchedEffect(activeProfileFolder) { val _ = runCatching { settings.retireOldKeys() } }
     var supportCounters by remember { mutableStateOf(SupportReminder.Counters()) }
-    var supporting by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) { runCatching { settings.noteSupportFirstSeen(System.currentTimeMillis()) } }
+    // The phone's and tablet's sponsor flow (S3a); null on a television, which keeps its window.
+    val sponsor = com.tmplayer.ui.sponsor.LocalSponsor.current
+    LaunchedEffect(Unit) { val _ = runCatching { settings.noteSupportFirstSeen(System.currentTimeMillis()) } }
     // Finished videos are counted here, in the process, so a watch counts even while a screen is
     // being rebuilt behind the player.
-    // The notification permission, asked for once, after the first video watched to the end: the
-    // notifications that are on from the start (new episodes, downloads, low storage, updates, the
-    // support ask) can only reach someone who has allowed them, and launch is the wrong moment.
+    // The notification permission is asked in context, once ([com.tmplayer.data.FirstUseAsks]): at the first
+    // download that starts, or at the first video watched to the end, whichever comes first, with one line
+    // on why. The notifications that are on from the start (new episodes, downloads, low storage, updates,
+    // the support ask) can only reach someone who has allowed them, and launch is the wrong moment.
+    // The answer is read (WP-38): the "asked" mark is written when it comes, not before the question,
+    // and the downloads' and Settings' asks go through the same launcher ([NotificationAsk]). The
+    // registry takes it at composition, ahead of anything that can ask.
     val askNotifications = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
-    ) { }
+    ) { granted -> com.tmplayer.data.NotificationAsk.answered(context, granted) }
+    androidx.compose.runtime.DisposableEffect(askNotifications) {
+        com.tmplayer.data.NotificationAsk.launcher = {
+            askNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        onDispose { com.tmplayer.data.NotificationAsk.launcher = null }
+    }
     LaunchedEffect(Unit) {
         SupportReminder.finished.collect { done ->
-            runCatching { settings.noteSupportCompleted(done.key, done.at) }
-            if (
-                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
-                !FormFactor.isTv(context) &&
-                !com.tmplayer.data.BackgroundChecks.canNotify(context)
-            ) {
-                val once = context.getSharedPreferences(ONCE_PREFS, android.content.Context.MODE_PRIVATE)
-                if (!once.getBoolean(ASKED_NOTIFICATIONS, false)) {
-                    once.edit().putBoolean(ASKED_NOTIFICATIONS, true).apply()
-                    runCatching { askNotifications.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
-                }
-            }
+            val _ = runCatching { settings.noteSupportCompleted(done.key, done.at) }
+            // The shell asks the first use questions once it is back on the list ([FirstUseAsks]).
+            com.tmplayer.data.FirstUseAsks.videoFinished(done.at)
         }
     }
 
@@ -798,7 +1126,12 @@ private fun Root() {
     // as paused rows. Waits for TDLib, because restoring asks it how much of each file is actually
     // on disk, and a queue restored against a closed database would claim every video was at zero.
     LaunchedEffect(auth) {
-        if (auth is AuthState.Ready) OfflineDownloads.restore(context)
+        if (auth is AuthState.Ready) {
+            OfflineDownloads.restore(context)
+            // A switch away left this profile's downloads paused, as a restart does (HX88): the
+            // viewer resumes them. What earlier builds kept to resume by itself goes.
+            com.tmplayer.ui.profiles.PausedForSwitch.clearOldCopy(context)
+        }
     }
 
     // Downloads from before they had a folder, moved into it once, after sign in: it asks TDLib
@@ -811,7 +1144,7 @@ private fun Root() {
             runCatching {
                 LegacyDownloads(
                     settings = settings,
-                    downloadsDir = { AndroidPaths(context).downloadsDir },
+                    downloadsDir = { com.tmplayer.data.AndroidStorage.profileDownloadsDir(context) },
                     notifier = CoalescingTransferNotifier(AndroidTransferNotifier(context)),
                 ).migrateOnce()
             }.getOrNull()
@@ -822,7 +1155,7 @@ private fun Root() {
     // A download finishing, said in the window too. A television shows apps like this one no
     // notification shade, so without this the end of a download would pass unremarked there.
     LaunchedEffect(Unit) {
-        AndroidTransferNotifier.completions.collect { title -> toast(s.mainDownloaded(title = title)) }
+        AndroidTransferNotifier.completions.collect { title -> toast(s.mainDownloaded(title = title), ToastKind.Success) }
     }
 
     // Half-watched entries that can no longer be turned into a card are swept once per launch.
@@ -849,7 +1182,20 @@ private fun Root() {
         ) { forgotten -> withContext(Dispatchers.Main) { toast(com.tmplayer.data.GoneVideos.message(forgotten)) } }
     }
 
-    val chatsState by chatsViewModel.state.collectAsStateWithLifecycle()
+    // Held as a State and read only where it is used (the browser, the effects below, Home's rows),
+    // never in this body: a busy account changes the chat list on every post (an unread count, a
+    // reorder), and each read here recomposed the whole shell, two thousand lines of it, on the
+    // main thread of a weak TV box until the input wait ran out (HX81, Sentry 161627449).
+    val chatsState = chatsViewModel.state.collectAsStateWithLifecycle()
+    val chatList = remember {
+        derivedStateOf(androidx.compose.runtime.referentialEqualityPolicy()) {
+            // With the starred chats the viewer did not add (HX86): Home's starred rows and the
+            // lookups by id read them too. Chats itself lists BrowseData.chats alone.
+            (chatsState.value as? UiState.Content)?.value?.withStarred.orEmpty()
+        }
+    }
+    // Whether the list is still arriving, the one thing the launch's jumps wait on.
+    val chatsLoading by remember { derivedStateOf { chatsState.value is UiState.Loading } }
     // Home's rows, fetched a row at a time as they come on screen, with the size limits a chat's
     // grid uses.
     val homeViewModel: HomeViewModel = viewModel(
@@ -862,6 +1208,8 @@ private fun Root() {
                     cached = true,
                     // Home's refetches wait while a video plays (see HomeViewModel's busy).
                     busy = { com.tmplayer.data.WatchCache.anyPlaying() },
+                    // Home drawn from the disk before Telegram is ready asks for nothing until it is (EarlyHome).
+                    signedIn = { com.tmplayer.data.EarlyHome.signedIn(Td.auth.value) },
                 ) as T
         },
     )
@@ -903,7 +1251,27 @@ private fun Root() {
         }
     }
     val accountHeader by chatsViewModel.accountHeader.collectAsStateWithLifecycle()
-    val chats = (chatsState as? UiState.Content)?.value?.chats.orEmpty()
+    // The account's Telegram folders, chips on the Chats page; they arrive on TDLib's schedule.
+    val chatFolders by Td.folders.collectAsStateWithLifecycle()
+    val chatFolderStatus by chatsViewModel.folderStatus.collectAsStateWithLifecycle()
+    // The profiles (HX88): Switch profile in the account's menu with two or more.
+    val profileFlow = remember { com.tmplayer.ui.profiles.AndroidProfiles.flow(context) }
+    val profileList by remember(profileFlow) {
+        profileFlow?.switcher?.profiles ?: kotlinx.coroutines.flow.MutableStateFlow(null)
+    }.collectAsStateWithLifecycle()
+    val severalProfiles = profileList?.let { com.tmplayer.data.ProfilePicker.atLaunch(it) } == true
+    // Sign out (WP-02): one host at the shell, asked by Settings, the TV's account menu and the phone's
+    // popover alike, so a backup started from a menu is not tied to the menu.
+    val signOutState = com.tmplayer.ui.settings.rememberSignOutState()
+
+    // An interface size that was being tried when the app died (WP-10) goes back to the size before it,
+    // once per process: a rotation or a new activity in the same run must not undo a question still asked.
+    LaunchedEffect(Unit) {
+        if (!com.tmplayer.ui.settings.TentativeSizeGuard.checked) {
+            com.tmplayer.ui.settings.TentativeSizeGuard.checked = true
+            val _ = runCatching { settings.revertUiScale() }
+        }
+    }
 
     // A sign in screen arms the setup that follows it (CP67, see Setup).
     LaunchedEffect(auth) {
@@ -914,12 +1282,16 @@ private fun Root() {
             com.tmplayer.ui.settings.forgetSession(settings)
         }
         if (Setup.isSignInStep(auth)) {
+            val others = com.tmplayer.data.AccountSwitcher.current()?.profiles?.value?.profiles?.size ?: 1
             // The setup is for a new start: after an ended session the preferences are still there.
-            if (!com.tmplayer.data.Td.sessionEnded.value) runCatching { settings.armSetup() }
+            // Not for Add account's sign in either (HX88): the setup is the device's, already done,
+            // and armed here it came up over the open profile once the new one was given up.
+            if (!com.tmplayer.data.Td.sessionEnded.value && others <= 1) { val _ = runCatching { settings.armSetup(tvDarkByDefault = FormFactor.isTv(context)) } }
             // A sign in screen means the account is gone, however it went: signed out here, or
             // from Telegram's Devices list, which is the way back from a forgotten PIN. The lock
-            // was that account's.
-            runCatching { settings.clearAppLock() }
+            // was that account's. Unless other profiles share the device (HX88): the lock is the
+            // device's, and a new profile's sign in, or one profile's ended login, is not theirs.
+            if (others <= 1) { val _ = runCatching { settings.clearAppLock() } }
         }
     }
 
@@ -936,6 +1308,9 @@ private fun Root() {
                 chatsViewModel.reset()
                 // Another account's starred chats must not stay on Home behind a sign out.
                 homeViewModel.refresh()
+                // Telegram asks to sign in: the session is gone (signed out here, or ended from the
+                // Devices list), so the last Home on the disk is not drawn on the next start (EarlyHome).
+                App.backgroundScope.launch { val _ = runCatching { com.tmplayer.data.HomeCache.clear() } }
                 // Nor on the TV home screen, where the app's channels show them. The cards go and
                 // the channels stay: an empty channel is not shown, and a new one would need the
                 // viewer to add it again in the launcher's own settings.
@@ -947,11 +1322,12 @@ private fun Root() {
     var connectionNotice by remember { mutableStateOf(ConnectionNotice.Hidden) }
     var wasOffline by remember { mutableStateOf(false) }
     var wasDisconnected by remember { mutableStateOf(false) }
-    LaunchedEffect(networkStatus, telegramConnected, auth) {
-        val effectivelyOffline = networkStatus == NetworkStatus.Offline && !telegramConnected
+    // Offline as the screens believe it: held for 12 s going down and 2 s coming back by the host (OfflineSettle), so the
+    // banner and Home's cards never flash on a flaky link (R4).
+    val settledOffline = com.tmplayer.ui.browse.LocalOfflineHome.current.offline
+    LaunchedEffect(settledOffline, networkStatus, telegramConnected, auth) {
         when {
-            effectivelyOffline -> {
-                delay(OFFLINE_SETTLE_MS)
+            settledOffline -> {
                 wasOffline = true
                 connectionNotice = ConnectionNotice.Offline
             }
@@ -992,13 +1368,39 @@ private fun Root() {
         }
     }
 
+    // The corner's line for catching up, a wait Telegram asked for and a sync that needs the viewer (WP-100). A
+    // connection state above wins; one effect, ticking only while a count down needs it; a locked profile sees none.
+    val storedSyncStatus by settings.resumeSyncStatus.collectAsStateWithLifecycle(initialValue = null)
+    val syncOn by settings.resumeSync.collectAsStateWithLifecycle(initialValue = false)
+    val syncTried by com.tmplayer.data.ResumeSync.tried.collectAsStateWithLifecycle()
+    // Only what a run of this start found, and only while sync is on (HX96): never last week's stop on a cold start.
+    val syncStatus = com.tmplayer.data.SyncBanner.shown(storedSyncStatus, syncOn, syncTried)
+    val hintsSeen by settings.hintsSeen.collectAsStateWithLifecycle(initialValue = emptySet())
+    val statusDay = remember { java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.ROOT).format(java.util.Date()) }
+    // Filed as Failed once three runs in a row failed (WP-97, WP-100, T11): that line has Try again and Send logs; it retries by itself meanwhile.
+    val syncHintId = com.tmplayer.data.GlobalStatusRules.hintKind(syncStatus)?.let { com.tmplayer.data.GlobalStatusRules.syncHintId(it, statusDay) }
+    val syncSendLogs = com.tmplayer.ui.settings.rememberSendLogs()
+    val globalLine = com.tmplayer.ui.components.rememberGlobalLine(
+        active = auth is AuthState.Ready && connectionNotice == ConnectionNotice.Hidden && !com.tmplayer.data.ProfileUnlock.hiddenNow(),
+        syncKind = syncStatus?.kind,
+        syncDismissed = syncHintId != null && syncHintId in hintsSeen,
+        syncFailing = com.tmplayer.data.SyncStreak.failing(syncStatus),
+    )
+    // On a television the line is drawn by the top bar, in its free space, so it never covers a page or a key (the bar reads these).
+    androidx.compose.runtime.SideEffect {
+        com.tmplayer.ui.browse.TvBarSignals.statusLine.value = globalLine
+        com.tmplayer.ui.browse.TvBarSignals.statusSync.value = syncStatus
+        com.tmplayer.ui.browse.TvBarSignals.statusConnection.value = connectionNotice
+    }
+    val tvBarsShown by com.tmplayer.ui.browse.TvBarSignals.barsShown.collectAsStateWithLifecycle()
+
     var screen by rememberSaveable(stateSaver = ScreenSaver) {
         mutableStateOf<Screen>(Screen.Chats)
     }
     // One slot for whatever the current login pane got wrong: only one of them is ever on screen.
     var signInError by rememberSaveable { mutableStateOf<String?>(null) }
     var roomPrompt by remember { mutableStateOf<RoomPrompt?>(null) }
-    // "Switch to Low storage mode?", for a video that only fits that way, and the refusal "Not now"
+    // "Switch to Stream?", for a video that only fits that way, and the refusal "Not now"
     // falls back to. A refused download leaves its question in [LowStorageOffers].
     var lowStorageAsk by remember { mutableStateOf<Pair<LowStorageOffers.Ask, RoomPrompt?>?>(null) }
     val offeredLowStorage by LowStorageOffers.pending.collectAsStateWithLifecycle()
@@ -1009,19 +1411,22 @@ private fun Root() {
     // reads as the app talking about something else entirely.
     val device = remember { if (FormFactor.isTv(context)) "tv" else "phone" }
     // Where leaving the Downloads screen goes back to.
-    var downloadsCameFrom by remember { mutableStateOf<Screen>(Screen.Chats) }
+    // Saved with the screen itself (WP-39): after a turn, a fold or a split screen resize Back goes
+    // where it went before, not to the chat list.
+    var downloadsCameFrom by rememberSaveable(stateSaver = ScreenSaver) { mutableStateOf<Screen>(Screen.Chats) }
     // Where leaving Settings goes back to: the page the profile popover's Settings was picked on.
-    var settingsCameFrom by remember { mutableStateOf<Screen>(Screen.Chats) }
+    var settingsCameFrom by rememberSaveable(stateSaver = ScreenSaver) { mutableStateOf<Screen>(Screen.Chats) }
     // On a television, the rail item to put the remote back on when Back from Settings or
     // Downloads returns to the browser: the place it was pressed, not the first tile of the page.
     var railReturn by remember { mutableStateOf<com.tmplayer.ui.browse.RailReturn?>(null) }
     // Whether the Downloads screen opens on its cached videos, which is how Settings' Cached
     // videos row reaches the list of them.
-    var downloadsOnCached by remember { mutableStateOf(false) }
     // How many times the Downloads screen has been asked to open with Free up space up (0: not),
     // which is where "Not enough space" sends the viewer: straight to what can go, not to a tab
     // to work it out from. A count, so a second refusal while the page is up opens it again.
     var downloadsFreeUp by remember { mutableStateOf(0) }
+    // The groups Settings' Storage ticked and cleared: the Downloads page runs the clear on arrival and comes back.
+    var downloadsClear by remember { mutableStateOf<Set<com.tmplayer.data.FreeUpReview.Group>>(emptySet()) }
     // Whether that ask came from a video refused for room, which makes the review lead with Low
     // storage mode, or from Settings' Storage, whose Free up space is the same review.
     var downloadsAskedForRoom by remember { mutableStateOf(true) }
@@ -1034,6 +1439,16 @@ private fun Root() {
     // videos are showing, and coming back from either should land on the page that led there.
     var settingsPage by rememberSaveable { mutableStateOf<SettingsPage?>(null) }
 
+    // A sync status that stands (failing, needs you) shows on the television for a few seconds when the app opens, when the
+    // sync's state changes and when Settings is opened; then it is the avatar's dot and a row in the account sheet, and a
+    // normal line in Settings' sync row. Never a pill for good.
+    val tvForStanding = FormFactor.isTv(context)
+    val inSettingsNow = screen is Screen.Settings
+    var settingsVisits by remember { mutableStateOf(0) }
+    LaunchedEffect(inSettingsNow) { if (inSettingsNow) settingsVisits++ }
+    val standingKey = (globalLine as? com.tmplayer.data.GlobalLine.SyncNeedsYou)?.let { it.kind to syncStatus?.failures }
+    com.tmplayer.ui.components.TvSyncStandingEffect(standingKey, settingsVisits, tvForStanding, com.tmplayer.ui.browse.TvBarSignals.syncStanding)
+
     // A launch that asked for a particular screen, which is how the download notification opens
     // the list it is about. Cleared as it is acted on, so it happens once per press.
     val requestedScreen by MainActivity.requestedScreen.collectAsStateWithLifecycle()
@@ -1042,7 +1457,6 @@ private fun Root() {
         // Back from the Downloads screen goes wherever the viewer already was, not to the chat
         // list: they were reading a chat, pressed a notification, and Back should return them to it.
         if (screen !is Screen.Downloads) downloadsCameFrom = screen
-        downloadsOnCached = false
         // The player's "Not enough space" asks for Free up space itself.
         downloadsFreeUp = if (requestedScreen == MainActivity.OPEN_FREE_UP_SPACE) downloadsFreeUp + 1 else 0
         downloadsAskedForRoom = true
@@ -1056,18 +1470,87 @@ private fun Root() {
     val crashAsking = CrashReports.pending.collectAsStateWithLifecycle().value != null
     // Anything else up: the update, the language notice, the crash question, What's new, the
     // support page's own codes. The window waits for all of them.
-    val otherWindowUp = showUpdate || languageNotice.language != null || crashAsking || whatsNew.showing || supporting != null
+    val sponsorUp = sponsor?.up == true
+    // A first use question (the notification permission, the TV home screen) is up: it goes first, so
+    // the sponsor prompt and the storage popups wait for it (one prompt per moment).
+    val firstUseUp by com.tmplayer.data.FirstUseAsks.upState.collectAsStateWithLifecycle()
+    val finishedAt by com.tmplayer.data.FirstUseAsks.finished.collectAsStateWithLifecycle()
+    var watchNextAsk by remember { mutableStateOf(false) }
+    val otherWindowUp = showUpdate || languageNotice.language != null || crashAsking || whatsNew.showing || sponsorUp ||
+        com.tmplayer.ui.components.StorageNudgeSession.up || firstUseUp
+    // The first finished video, once the shell is back on the list: the notification question (a phone,
+    // a tablet) or the TV home screen question (a television). It takes this moment, so the sponsor
+    // prompt that would have come with it does not (SupportReminder.takeMoment), and it goes before
+    // the sponsor effect below, which waits [SUPPORT_CARD_DELAY_MS].
+    LaunchedEffect(finishedAt, inShell, supportScreen, otherWindowUp) {
+        if (finishedAt == 0L || !inShell || !supportScreen || otherWindowUp) return@LaunchedEffect
+        delay(FIRST_USE_DELAY_MS)
+        if (com.tmplayer.data.FirstUseAsks.finished.value == 0L) return@LaunchedEffect
+        val tv = FormFactor.isTv(context)
+        val facts = com.tmplayer.data.FirstUseAsks.Facts(
+            moment = com.tmplayer.data.FirstUseAsks.Moment.VideoFinished,
+            tv = tv,
+            notificationsAskable = !tv && com.tmplayer.data.NotificationAsk.canAsk(context),
+            notificationsAsked = com.tmplayer.data.NotificationAsk.asked(context),
+            watchNextSupported = tv && com.tmplayer.data.DeviceQuirks.remote(context).watchNextSupported,
+            watchNextAsked = runCatching { settings.watchNextAskedNow() }.getOrDefault(true),
+            watchNextOn = runCatching { settings.watchNextNow() }.getOrDefault(true),
+            // Titles on the TV home screen are not offered under the kids lock or on a PIN profile; unknown counts as locked.
+            restricted = tv && (
+                runCatching { com.tmplayer.data.ChatGate.awaitReady() != null }.getOrDefault(true) ||
+                    runCatching { com.tmplayer.data.ProfileUnlock.activeHasPin().first() }.getOrDefault(true)
+                ),
+        )
+        ensureActive()
+        com.tmplayer.data.FirstUseAsks.finishedHandled()
+        val ask = com.tmplayer.data.FirstUseAsks.due(facts) ?: return@LaunchedEffect
+        // The moment is spoken for: no sponsor prompt rides on it.
+        val _ = SupportReminder.takeMoment(System.currentTimeMillis())
+        when (ask) {
+            com.tmplayer.data.FirstUseAsks.Ask.Notifications ->
+                com.tmplayer.data.NotificationAsk.requestOnce(context, s.notifyAskWhy, s.notifyDeniedRoute)
+            com.tmplayer.data.FirstUseAsks.Ask.WatchNext -> {
+                com.tmplayer.data.FirstUseAsks.watchNextUp(true)
+                watchNextAsk = true
+            }
+        }
+    }
     LaunchedEffect(supportMoment, supportOpenRequested, supportScreen, inShell, otherWindowUp, supportRung) {
         if (!inShell || !supportScreen || otherWindowUp || supportRung != 0) {
             return@LaunchedEffect
         }
+        if (sponsor != null) {
+            // The sponsor sheet (a dialog on a television). The notification was already counted as
+            // the ask when it was sent; pressing it opens the sheet with both exits.
+            if (supportOpenRequested) {
+                delay(SUPPORT_CARD_DELAY_MS / 4)
+                if (!com.tmplayer.ui.components.StorageNudgeSession.up && SupportReminder.takeOpenRequest()) sponsor.open(com.tmplayer.data.SponsorPlace.Notification)
+                return@LaunchedEffect
+            }
+            if (supportMoment == 0L) return@LaunchedEffect
+            delay(SUPPORT_CARD_DELAY_MS)
+            // A download's moment is its own one line (SponsorMoments), not this sheet.
+            val fromDownload = supportMoment == com.tmplayer.data.SponsorMoments.downloadAt.value
+            if (com.tmplayer.ui.components.StorageNudgeSession.up || !SupportReminder.takeMoment(System.currentTimeMillis()) || fromDownload) return@LaunchedEffect
+            val _ = sponsor.prompt(com.tmplayer.data.SponsorPlace.FinishedVideo)
+            return@LaunchedEffect
+        }
+        // A television's window links out, so not in the Play build (SupportReminder.enabled).
+        if (!BuildConfig.SUPPORT_ENABLED || !SupportReminder.enabled) return@LaunchedEffect
         if (supportOpenRequested) {
             // The notification was pressed: the window the viewer asked for, counted as an ask.
             delay(SUPPORT_CARD_DELAY_MS / 4)
-            if (!SupportReminder.takeOpenRequest()) return@LaunchedEffect
+            if (com.tmplayer.ui.components.StorageNudgeSession.up || !SupportReminder.takeOpenRequest()) return@LaunchedEffect
+            // No payment screen under the kids lock or on a PIN profile; unknown counts as locked.
+            val gates = com.tmplayer.data.SponsorGates(
+                kidsLock = runCatching { com.tmplayer.ui.sponsor.kidsLockReading(com.tmplayer.data.ChatGate.awaitReady(), com.tmplayer.data.ChatGate.loaded.value) }.getOrDefault(true),
+                pinProfile = runCatching { com.tmplayer.data.ProfileUnlock.activeHasPin().first() }.getOrDefault(true),
+            )
+            ensureActive()
+            if (!SupportReminder.mayOpenFromIntent(gates)) return@LaunchedEffect
             val now = System.currentTimeMillis()
             supportCounters = runCatching { settings.supportCountersNow() }.getOrNull() ?: SupportReminder.Counters()
-            runCatching { settings.recordSupportAsk(now) }
+            val _ = runCatching { settings.recordSupportAsk(now) }
             SupportReminder.sessionShown = true
             supportRung = 1
             return@LaunchedEffect
@@ -1077,6 +1560,7 @@ private fun Root() {
             // A debug build asked for this rung's card: once, after the list has settled.
             if (supportForcedShown) return@LaunchedEffect
             delay(SUPPORT_CARD_DELAY_MS)
+            if (com.tmplayer.ui.components.StorageNudgeSession.up) return@LaunchedEffect
             supportForcedShown = true
             supportCounters = SupportReminder.Counters(completedWatches = 7, watchTimeMs = 11L * 60 * 60 * 1000)
             supportRung = forced
@@ -1084,7 +1568,7 @@ private fun Root() {
         }
         if (supportMoment == 0L) return@LaunchedEffect
         delay(SUPPORT_CARD_DELAY_MS)
-        if (!SupportReminder.takeMoment(System.currentTimeMillis())) return@LaunchedEffect
+        if (com.tmplayer.ui.components.StorageNudgeSession.up || !SupportReminder.takeMoment(System.currentTimeMillis())) return@LaunchedEffect
         val now = System.currentTimeMillis()
         val counters = runCatching { settings.supportCountersNow() }.getOrNull() ?: return@LaunchedEffect
         if (runCatching { SupportReminder.claim(settings, now) }.getOrDefault(false)) {
@@ -1092,23 +1576,46 @@ private fun Root() {
             supportRung = 1
         }
     }
+    // A phone's one line after the third finished download (place 6): "Download finished. Keep
+    // TMPlayer going?" with Sponsor, on whatever screen of the shell is up when it lands (never
+    // over the player, which is another activity). Claimed under the shared clock like any ask.
+    val downloadMoment by com.tmplayer.data.SponsorMoments.downloadAt.collectAsStateWithLifecycle()
+    val sponsorLine = com.tmplayer.ui.components.rememberActionToast()
+    LaunchedEffect(downloadMoment, inShell, sponsor) {
+        // Not on a television: a toast's button is no stop the remote reaches in time (place 6 is touch and desktop).
+        if (sponsor == null || downloadMoment == 0L || !inShell || FormFactor.isTv(context) || com.tmplayer.data.FirstUseAsks.up) return@LaunchedEffect
+        if (System.currentTimeMillis() - downloadMoment > SupportReminder.MOMENT_LIFETIME_MS) return@LaunchedEffect
+        if (!com.tmplayer.data.SponsorMoments.take(downloadMoment)) return@LaunchedEffect
+        if (sponsor.claimLine(com.tmplayer.data.SponsorPlace.Download)) {
+            sponsorLine(s.supportPlaceDownload, s.supportSponsorButton) { sponsor.open(com.tmplayer.data.SponsorPlace.Download) }
+        }
+    }
+    // The sheet after an update (place 8): the GitHub and F-Droid builds, whose updates are their
+    // own moment; Play's come from the store. After What's new and any update window, on the shell.
+    LaunchedEffect(whatsNew.updated, whatsNew.showing, inShell, otherWindowUp, sponsor) {
+        if (sponsor == null || !whatsNew.updated || !inShell || otherWindowUp || !SupportReminder.links) return@LaunchedEffect
+        delay(SUPPORT_CARD_DELAY_MS)
+        whatsNew.updated = false
+        val _ = sponsor.prompt(com.tmplayer.data.SponsorPlace.Update)
+    }
     // Saveable, not just remembered. Playing a video puts a second activity in front of this one
     // and a 1 GB stick will kill what is behind it, so this composable is routinely rebuilt on the
     // way back. Remembered state would come back false, the jump would re-arm, and Back out of the
     // chat would drop the viewer straight into it again, leaving the rail and Settings unreachable.
     var autoOpened by rememberSaveable { mutableStateOf(false) }
-    // Whether it is settled yet whether this launch jumps into a chat. Until it is, the chat list
-    // must not be drawn: it would appear fully for a moment and then be replaced, which reads as
-    // a glitch rather than as opening the chat the viewer asked to come back to.
-    var autoOpenDecided by rememberSaveable { mutableStateOf(false) }
-    // Whether a first press of Back has already been made at the top level.
-    var exitArmed by remember { mutableStateOf(false) }
+    // Whether it is settled yet whether this launch jumps into a chat. When `openLastChat` is off
+    // (known synchronously on frame 1 from LAUNCH_PREFS), short-circuit immediately so Home renders
+    // on frame 1 without waiting for async DataStore or chat-list emissions.
+    var autoOpenDecided by rememberSaveable { mutableStateOf(launchOpenLastChat == false) }
     // Hoisted out of BrowseScreen: opening a chat replaces that screen entirely, so a tab held
     // down there would be forgotten every time the viewer backed out of a chat.
     //
     // Saved as a string rather than as the value itself: a folder is not an enum constant, it is
     // whatever this account happens to have, so there is nothing for the default saver to write.
-    var pickedTabKey by rememberSaveable { mutableStateOf("") }
+    // Safe mode (two crashes in a row soon after opening) opens on Chats, not Home.
+    var pickedTabKey by rememberSaveable {
+        mutableStateOf(if (com.tmplayer.data.SafeMode.active) BrowseSection.encode(BrowseSection.of(BrowseTab.Chats)) else "")
+    }
     val pickedTab = remember(pickedTabKey) { BrowseSection.decode(pickedTabKey) }
     // The Chats page's chip (a folder or one of Telegram's filters) last open, for the bar's Chats.
     var lastChatsKey by rememberSaveable { mutableStateOf("") }
@@ -1119,11 +1626,34 @@ private fun Root() {
     androidx.compose.runtime.SideEffect { homeViewModel.shown = homeOnScreen }
     // The phone's one floating bar, shared by every page it is on.
     val touchChrome = remember { TouchChrome() }
-
-    // The account's Telegram folders, which become destinations of their own. Collected here
-    // rather than inside the chat list's own state because they arrive on TDLib's schedule, not
-    // with the chat list, and the rail has to be able to draw before either has turned up.
-    val folders by Td.folders.collectAsStateWithLifecycle()
+    // The launcher's Search and Continue watching shortcuts (WP-42): the chat list, with the search up for the first.
+    LaunchedEffect(requestedScreen) {
+        val asked = requestedScreen
+        if (asked != com.tmplayer.data.LauncherShortcuts.OPEN_SEARCH && asked != com.tmplayer.data.LauncherShortcuts.OPEN_CONTINUE) {
+            return@LaunchedEffect
+        }
+        screen = Screen.Chats
+        if (asked == com.tmplayer.data.LauncherShortcuts.OPEN_SEARCH) touchChrome.searchAsked = true
+        MainActivity.requestedScreen.value = null
+    }
+    // The shortcuts themselves (WP-42): kept in step with the last chat played and with the profile
+    // being hidden (a locked PIN profile takes the chat's name off the launcher).
+    val shortcutHidden by remember { com.tmplayer.data.ProfileUnlock.hidden() }.collectAsStateWithLifecycle(initialValue = true)
+    // A PIN set on the open profile takes the chat's name off at once (SEC2-11), not when the app leaves.
+    val shortcutPin by remember { com.tmplayer.data.ProfileUnlock.activeHasPin() }.collectAsStateWithLifecycle(initialValue = true)
+    val lastChatForShortcut by settings.lastChatId.collectAsStateWithLifecycle(initialValue = 0L)
+    val lastChatTitle = chatList.value.firstOrNull { it.id == lastChatForShortcut }?.title
+    LaunchedEffect(lastChatForShortcut, lastChatTitle, shortcutHidden, shortcutPin, appLock) {
+        // The chat's name goes out of the app only where OutsideWrites allows (a hidden PIN profile: never).
+        // Hidden by the same rule the process-wide follower removes it by: the profile, a PIN on it, a
+        // lock over the app, and a lock not read yet.
+        com.tmplayer.data.LauncherShortcuts.publish(
+            context, lastChatForShortcut, lastChatTitle,
+            hidden = com.tmplayer.data.LauncherShortcuts.hiddenFor(
+                appLock, shortcutHidden, shortcutPin || com.tmplayer.data.Accounts.active.pin != null, com.tmplayer.data.OutsideWrites.mayWriteNow(),
+            ),
+        )
+    }
 
     // Whether a video is currently being got ready to play. Not saveable: a process death in the
     // middle of it means nothing is being prepared any more, and restoring true would leave every
@@ -1139,7 +1669,7 @@ private fun Root() {
     // Only the count: the map itself changes with every download's progress, several times a
     // second, and reading it here recomposed the whole shell for each one.
     val activeDownloadsState = OfflineDownloads.active.collectAsStateWithLifecycle()
-    val activeDownloadCount by remember(activeDownloadsState) { derivedStateOf { activeDownloadsState.value.size } }
+    val activeDownloadCount by remember(activeDownloadsState) { derivedStateOf { OfflineDownloads.runningCount(activeDownloadsState.value) } }
 
     /**
      * The preparation itself, split out only so [play] can wrap the whole of it in one pending
@@ -1179,6 +1709,9 @@ private fun Root() {
             return
         }
         val chatTitle = if (item.chatId == requested.chatId) requestedChat else CopyHandoff.chatTitleOf(item) ?: requestedChat
+        // The default player (PR4): another app, our chooser, or on as always. A press that came
+        // back from the room prompt ([confirmed]) was routed already.
+        if (!confirmed && com.tmplayer.player.ExternalPlayRouter.take(context, settings, item, chatTitle)) return
         // Off the main thread for the whole of the decision. Everything between here and the plan
         // is blocking work: two stat() calls to see whether the file is on disk, a statvfs() for
         // the free space, a walk of every download record, and a TDLib round trip per record to
@@ -1195,7 +1728,7 @@ private fun Root() {
                 }
                 return@withContext
             }
-            val local = runCatching { Td.localFileAvailability(item.fileId) }
+            val local = com.tmplayer.data.runCatchingCancellable { Td.localFileAvailability(item.fileId) }
                 .getOrDefault(LocalFileAvailability.Missing)
             // A stream: its head and index start coming now, while the room is measured and the
             // player is built ([com.tmplayer.player.StreamWarmup]).
@@ -1237,7 +1770,7 @@ private fun Root() {
             // it over as the cache slot would have the next play delete a video they chose to keep.
             val kept = runCatching { settings.isKeptDownload(item.chatId, item.messageId) }
                 .getOrDefault(false)
-            val lowStorageOn = runCatching { settings.lowStorageModeNow() }.getOrDefault(true)
+            val lowStorageOn = com.tmplayer.data.runCatchingCancellable { settings.lowStorageModeNow() }.getOrDefault(true)
 
             // Back on Main from here down. Everything below writes Compose state or starts an
             // activity, and neither is a thing to do from a background thread.
@@ -1313,6 +1846,9 @@ private fun Root() {
         }
     }
 
+    // The default player's windows and plumbing (PR4); "Play in TMPlayer" and every fall back land in play().
+    com.tmplayer.player.ExternalPlayHost(settings) { video, chat -> play(video, chatTitle = chat) }
+
     /** Opening a chat is what makes it the one to reopen on the next launch. */
     fun openChat(chat: ChatSummary) {
         screen = Screen.Media(chat)
@@ -1325,7 +1861,7 @@ private fun Root() {
      * from. [orList] is the old way, for when the chat cannot be found yet.
      */
     fun openSavedMessages(orList: () -> Unit) {
-        chats.firstOrNull { it.kind == com.tmplayer.data.ChatKind.Saved }?.let { openChat(it); return }
+        chatList.value.firstOrNull { it.kind == com.tmplayer.data.ChatKind.Saved }?.let { openChat(it); return }
         scope.launch { com.tmplayer.data.savedMessagesNow()?.let { openChat(it) } ?: orList() }
     }
     val savedSection = BrowseSection.of(BrowseTab.Saved)
@@ -1335,28 +1871,29 @@ private fun Root() {
      * position, which is what takes it out of Continue watching.
      */
     fun setWatched(item: MediaItem, chatTitle: String, watched: Boolean) {
-        App.backgroundScope.launch {
-            runCatching {
-                if (watched) {
-                    // Every copy leaves Watch later with it.
-                    watchedStore.markWatched(
-                        WatchedRecord.of(item, chatTitle, System.currentTimeMillis(), manual = true),
-                        copies = item.versions,
-                    )
-                    // Every copy of it in Continue watching, as Remove from Continue watching
-                    // does: the card stands for all of them (HomeRows.foldCopies), and clearing
-                    // only this one put the copy behind it straight back in its place.
-                    val inContinue = settings.continueWatching.first()
-                        .firstOrNull { it.chatId == item.chatId && it.messageId == item.messageId }
-                    if (inContinue != null) {
-                        settings.clearResumeCopies(inContinue)
-                    } else {
-                        settings.clearResumePosition(item.chatId, item.messageId)
-                    }
-                } else {
-                    // Every copy's mark, or one still marked keeps the folded card ticked.
-                    watchedStore.markUnwatched(item.chatId, item.messageId, copies = item.versions)
+        if (watched) {
+            // A touch screen does it at once and says Undo for a few seconds ([HistoryRemoval]),
+            // which restores the exact place. A remote cannot reach that line, so a television
+            // asks first when there is a place to lose, and the card leaving is the answer.
+            val mark = {
+                historyRemoval.run({ L.mainMarkedWatched(com.tmplayer.ui.browse.continueCardTitle(item, L.messages).ifBlank { item.title }) }) { st, w ->
+                    com.tmplayer.data.HistoryEdits.markWatched(st, w, item, chatTitle)
                 }
+            }
+            if (touch) {
+                mark()
+            } else {
+                scope.launch {
+                    val hasPlace = runCatching { settings.resumePosition(item.chatId, item.messageId) > 0L }.getOrDefault(false)
+                    if (hasPlace) markWatchedAsk = Triple(item, chatTitle, mark) else mark()
+                }
+            }
+            return
+        }
+        App.backgroundScope.launch {
+            val _ = runCatching {
+                // Every copy's mark, or one still marked keeps the folded card ticked.
+                watchedStore.markUnwatched(item.chatId, item.messageId, copies = item.versions)
             }
         }
         // Not said: the tick on the card, or the card leaving its row, shows it.
@@ -1368,6 +1905,18 @@ private fun Root() {
         // In the Downloads folder: it plays from there, and asking Telegram first would only
         // be a wait, and offline a long one.
         if (LocalDownloads.videoFor(settings, stored.chatId, stored.messageId) != null) {
+            play(stored, chatTitle = chatTitle)
+            return
+        }
+        // Complete in the watch cache, or no way to reach Telegram: the lookup could only be a wait
+        // (up to LOOKUP_TIMEOUT_MS, offline all of it) behind the Starting pill, and the stored row
+        // already plays. The fresh id is fetched in the background for the next press, and
+        // [play] says "connect to play" itself when a stream cannot start offline.
+        val offline = networkStatus == NetworkStatus.Offline && !telegramConnected
+        val cached = !offline && com.tmplayer.data.runCatchingCancellable { Td.localFileAvailability(stored.fileId) }
+            .getOrDefault(LocalFileAvailability.Missing) == LocalFileAvailability.Complete
+        if (offline || cached) {
+            if (cached) App.backgroundScope.launch { val _ = runCatching { Td.lookupMedia(stored.chatId, stored.messageId) } }
             play(stored, chatTitle = chatTitle)
             return
         }
@@ -1421,15 +1970,89 @@ private fun Root() {
     // Any key on the remote puts the one-time browse hint away (see TvBrowseHint), without
     // recomposing this screen for every press.
     val remoteKeys = remember { KeyPresses() }
+    // A keyboard's shell keys (WP-28): Ctrl+F or "/" is search, Ctrl+comma Settings. Read after the
+    // focused control had the key (a search field keeps its "/"), never on a television.
+    val shellKeys = remember { ShellKeyHooks() }
     Box(
         Modifier
             .fillMaxSize()
             .background(Tone.background)
-            .onPreviewKeyEvent {
+            .onPreviewKeyEvent { event ->
                 remoteKeys.fire()
-                false
+                // The remote's Search key on the browser's other screens (WP-22): a chat's videos and
+                // Downloads have no search of the whole library, so the key takes the viewer to the TV
+                // search with an empty query, as the bar's Search tab does from Downloads. The browse
+                // shell (Home, the chat list) answers it itself (BrowseScreen), Settings does nothing.
+                if (event.type == KeyEventType.KeyDown && event.key == Key.Search && FormFactor.isTv(context) &&
+                    (screen is Screen.Media || screen is Screen.Downloads)
+                ) {
+                    com.tmplayer.ui.browse.TvBarSignals.searchAsked.value = true
+                    screen = Screen.Chats
+                    true
+                } else {
+                    false
+                }
+            }
+            .onKeyEvent { pressed ->
+                if (pressed.type != KeyEventType.KeyDown || FormFactor.isTv(context)) return@onKeyEvent false
+                val (code, typed) = when (pressed.key) {
+                    Key.F -> "KeyF" to "f"
+                    Key.Slash -> "Slash" to "/"
+                    Key.Comma -> "Comma" to ","
+                    Key.F5 -> "F5" to ""
+                    Key.R -> "KeyR" to "r"
+                    else -> return@onKeyEvent false
+                }
+                val press = com.tmplayer.player.PlayerKeyMap.Press(
+                    code, typed, pressed.isShiftPressed, pressed.isCtrlPressed, pressed.isAltPressed, pressed.isMetaPressed,
+                )
+                when (com.tmplayer.player.PlayerKeyMap.shellKeyFor(press)) {
+                    com.tmplayer.player.PlayerKeyMap.ShellKey.Search -> {
+                        val onBrowse = screen is Screen.Chats
+                        if (onBrowse) touchChrome.searchAsked = true
+                        onBrowse
+                    }
+                    com.tmplayer.player.PlayerKeyMap.ShellKey.Settings -> {
+                        shellKeys.settings()
+                        true
+                    }
+                    // F5 and Ctrl+R: the page's refresh, only where it has one (WP-40).
+                    com.tmplayer.player.PlayerKeyMap.ShellKey.Refresh ->
+                        screen is Screen.Chats && touchChrome.refreshNow()
+                    null -> false
+                }
             },
     ) {
+        // The intro shows again after a sign out (UR-10), once no profile is left signed in: signing
+        // out of one of several opens the next instead (IntroRules). One shot, until it is finished.
+        var introAfterSignOut by rememberSaveable { mutableStateOf(false) }
+        // Sign out (WP-02), composed first and before every gate below (the app lock, the setup, the
+        // chat choice), whose early returns would otherwise take the host, its backup job and its
+        // prompt with them. It asks the app lock's PIN when Settings' own gate is shut.
+        com.tmplayer.ui.settings.SignOutHost(
+            state = signOutState,
+            name = accountHeader?.name ?: profileList?.active?.shownName,
+            settings = settings,
+            watchedStore = watchedStore,
+            // The back stack goes with the profile: nothing of Settings (or where it was opened
+            // from) stays below the intro, the sign in or the next profile's Home.
+            onLoggedOut = {
+                settingsPage = null
+                settingsCameFrom = Screen.Chats
+                downloadsCameFrom = Screen.Chats
+                addChatsCameFrom = Screen.Chats
+                screen = Screen.Chats
+            },
+            // The intro comes back only once no profile is left signed in, and only on touch (D24).
+            afterSignOut = { profileLeft ->
+                val form = if (FormFactor.isTv(context)) com.tmplayer.data.DeviceForm.Tv else com.tmplayer.data.DeviceForm.Phone
+                introAfterSignOut = com.tmplayer.data.IntroRules.afterSignOut(form, profileLeft) == com.tmplayer.data.IntroRules.Landing.Intro
+            },
+            settingsUnlocked = settingsUnlocked,
+            severalProfiles = severalProfiles,
+            // Nothing is drawn over the app lock's own pad, nor before the lock is read (SEC-05).
+            appLocked = appLock?.let { it.onOpen && !appUnlocked } ?: true,
+        )
         // The loader after the system splash, over everything while Telegram is being reached,
         // then fading out over the sign in pane or the home screen, whichever is drawn under it.
         // Once Telegram is reached, the loader waits on for Home's first whole screen (rows and the
@@ -1440,23 +2063,129 @@ private fun Root() {
         val reached = shownAuth is AuthState.Ready
         LaunchedEffect(reached) {
             if (!reached) return@LaunchedEffect
+            com.tmplayer.data.PerfLog.sinceStart("telegram reached")
             kotlinx.coroutines.delay(com.tmplayer.ui.browse.HomeFirstPaint.HOLD_MAX_MS)
             homeHoldOver = true
         }
-        val holdForHome = reached && !setupPending && !gateUp && !(appLock?.onOpen == true && !appUnlocked) && !homeHoldOver && !com.tmplayer.ui.browse.HomeFirstPaint.ready
+        // Home from the disk before Telegram is ready (UX2, EarlyHome): on a start where the last
+        // run's rows are on the disk, the shell is drawn at once, under a loader that lifts, instead
+        // of a spinner until TDLib has opened its database. The first frame stays the light one (the
+        // loader's ground) so the system splash leaves on it; Home's heavy first frame follows.
+        // rememberEarlyHome also holds a press on a card for Telegram (HomeWarmup) and drops it when
+        // the sign in leaves it behind; setup, the chats gate and safe mode keep the plain start.
+        val appLockedNow = appLock?.let { it.onOpen && !appUnlocked } ?: launchHasLock
+        val earlyBlocked = com.tmplayer.data.SafeMode.active || setupPending || gateUp
+        val kidsGateRead by com.tmplayer.data.ChatGate.loaded.collectAsStateWithLifecycle()
+        val addedGateRead by com.tmplayer.data.AddedChats.loaded.collectAsStateWithLifecycle()
+        val earlyHomeHost = com.tmplayer.ui.browse.rememberEarlyHome(
+            auth = shownAuth,
+            appLocked = appLockedNow,
+            blocked = earlyBlocked,
+        )
+        // The same rule as rememberEarlyHome, without waiting a frame: the rows already in memory
+        // were filtered by the kids lock and added chats read in this run ([HomeViewModel]).
+        val frame1EarlyHome = !earlyBlocked && com.tmplayer.data.EarlyHome.draws(
+            auth = shownAuth,
+            haveRows = homeViewModel.lastRows.isNotEmpty(),
+            safeMode = false,
+            rulesRead = kidsGateRead && addedGateRead,
+            appLocked = appLockedNow,
+            firstFrameDrawn = true,
+        )
+        val earlyHome = earlyHomeHost || frame1EarlyHome
+        androidx.compose.runtime.SideEffect {
+            if (earlyHome && !earlyHomeHost) com.tmplayer.ui.browse.HomeWarmup.waiting = true
+        }
+        var earlyShown by remember { mutableStateOf(false) }
+        LaunchedEffect(earlyHome) { if (earlyHome) earlyShown = true }
+        val holdForHome = reached && !earlyShown && !setupPending && !gateUp && !(appLock?.onOpen == true && !appUnlocked) && !homeHoldOver && !com.tmplayer.ui.browse.HomeFirstPaint.ready
+        // The reviewer demo (CP35): Google Play build only (Store.demo is null elsewhere), and only
+        // while no profile is signed in.
+        val demoBook = com.tmplayer.data.Accounts.book
+        val demoProfiles by (demoBook?.list ?: remember { kotlinx.coroutines.flow.MutableStateFlow<com.tmplayer.data.AccountList?>(null) })
+            .collectAsStateWithLifecycle(initialValue = null)
+        val demoEntry = com.tmplayer.data.Store.demo
+        // The intro carousel before the sign in (UR-10): touch only, first open or after the last
+        // sign out. Decided only once the stored flags are read, the loader holding until then, so
+        // neither the intro nor the sign in flashes first.
+        val introSeenStored by remember(settings) {
+            settings.introSeen
+                .map<Boolean, Boolean?> { it }
+                // An unreadable store never holds up the sign in.
+                .catch { emit(true) }
+        }.collectAsStateWithLifecycle(initialValue = null)
+        var introDone by rememberSaveable { mutableStateOf(false) }
+        LaunchedEffect(reached) {
+            if (!reached) return@LaunchedEffect
+            introAfterSignOut = false
+            introDone = false
+        }
+        val signedInMark by remember(settings) {
+            settings.signedInMark
+                .map<Boolean, Boolean?> { it }
+                .catch { emit(false) }
+        }.collectAsStateWithLifecycle(initialValue = null)
+        val anySignedIn = com.tmplayer.data.IntroRules.anySignedIn(
+            profiles = demoProfiles?.profiles?.any { it.signedIn },
+            bookOpen = demoBook != null,
+            mark = signedInMark,
+        )
+        LaunchedEffect(introSeenStored, anySignedIn, reached) {
+            if (com.tmplayer.data.IntroRules.markSeen(introSeenStored, anySignedIn, reached)) {
+                runCatching { settings.markIntroSeen() }
+            }
+        }
+        val introDecision = com.tmplayer.data.IntroRules.decide(
+            form = if (FormFactor.isTv(context)) com.tmplayer.data.DeviceForm.Tv else com.tmplayer.data.DeviceForm.Phone,
+            seen = introSeenStored?.let { it || introDone },
+            anySignedIn = anySignedIn,
+            afterLastSignOut = introAfterSignOut && !introDone,
+            demo = false,
+            ready = reached || earlyHome,
+        )
+        val introUp = introDecision == com.tmplayer.data.IntroRules.Decision.Show
+        val tryDemo: (() -> Unit)? = if (demoEntry != null && com.tmplayer.ui.auth.demoLinkShown(demoProfiles?.profiles)) {
+            { (context as? android.app.Activity)?.let(demoEntry::open) }
+        } else {
+            null
+        }
         com.tmplayer.ui.components.BrandLoaderHandOff(
-            label = com.tmplayer.ui.auth.loaderLabel(shownAuth, LocalStrings.current)
-                ?: if (holdForHome) LocalStrings.current.loginGettingReady else null,
+            label = when {
+                earlyHome || introUp -> null
+                introDecision == com.tmplayer.data.IntroRules.Decision.Wait -> LocalStrings.current.loginGettingReady
+                else -> com.tmplayer.ui.auth.loaderLabel(shownAuth, LocalStrings.current)
+                    ?: if (holdForHome) LocalStrings.current.loginGettingReady else null
+            },
             modifier = Modifier.zIndex(1f),
         ) {
             // What it is doing now, and past the long wait, why it may be stuck with Retry, a
-            // proxy and the logs: the desktop's help, on the phone and the TV too.
+            // proxy and the logs: the desktop's help, on the phone and the TV too. On a first open the
+            // one line of what comes next sits above it (Raju pass 2, 1.1).
+            com.tmplayer.ui.connect.FirstOpenPromise(settings)
             com.tmplayer.ui.connect.ConnectingHelp(
                 onOpenProxies = { com.tmplayer.ui.connect.ProxyScreenState.open = true },
                 sendLogs = { com.tmplayer.ui.settings.SendLogsButton(Modifier.padding(top = 8.dp)) },
             )
+            // A sign in that never connects must not leave the reviewer with nothing to look at.
+            val loaderStalled by Td.signInStalled.collectAsStateWithLifecycle()
+            com.tmplayer.ui.auth.StalledDemoLink(loaderStalled, tryDemo)
         }
-        if (shownAuth !is AuthState.Ready) {
+        // "Updating", a thin line along the top, while the rows on screen are the last run's and
+        // Telegram has not answered for one yet: no spinner, no words (a screen reader says it).
+        // The stall line takes over when Telegram is slow (Home's own "slow to answer" with Retry).
+        val homeLive by homeViewModel.live.collectAsStateWithLifecycle()
+        val homeStalledNow by homeViewModel.stalled.collectAsStateWithLifecycle()
+        if ((earlyHome || (earlyShown && reached)) && !homeLive && !homeStalledNow) {
+            com.tmplayer.ui.browse.HomeUpdatingLine(
+                label = LocalStrings.current.homeUpdating,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .zIndex(2f)
+                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(top = if (FormFactor.isTv(context)) com.tmplayer.ui.theme.Tv.SafeV else 0.dp),
+            )
+        }
+        if (shownAuth !is AuthState.Ready && !earlyHome) {
             // Signing out drops straight back to the login screen, so forget where we were.
             LaunchedEffect(Unit) {
                 screen = Screen.Chats
@@ -1466,133 +2195,83 @@ private fun Root() {
             // The sign in screens, with the line Telegram's API terms ask a third party client to
             // show before sign in under them (the tour that carried it before sign in is gone,
             // CP67). Put away while the keyboard is up, where the room is the field's.
-            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
-            androidx.compose.foundation.layout.Column(Modifier.fillMaxSize()) {
-                val keyboard = WindowInsets.isImeVisible
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .then(if (keyboard) Modifier else Modifier.consumeWindowInsets(WindowInsets.navigationBars)),
-                ) {
-                    LoginScreen(
-                        state = shownAuth,
-                        submitError = signInError,
-                        onSubmitPassword = { password ->
-                            signInError = null
-                            scope.launch { signInError = Td.submitPassword(password) }
-                        },
-                        onStartOver = {
-                            signInError = null
-                            scope.launch { Td.restartSignIn() }
-                        },
-                        onChooseMethod = { method ->
-                            signInError = null
-                            scope.launch { Td.chooseSignInMethod(method) }
-                        },
-                        onRefreshQr = {
-                            signInError = null
-                            scope.launch { Td.refreshQrCode() }
-                        },
-                        onSubmitPhoneNumber = { number ->
-                            signInError = null
-                            scope.launch { signInError = Td.submitPhoneNumber(number) }
-                        },
-                        onSubmitCode = { code ->
-                            signInError = null
-                            scope.launch { signInError = Td.submitCode(code) }
-                        },
-                        onCancelPhoneEntry = {
-                            signInError = null
-                            scope.launch { Td.cancelPhoneEntry() }
-                        },
-                        onResendCode = {
-                            signInError = null
-                            scope.launch { signInError = Td.resendCode() }
-                        },
-                        onSubmitEmailAddress = { address ->
-                            signInError = null
-                            scope.launch { signInError = Td.submitEmailAddress(address) }
-                        },
-                        onSubmitEmailCode = { code ->
-                            signInError = null
-                            scope.launch { signInError = Td.submitEmailCode(code) }
-                        },
-                        onRun = { block ->
-                            signInError = null
-                            scope.launch { signInError = block() }
-                        },
-                    )
-                }
-                if (!keyboard) {
-                    // Under every sign in screen: the line Telegram's terms ask for, the proxy
-                    // settings, for a network where Telegram is only reached through one, and Send
-                    // logs, for a sign in that is stuck with no error state to Try again from (HX
-                    // request, 2026-10-31: the QR pane had no way to get logs out at all). Before
-                    // the proxy button, it was offered only once the line was already known to be down.
-                    val loginFooterStrings = LocalStrings.current
-                    val openProxies = { com.tmplayer.ui.connect.ProxyScreenState.open = true }
-                    val sendLogs = com.tmplayer.ui.settings.rememberSendLogs()
-                    androidx.compose.foundation.layout.Column(
+            if (introUp) {
+                // The intro covers Connecting too, so the first connect waits behind it; Get started
+                // while still connecting lands on the loader, then the number pane.
+                com.tmplayer.ui.auth.IntroScreen(
+                    onGetStarted = {
+                        introDone = true
+                        introAfterSignOut = false
+                        scope.launch { runCatching { settings.markIntroSeen() } }
+                    },
+                    onThemeChoice = { choice -> scope.launch { runCatching { settings.setThemeChoice(choice) } } },
+                    footer = { com.tmplayer.ui.auth.SignInFooter(onTryDemo = tryDemo) },
+                )
+            } else if (introDecision != com.tmplayer.data.IntroRules.Decision.Wait) {
+                @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                androidx.compose.foundation.layout.Column(Modifier.fillMaxSize()) {
+                    val keyboard = WindowInsets.isImeVisible
+                    Box(
                         Modifier
+                            .weight(1f)
                             .fillMaxWidth()
-                            .windowInsetsPadding(WindowInsets.navigationBars)
-                            .padding(horizontal = 24.dp)
-                            .padding(top = 6.dp, bottom = if (FormFactor.isTv(context)) Tv.SafeV else 10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                            .then(if (keyboard) Modifier else Modifier.consumeWindowInsets(WindowInsets.navigationBars)),
                     ) {
-                        if (FormFactor.isTv(context)) {
-                            // Two real buttons on a remote, not a dropdown: a remote's D-pad reads a
-                            // button it can land on directly far better than a menu it has to open
-                            // first, and two is still little enough to show both at once.
-                            androidx.compose.foundation.layout.Row(
-                                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
-                            ) {
-                                com.tmplayer.ui.components.TmSecondaryButton(onClick = openProxies) {
-                                    androidx.tv.material3.Text(loginFooterStrings.loginProxySettings)
-                                }
-                                com.tmplayer.ui.components.TmSecondaryButton(onClick = sendLogs) {
-                                    androidx.tv.material3.Text(loginFooterStrings.logsSave)
-                                }
-                            }
-                        } else {
-                            // A single icon on a phone, where "Proxy settings" and "Send logs" are
-                            // both rare, diagnostic actions: one button under the form reads calmer
-                            // than two competing with it, and the sheet is a tap away either way.
-                            var moreOpen by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
-                            Box {
-                                androidx.compose.material3.IconButton(onClick = { moreOpen = true }) {
-                                    androidx.compose.material3.Icon(
-                                        com.tmplayer.ui.icons.TmIcons.MoreVert,
-                                        contentDescription = loginFooterStrings.commonMoreOptions,
-                                        tint = Tone.muted,
-                                    )
-                                }
-                                com.tmplayer.ui.components.TmDropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = { androidx.compose.material3.Text(loginFooterStrings.loginProxySettings) },
-                                        onClick = { moreOpen = false; openProxies() },
-                                    )
-                                    androidx.compose.material3.DropdownMenuItem(
-                                        text = { androidx.compose.material3.Text(loginFooterStrings.logsSend) },
-                                        onClick = { moreOpen = false; sendLogs() },
-                                    )
-                                }
-                            }
-                        }
-                        androidx.compose.material3.Text(
-                            L.authUnofficial,
-                            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
-                            color = Tone.muted,
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                            modifier = Modifier.fillMaxWidth(),
+                        LoginScreen(
+                            state = shownAuth,
+                            submitError = signInError,
+                            onSubmitPassword = { password ->
+                                signInError = null
+                                scope.launch { signInError = Td.submitPassword(password) }
+                            },
+                            onStartOver = {
+                                signInError = null
+                                scope.launch { Td.restartSignIn() }
+                            },
+                            onChooseMethod = { method ->
+                                signInError = null
+                                scope.launch { Td.chooseSignInMethod(method) }
+                            },
+                            onRefreshQr = {
+                                signInError = null
+                                scope.launch { Td.refreshQrCode() }
+                            },
+                            onSubmitPhoneNumber = { number ->
+                                signInError = null
+                                scope.launch { signInError = Td.submitPhoneNumber(number) }
+                            },
+                            onSubmitCode = { code ->
+                                signInError = null
+                                scope.launch { signInError = Td.submitCode(code) }
+                            },
+                            onCancelPhoneEntry = {
+                                signInError = null
+                                scope.launch { Td.cancelPhoneEntry() }
+                            },
+                            onResendCode = {
+                                signInError = null
+                                scope.launch { signInError = Td.resendCode() }
+                            },
+                            onSubmitEmailAddress = { address ->
+                                signInError = null
+                                scope.launch { signInError = Td.submitEmailAddress(address) }
+                            },
+                            onSubmitEmailCode = { code ->
+                                signInError = null
+                                scope.launch { signInError = Td.submitEmailCode(code) }
+                            },
+                            onRun = { block ->
+                                signInError = null
+                                scope.launch { signInError = block() }
+                            },
                         )
                     }
+                    if (!keyboard) com.tmplayer.ui.auth.SignInFooter(onTryDemo = tryDemo)
                 }
             }
             // Telegram ended the session (HX23): why the sign in is back, where a banner about the
             // line would otherwise go.
-            if (!com.tmplayer.ui.connect.signInBannerShown()) {
+            if (!introUp && !com.tmplayer.ui.connect.signInBannerShown()) {
                 com.tmplayer.ui.connect.SessionEndedNote(
                     Modifier
                         .align(Alignment.TopCenter)
@@ -1607,10 +2286,10 @@ private fun Root() {
                     .align(Alignment.BottomCenter)
                     // Above the loader, which is where being offline matters most.
                     .zIndex(2f)
-                    .padding(bottom = 20.dp),
+                    .padding(bottom = if (FormFactor.isTv(context)) com.tmplayer.ui.theme.Tv.SafeV else 20.dp),
             )
             // A sign in pane with no line to Telegram yet: say so before a number goes nowhere.
-            if (com.tmplayer.ui.connect.signInBannerShown()) {
+            if (!introUp && com.tmplayer.ui.connect.signInBannerShown()) {
                 com.tmplayer.ui.connect.ConnectBanner(
                     onOpenProxies = { com.tmplayer.ui.connect.ProxyScreenState.open = true },
                     modifier = Modifier
@@ -1621,6 +2300,8 @@ private fun Root() {
                 )
             }
             com.tmplayer.ui.connect.ProxyScreenHost(Modifier.zIndex(3f))
+            // Nobody is signed in here, so a new API ID starts the sign in over at once (HX112).
+            com.tmplayer.ui.connect.ApiIdScreenHost(onSignOut = null, modifier = Modifier.zIndex(3f))
             // The crash question is asked on the sign in screens too: the shell's copy below is
             // never reached from here, and an ANR or native crash before sign in would otherwise
             // wait for a sign in that may never come.
@@ -1628,51 +2309,12 @@ private fun Root() {
             return@Box
         }
 
-        // The setup after sign in (CP67), in place of the shell until it is done or skipped. It no
-        // longer waits for the chat list: only the mandatory chat choice after it needs that.
-        if (setupPending) {
-            // What this device is short of, and which settings would help (CP68): the Device step.
-            val fit = com.tmplayer.ui.onboarding.rememberDeviceFit()
-            val light by settings.lightSettings.collectAsStateWithLifecycle(initialValue = null)
-            val seekThumbnails = com.tmplayer.ui.onboarding.rememberSeekThumbnailsShown()
-            val lightNow = light
-            if (lightNow == null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { androidx.compose.material3.CircularProgressIndicator(color = Tone.accent) }
-                return@Box
-            }
-            val finish: () -> Unit = { scope.launch { runCatching { settings.markSetupDone() } } }
-            // Read once, as the setup opens: applying them must not take the step away under the viewer.
-            val recommendations = remember {
-                com.tmplayer.data.DeviceFitRules.recommendations(fit, lightNow, seekThumbnails)
-            }
-            // The same steps Settings' Setup choices lists (Setup.stepsFor), read once as the setup opens.
-            val steps = remember {
-                Setup.stepsFor(
-                    FormFactor.form(context),
-                    posters = com.tmplayer.online.OnlineMetadata.current != null,
-                    recommendations = recommendations,
-                )
-            }
-            // Appearance, then the choices; the quick tour is offered on its own once the shell is up.
-            SetupAndTour(
-                settings,
-                steps,
-                onDone = finish,
-                fit = fit,
-                recommendations = recommendations,
-                // CP102f: the crash report question, only in a build with somewhere to send one.
-                crashReporting = remember {
-                    com.tmplayer.ui.onboarding.CrashReporting(CrashReports.available) { on ->
-                        if (on) CrashReports.start(context, true) else CrashReports.stop()
-                    }
-                },
+        // The quick tour on its own (CP69): taken from the Tips card on Home, or opened from Settings.
+        if (!setupPending && tourState == SettingsStore.TourState.Pending) {
+            TourOnly(
+                onDone = { scope.launch { val _ = runCatching { settings.markTourDone() } } },
+                onSkip = { scope.launch { val _ = runCatching { settings.markTourSkipped() } } },
             )
-            return@Box
-        }
-
-        // The quick tour on its own (CP69): taken from the offer below, or opened from Settings.
-        if (tourState == SettingsStore.TourState.Pending) {
-            TourOnly(onDone = { scope.launch { runCatching { settings.markTourDone() } } })
             return@Box
         }
 
@@ -1680,6 +2322,11 @@ private fun Root() {
         // cannot walk out of it into the screen behind. Back leaves the app.
         if (appLock?.onOpen == true && !appUnlocked) {
             val activity = LocalActivity.current
+            // A fingerprint or face, for this pad only (WP-41): offered once the opt-in has been read as on
+            // (null before: nothing is shown, nothing can open the pad but the PIN). Its success unlocks the
+            // app and nothing else: Settings still asks for the PIN, as does signing out.
+            val biometricOn by settings.appLockBiometric.collectAsStateWithLifecycle(initialValue = null)
+            val prompter = remember(activity) { (activity as? FragmentActivity)?.let { com.tmplayer.ui.lock.BiometricPrompter(it) } }
             PinPad(
                 settings = settings,
                 purpose = PinPurpose.Check,
@@ -1688,9 +2335,11 @@ private fun Root() {
                 onDone = {
                     AppLockSession.unlock()
                     // The PIN has just been given; Settings need not ask for it again this visit.
-                    settingsUnlocked = true
+                    com.tmplayer.data.SettingsUnlock.unlock()
                 },
                 onCancel = { activity?.finish() },
+                biometric = if (biometricOn == true) prompter else null,
+                onBiometric = { AppLockSession.unlock() },
             )
             return@Box
         }
@@ -1698,9 +2347,37 @@ private fun Root() {
         // The mandatory chat choice (ChatsGate), after the app lock so a locked app is unlocked
         // before any chat name is shown. In place of the app, not over it, so a remote cannot walk
         // out of it; it goes by itself once Done writes the choice. Back leaves the app. The view
-        // model is kept under a fixed key, so a rotation keeps the ticks.
+        // model is kept under the gate run, so a rotation keeps the ticks and a later gate starts clean.
+        // The setup after sign in is this same picker (R3): "Which chats have your videos?", then
+        // Home. Its waits are the spinner with "Loading your chats" under it, or the offline card.
+        if (setupPending) {
+            com.tmplayer.ui.onboarding.SetupFlowEffects(settings, setupFlow, replay = setupReplay)
+            when (setupFlow) {
+                com.tmplayer.data.SetupFlow.Next.Choose -> {
+                    val activity = LocalActivity.current
+                    com.tmplayer.ui.browse.AddChatsPage(
+                        settings = settings,
+                        chatsViewModel = chatsViewModel,
+                        run = gateRun,
+                        // Only a replay has a Back and a Done that closes it; a first run never draws the picker.
+                        onClose = { scope.launch { val _ = runCatching { settings.finishChatsStep() } } },
+                        required = com.tmplayer.data.SetupFlow.required(setupReplay),
+                        onLeave = { activity?.finish() },
+                    )
+                }
+                com.tmplayer.data.SetupFlow.Next.Offline -> com.tmplayer.ui.browse.SetupOffline()
+                com.tmplayer.data.SetupFlow.Next.Wait -> com.tmplayer.ui.browse.ChatsGateWaiting()
+                // The first run's last page (owner, 2026-12-08): the sponsor card, drawn full screen by SponsorRoot's layer.
+                com.tmplayer.data.SetupFlow.Next.Card ->
+                    com.tmplayer.ui.sponsor.FirstRunSponsorStep(settings, com.tmplayer.ui.sponsor.LocalSponsor.current)
+                else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    androidx.compose.material3.CircularProgressIndicator(color = Tone.accent)
+                }
+            }
+            return@Box
+        }
         if (chatsGate == com.tmplayer.data.ChatsGate.Move.Wait) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { androidx.compose.material3.CircularProgressIndicator(color = Tone.accent) }
+            com.tmplayer.ui.browse.ChatsGateWaiting()
             return@Box
         }
         if (chatsGate == com.tmplayer.data.ChatsGate.Move.Show) {
@@ -1708,7 +2385,7 @@ private fun Root() {
             com.tmplayer.ui.browse.AddChatsPage(
                 settings = settings,
                 chatsViewModel = chatsViewModel,
-                run = GATE_RUN,
+                run = gateRun,
                 onClose = {},
                 required = true,
                 onLeave = { activity?.finish() },
@@ -1716,70 +2393,66 @@ private fun Root() {
             return@Box
         }
 
-        // Back to browsing locks Settings again.
+        // Anywhere but Settings and its own pages (About, Add chats) locks Settings again: Downloads
+        // too, so its bar's Sign out asks the PIN, as a new visit does (SEC-03).
         LaunchedEffect(screen) {
-            if (screen is Screen.Chats || screen is Screen.Media) settingsUnlocked = false
+            if (screen !is Screen.Settings && screen !is Screen.About && screen !is Screen.AddChats) {
+                com.tmplayer.data.SettingsUnlock.lock()
+            }
         }
 
         // A chat restored from the saved state carries only what could be written down, so its
         // blurred preview is missing until the real row turns up, when it is swapped back in.
-        LaunchedEffect(chats, screen) {
+        LaunchedEffect(screen) {
             val open = screen as? Screen.Media ?: return@LaunchedEffect
             if (open.chat.miniThumbnail != null) return@LaunchedEffect
-            chats.firstOrNull { it.id == open.chat.id }
-                ?.takeIf { it.miniThumbnail != null }
-                ?.let { screen = Screen.Media(it) }
+            // Followed here rather than keyed on, so a new list wakes this effect and not the shell.
+            snapshotFlow { chatList.value }.collect { chats ->
+                chats.firstOrNull { it.id == open.chat.id }
+                    ?.takeIf { it.miniThumbnail != null }
+                    ?.let { screen = Screen.Media(it) }
+            }
         }
 
         // Straight back into whatever was being watched last. Not routed through openChat: this
         // is not the viewer picking a chat, and rewriting the record it just read would be noise.
-        LaunchedEffect(chatsState, autoOpened) {
+        LaunchedEffect(chatsLoading, autoOpened, openLastChat) {
             if (autoOpened) {
                 autoOpenDecided = true
                 return@LaunchedEffect
             }
+            if (!openLastChat && launchOpenLastChat == false) {
+                autoOpenDecided = true
+                return@LaunchedEffect
+            }
             // The chat list is still arriving, and which chat is in it is the whole question.
-            if (chatsState is UiState.Loading) return@LaunchedEffect
+            if (chatsLoading) return@LaunchedEffect
 
             autoOpened = true
             val target = settings.autoOpenTarget()
-            chats.firstOrNull { it.id == target }?.let { screen = Screen.Media(it) }
+            chatList.value.firstOrNull { it.id == target }?.let { screen = Screen.Media(it) }
             autoOpenDecided = true
         }
 
         // A new videos notification pressed: the chat it named, once the list has it, in place of
         // whatever the launch would have opened. A chat the kids lock hides is not in the list.
         val requestedChat by MainActivity.requestedChat.collectAsStateWithLifecycle()
-        LaunchedEffect(requestedChat, chatsState) {
+        LaunchedEffect(requestedChat, chatsLoading) {
             val wanted = requestedChat ?: return@LaunchedEffect
             if (wanted == 0L) {
                 screen = Screen.Chats
             } else {
-                if (chatsState is UiState.Loading) return@LaunchedEffect
-                chats.firstOrNull { it.id == wanted }?.let { screen = Screen.Media(it) }
+                if (chatsLoading) return@LaunchedEffect
+                chatList.value.firstOrNull { it.id == wanted }?.let { screen = Screen.Media(it) }
             }
             autoOpened = true
             autoOpenDecided = true
             MainActivity.requestedChat.value = null
         }
 
-        // At the top level Back would leave the app outright, and on a remote it sits right next
-        // to the D-pad and is very easy to hit by accident. Two presses, the way every other app
-        // on this television does it.
-        if (screen is Screen.Chats) {
-            val activity = LocalActivity.current
-            BackHandler {
-                if (exitArmed) activity?.finish() else { exitArmed = true; toast(L.mainBackAgain) }
-            }
-            // The second press has to follow the first, not arrive ten minutes later on a screen
-            // the viewer has long since forgotten pressing Back on.
-            LaunchedEffect(exitArmed) {
-                if (exitArmed) {
-                    delay(EXIT_WINDOW_MS)
-                    exitArmed = false
-                }
-            }
-        }
+        // The top level has no Back handler of its own: Back leaves, as in every other app, with no
+        // "press again" (rule 13 of the UX interaction plan), and the system's back-to-home
+        // animation plays because nothing here claims the press.
 
         // Home's rows, built here rather than inside Home so the TV home screen channels follow
         // them whichever screen is open. Recently added is the featured carousel at the top of
@@ -1787,19 +2460,24 @@ private fun Root() {
         // not repeat that chat's own row as a row of its own would.
         // Null until the setting is read, so no row that is off is fetched for the first frame.
         val homeLayout by remember { settings.homeLayout }.collectAsStateWithLifecycle(initialValue = null)
-        val homeRows = rememberHomeRows(
-            homeViewModel, chats, favorites, continueWatching, watchLater, watchedVideos.values,
-            recentMinStarred = 1,
-            layout = homeLayout,
-        )
+        // Worked out in a scope of their own (ShellHomeRows): each answer of a chat Home reads, and
+        // each change to the chat list, recomposes that and the browser's Home, not the shell.
+        val homeRows = remember { mutableStateOf(homeViewModel.lastRows, androidx.compose.runtime.referentialEqualityPolicy()) }
         val tvChannelsOn by settings.tvChannels.collectAsStateWithLifecycle(initialValue = null)
-        TvHomeChannels(
+        ShellHomeRows(
             model = homeViewModel,
-            rows = homeRows,
-            chats = chats,
+            chats = chatList,
+            favourites = favorites,
+            continueWatching = continueWatching,
+            watchLater = watchLater,
+            watched = watchedVideos.values,
+            layout = homeLayout,
+            lists = namedLists.orEmpty(),
             watchProgress = watchProgress,
             signedIn = auth is AuthState.Ready,
-            enabled = tvChannelsOn,
+            // Safe mode leaves the channels as they are: null is "not known yet", which does nothing.
+            channelsOn = if (com.tmplayer.data.SafeMode.active) null else tvChannelsOn,
+            into = homeRows,
         )
         // A show's card on the home screen: Home, where its page opens over the rows (HomePane
         // reads the ask). Given up after a minute, so a show that never turns up in the rows does
@@ -1832,6 +2510,7 @@ private fun Root() {
                 screen = Screen.Settings
             }
         }
+        shellKeys.settings = openSettings
         val openDownloads: () -> Unit = {
             if (screen !is Screen.Downloads) {
                 downloadsCameFrom = TouchRoutes.backTarget(
@@ -1843,8 +2522,8 @@ private fun Root() {
                     home = Screen.Chats,
                 )
             }
-            downloadsOnCached = false
             downloadsFreeUp = 0
+            downloadsClear = emptySet()
             screen = Screen.Downloads
         }
         // "Add chats" from Settings' Library, a chat list or Home with nothing added (AddChatsRequest):
@@ -1893,6 +2572,27 @@ private fun Root() {
                 browseTo(BrowseSection.of(BrowseTab.History))
             },
             onUpdate = { showUpdate = true },
+            // The compact version row of the account sheet: About, with the build and the update source.
+            onAbout = {
+                openSettings()
+                settingsPage = SettingsPage.About
+            },
+            onSwitchProfile = profileFlow?.takeIf { severalProfiles }?.let { flow -> { flow.ask() } },
+            // Add account with one profile, the picker with more (WP-02, WP-103). Add asks the app
+            // lock's PIN itself (ProfileFlow.add, closed while the lock is unread): one PIN, once.
+            onSwitchOrAdd = profileFlow?.let { flow -> { com.tmplayer.ui.browse.switchOrAdd(flow, severalProfiles) } },
+            onSignOut = { signOutState.request() },
+            signOutPhase = signOutState.phase,
+            profile = profileList?.active,
+            // The television's standing sync status: the account sheet's row, which opens the sync switch.
+            syncNote = if (tvForStanding) com.tmplayer.ui.components.TvStatusRules.standingSentence(LocalStrings.current, globalLine) else null,
+            onSyncNote = if (tvForStanding) ({
+                openSettings()
+                settingsPage = SettingsPage.Accounts
+            }) else null,
+            // A profile panel or PIN pad, a notice, or the app lock over the pages: no hint over them.
+            promptUp = (profileFlow != null && (profileFlow.stage != com.tmplayer.ui.lock.ProfileFlow.Stage.Picker || profileFlow.notice != null)) ||
+                (appLock?.onOpen == true && !appUnlocked),
         )
 
         // The television's top bar over Downloads, as it is over the browser's pages. Settings has
@@ -1903,17 +2603,29 @@ private fun Root() {
         // Back from Settings to Downloads puts the remote back on the bar's picture, which opened it.
         var tvBarHold by remember { mutableStateOf(0) }
         var tvBarFocused by remember { mutableStateOf(false) }
+        // The page shrinking under a back gesture (WP-44): chat, Settings and About leave with the system's preview.
+        val pageBack = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
         val screens: @Composable (Screen) -> Unit = screens@{ current ->
         when (current) {
             is Screen.Chats -> {
                 BrowseScreen(
                     // Held on its own loading state until the jump has been decided, so the
                     // launch looks like one screen loading rather than two screens fighting.
-                    state = if (autoOpenDecided) chatsState else UiState.Loading(),
+                    state = if (autoOpenDecided) chatsState.value else UiState.Loading(),
                     account = accountHeader,
                     favorites = favorites,
                     continueWatching = continueWatching,
                     onRetry = chatsViewModel::retry,
+                    folders = chatFolders,
+                    folderStatus = chatFolderStatus,
+                    onFolderMembers = { wanted ->
+                        if (wanted) {
+                            chatsViewModel.wantFolders(com.tmplayer.ui.browse.FolderReader.ChatsPage)
+                        } else {
+                            chatsViewModel.unwantFolders(com.tmplayer.ui.browse.FolderReader.ChatsPage)
+                        }
+                    },
+                    onRetryFolders = chatsViewModel::retryFolders,
                     onRefresh = {
                         // Telegram answers a request made during a flood wait by extending it, so
                         // the button holds off and says how long rather than digging deeper.
@@ -1963,6 +2675,14 @@ private fun Root() {
                                 .onFailure { android.util.Log.w("TMPlayer", "removing a chat failed", it) }
                         }
                     },
+                    onTurnOffAllChats = {
+                        scope.launch {
+                            // Whole only once the list says it has no more to read (a chat still on its way is never called gone).
+                            val whole = !chatsViewModel.paging.value.more && !chatsViewModel.paging.value.partial
+                            runCatching { settings.turnOffAllChats(chatsViewModel.everything.value, whole) }
+                                .onFailure { android.util.Log.w("TMPlayer", "turning off All chats failed", it) }
+                        }
+                    },
                     onClearHistory = { scope.launch { settings.clearWatchHistory() } },
                     onMarkMediaWatched = { record ->
                         setWatched(record.toMediaItem(), record.chatTitle, watched = true)
@@ -1974,13 +2694,13 @@ private fun Root() {
                     onMarkUnwatched = { record ->
                         setWatched(HomeRows.watchedItem(record, watchedHistory), record.chatTitle, watched = false)
                     },
-                    onClearWatched = { scope.launch { runCatching { watchedStore.clear() } } },
+                    onClearWatched = { scope.launch { val _ = runCatching { watchedStore.clear() } } },
                     watchLater = watchLater,
                     onOpenWatchLater = { record -> openStored(record.toMediaItem(), record.chatTitle) },
                     // The card leaving the row is the answer.
                     onRemoveWatchLater = { record ->
                         App.backgroundScope.launch {
-                            runCatching { watchedStore.watchLater.remove(record) }
+                            val _ = runCatching { watchedStore.watchLater.remove(record) }
                         }
                     },
                     // Marked "Opens on launch" only while Carry on from the last chat is on.
@@ -1990,13 +2710,13 @@ private fun Root() {
                         if (section == savedSection) openSavedMessages { pickedTabKey = BrowseSection.encode(section) }
                         else pickedTabKey = BrowseSection.encode(section)
                     },
-                    folders = folders,
-                    homeRows = homeRows,
-                    homeRowsReady = homeViewModel.rowsSettled,
+                    homeRows = homeRows.value,
+                    homeRowsReady = homeViewModel.loadState(homeRows.value).ready,
+                    homeFromSaved = homeViewModel.restored,
                     homeLayout = homeLayout ?: com.tmplayer.data.HomeLayout(),
                     onOpenHomeSettings = {
                         openSettings()
-                        settingsPage = SettingsPage.Home
+                        settingsPage = SettingsPage.Library
                     },
                     homeArt = homeViewModel.art.collectAsStateWithLifecycle().value,
                     homeWatch = homeWatch,
@@ -2004,23 +2724,38 @@ private fun Root() {
                         when (row) {
                             is HomeRow.Chat -> homeViewModel.request(row.chatId)
                             is HomeRow.Recent -> homeViewModel.requestRecent()
-                            is HomeRow.Continue, is HomeRow.WatchLater, is HomeRow.NewEpisodes -> Unit
+                            is HomeRow.Continue, is HomeRow.WatchLater, is HomeRow.Listed, is HomeRow.NewEpisodes -> Unit
                         }
                     },
+                    onHomeRowSeen = { row ->
+                        when (row) {
+                            is HomeRow.Chat -> homeViewModel.rowShown(row.chatId)
+                            is HomeRow.Recent -> homeViewModel.requestRecent()
+                            is HomeRow.Continue, is HomeRow.WatchLater, is HomeRow.Listed, is HomeRow.NewEpisodes -> Unit
+                        }
+                    },
+                    onHomeRowLeft = { row -> if (row is HomeRow.Chat) homeViewModel.rowGone(row.chatId) },
                     onHomeArtWanted = homeViewModel::requestArt,
                     homeFeedOf = homeViewModel::seeAll,
                     chatPaging = chatsViewModel.paging.collectAsStateWithLifecycle().value,
                     onMoreChats = chatsViewModel::loadMoreChats,
-                    onRetryFolders = chatsViewModel::retryFolders,
                     onHomeLaterArtWanted = homeViewModel::requestArt,
                     onPlayMedia = { item, chatTitle -> play(item, chatTitle = chatTitle) },
                     homeRefreshing = homeViewModel.refreshing.collectAsStateWithLifecycle().value,
+                    chatsRefreshing = chatsViewModel.refreshing.collectAsStateWithLifecycle().value,
+                    // What failed, what is kept and what is slow, for the status line and Home's foot (WP-93).
+                    chatsStatus = chatsViewModel.listStatus.collectAsStateWithLifecycle().value,
+                    homeStatus = homeViewModel.status.collectAsStateWithLifecycle().value,
+                    homeStalled = homeViewModel.stalled.collectAsStateWithLifecycle().value,
+                    onRetryHomeRows = homeViewModel::retryFailedRows,
                     // Home's own rows alone (HX44): the chat list no longer needs a manual sync
                     // piggybacked on this, since TDLib's own updates already keep it live.
                     onRefreshHome = { homeViewModel.refreshInPlace() },
                     onSetMediaWatched = { item, chatTitle, watched -> setWatched(item, chatTitle, watched) },
                     onMessage = toast,
                     onSearched = { settings.addRecentSearch(it) },
+                    namedLists = namedLists,
+                    listsStore = watchedStore.lists,
                 )
             }
 
@@ -2031,7 +2766,10 @@ private fun Root() {
                     autoOpened = true
                     screen = Screen.Chats
                 }
-                BackHandler(onBack = leaveChat)
+                com.tmplayer.ui.components.PredictivePageBack(pageBack, onBack = leaveChat)
+                // Another chat is another screen (WP-94): its own remembered state, shelf and scroll,
+                // so nothing of the chat left shows under the new chat's header.
+                androidx.compose.runtime.key(current.chat.id) {
                 MediaGridScreen(
                     onBack = leaveChat,
                     chatId = current.chat.id,
@@ -2057,6 +2795,7 @@ private fun Root() {
                     onOfflineAction = toast,
                     connectionNotice = connectionNotice,
                 )
+                }
             }
 
             is Screen.Downloads -> {
@@ -2067,13 +2806,13 @@ private fun Root() {
                     if (downloadsCameFrom is Screen.Chats) railReturn = com.tmplayer.ui.browse.RailReturn.Downloads
                     screen = downloadsCameFrom
                 }
-                // On a television one Back leaves too, the remote landing on the account's picture
-                // whose menu opened Downloads, as Back from Settings does: going by way of the bar
-                // took two presses (2026-10-21).
+                // On a television one Back leaves too, the remote landing on the bar, on the page it
+                // comes back to: Downloads is a place on the bar now (R2), not behind the picture, so
+                // there is no account item to go back to.
                 BackHandler(
                     onBack = {
                         if (tvBarShown) {
-                            if (downloadsCameFrom is Screen.Chats) railReturn = com.tmplayer.ui.browse.RailReturn.Profile
+                            if (downloadsCameFrom is Screen.Chats) railReturn = com.tmplayer.ui.browse.RailReturn.Downloads
                             screen = downloadsCameFrom
                         } else {
                             leaveDownloads()
@@ -2082,16 +2821,27 @@ private fun Root() {
                 )
                 // Keyed on the ask, so a second "Not enough space" while the page is up opens the
                 // sheet again rather than finding it already spent.
-                key(downloadsFreeUp) {
+                key(downloadsFreeUp, downloadsClear) {
                     DownloadsScreen(
+                        clearGroups = downloadsClear,
+                        onCleared = { downloadsClear = emptySet(); screen = Screen.Settings },
                         onPlay = { record -> resumeMedia(record) },
                         onBack = leaveDownloads,
-                        openOnCached = downloadsOnCached,
                         openFreeUp = downloadsFreeUp > 0,
                         askedForRoom = downloadsFreeUp > 0 && downloadsAskedForRoom,
+                        onFreeUpClosed = if (downloadsFreeUp > 0 && !downloadsAskedForRoom && downloadsCameFrom is Screen.Settings) {
+                            { screen = Screen.Settings }
+                        } else {
+                            null
+                        },
                         // An empty Downloads page: to the chats, where Download is.
                         onBrowse = {
                             pickedTabKey = BrowseSection.encode(BrowseSection.of(BrowseTab.Chats))
+                            screen = Screen.Chats
+                        },
+                        // Download season is on a show's page, which Home opens.
+                        onDownloadSeason = {
+                            pickedTabKey = BrowseSection.encode(BrowseSection.of(BrowseTab.Home))
                             screen = Screen.Chats
                         },
                     )
@@ -2110,11 +2860,11 @@ private fun Root() {
                     if (tvBar && settingsCameFrom is Screen.Downloads) tvBarHold++
                     screen = settingsCameFrom
                 }
-                BackHandler(onBack = leaveSettings)
+                com.tmplayer.ui.components.PredictivePageBack(pageBack, onBack = leaveSettings)
                 val lock = appLock
                 // With no PIN there is nothing to ask, and a PIN set from inside Settings must not
                 // lock the viewer out of the page they set it on.
-                LaunchedEffect(lock?.pinSet) { if (lock?.pinSet == false) settingsUnlocked = true }
+                LaunchedEffect(lock?.pinSet) { if (lock?.pinSet == false) com.tmplayer.data.SettingsUnlock.unlock() }
                 // No floating bar: Settings is a screen pushed from the picture's popover, with
                 // its own back arrow, as a chat is.
                 TouchPage(null)
@@ -2124,13 +2874,13 @@ private fun Root() {
                         settings = settings,
                         purpose = PinPurpose.Check,
                         title = s.lockEnterForSettings,
-                        onDone = { settingsUnlocked = true },
+                        onDone = { com.tmplayer.data.SettingsUnlock.unlock() },
                         onCancel = leaveSettings,
                     )
                     return@screens
                 }
                 SettingsScreen(
-                    chats = chats,
+                    chats = chatList.value,
                     account = accountHeader,
                     onLoggedOut = {
                         settingsPage = null
@@ -2140,21 +2890,27 @@ private fun Root() {
                     // Storage's Free up space: the Downloads page with the review up, Back to Settings.
                     onFreeUpSpace = {
                         downloadsCameFrom = Screen.Settings
-                        downloadsOnCached = false
                         downloadsFreeUp += 1
                         downloadsAskedForRoom = false
+                        screen = Screen.Downloads
+                    },
+                    onClearStorage = { groups ->
+                        downloadsCameFrom = Screen.Settings
+                        downloadsFreeUp = 0
+                        downloadsClear = groups
                         screen = Screen.Downloads
                     },
                     onOpenAbout = { screen = Screen.About },
                     onOpenAddChats = openAddChats,
                     initialPage = settingsPage,
                     onPageChange = { settingsPage = it },
+                    signOut = signOutState,
                 )
             }
 
             is Screen.About -> {
                 val leaveAbout = { screen = Screen.Settings }
-                BackHandler(onBack = leaveAbout)
+                com.tmplayer.ui.components.PredictivePageBack(pageBack, onBack = leaveAbout)
                 AboutScreen(onBack = leaveAbout)
             }
 
@@ -2164,85 +2920,175 @@ private fun Root() {
                     settings = settings,
                     chatsViewModel = chatsViewModel,
                     run = addChatsRun,
-                    onClose = { screen = addChatsCameFrom },
+                    onClose = {
+                        // On a television the remote goes back to the bar's Choose chats button
+                        // when the picker was opened over Chats; from Settings, Back
+                        // returns to Settings as before.
+                        if (tvBar && addChatsCameFrom is Screen.Chats) railReturn = com.tmplayer.ui.browse.RailReturn.ChooseChats
+                        screen = addChatsCameFrom
+                    },
                 )
             }
         }
         }
 
-        if (FormFactor.isTv(context)) {
-            val tvPageFocus = remember { androidx.compose.ui.focus.FocusRequester() }
-            com.tmplayer.ui.browse.TvBarFrame(
-                shown = tvBarShown,
-                holdBar = tvBarHold,
-                barFocus = tvBarFocus,
-                contentFocus = tvPageFocus,
-                bar = {
-                    // A tab picked here lands in the browser with the remote still on the bar.
-                    val stayOnBar = { railReturn = com.tmplayer.ui.browse.RailReturn.Settings }
-                    com.tmplayer.ui.browse.TvTopBar(
-                        nav = touchNav,
-                        current = null,
-                        inProfile = screen is Screen.Downloads,
-                        searchOpen = false,
-                        onHome = { stayOnBar(); touchNav.onHome() },
-                        onChats = { stayOnBar(); touchNav.onChats() },
-                        onSearch = {
-                            com.tmplayer.ui.browse.TvBarSignals.searchAsked.value = true
-                            screen = Screen.Chats
-                        },
-                        beforeProfile = stayOnBar,
-                        onRefresh = null,
-                        currentFocus = tvBarFocus,
-                        contentFocus = tvPageFocus,
-                        overArt = false,
-                        modifier = Modifier.onFocusChanged { tvBarFocused = it.hasFocus },
-                    )
-                },
-            ) { screens(screen) }
-        } else {
-            // The phone: one floating bar over every page it belongs to, and the pages changing
-            // under it the way Home and Chats do (see PhoneBrowse), each keeping its scroll.
-            val holder = rememberSaveableStateHolder()
-            // The end a pushed screen comes in from: the right, or the left in a right to left language.
-            val endSign = if (androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl) -1 else 1
-            TouchNavHost(nav = touchNav, chrome = touchChrome, pageKey = TouchScreens.key(screen)) {
-                AnimatedContent(
-                    targetState = screen,
-                    contentKey = { TouchScreens.key(it) },
-                    transitionSpec = {
-                        val from = TouchScreens.order(initialState, pickedTab)
-                        val to = TouchScreens.order(targetState, pickedTab)
-                        val push = TouchScreens.isPushed(targetState) && initialState !is Screen.About && initialState !is Screen.AddChats
-                        val pop = TouchScreens.isPushed(initialState) && targetState !is Screen.About && targetState !is Screen.AddChats
-                        when {
-                            // Settings, pushed over the page that opened it and popped back off:
-                            // in from the end and out towards it, the way a pushed screen moves.
-                            (push || pop) && reducedMotion -> fadeIn(Motion.standard(Motion.Fast)) togetherWith fadeOut(Motion.standard(Motion.Fast))
-                            push || pop -> {
-                                val sign = if (push) endSign else -endSign
-                                (
-                                    fadeIn(Motion.standard(Motion.Normal)) +
-                                        slideInHorizontally(Motion.standard(Motion.Normal)) { width -> sign * width / TouchScreens.PUSH_PART }
-                                    ) togetherWith (
-                                    fadeOut(Motion.standard(Motion.Fast)) +
-                                        slideOutHorizontally(Motion.standard(Motion.Normal)) { width -> -sign * width / TouchScreens.PUSH_PART }
-                                    )
+        // The quick tour's offer (CP69, ON-11, D-1): a quiet card in a row of its own under the
+        // page, so it never covers a row or stacks with the television's browse hint. Offered once
+        // to a fresh sign in after the setup, and to an install that was signed in before it
+        // existed. Behind every other card, on the chat list only. Not now brings it back once
+        // after a week; the second time it says No thanks.
+        val crashQuestion by CrashReports.pending.collectAsStateWithLifecycle()
+        val crashPending = crashQuestion != null
+        val noticeLanguage = languageNotice.language
+        var tvHintUp by remember { mutableStateOf(FormFactor.isTv(context)) }
+        val tourOffer = SettingsStore.tipsDue(tourState) && inShell &&
+            screen is Screen.Chats && !showUpdate && noticeLanguage == null && !pickingLanguage &&
+            !whatsNew.showing && supportRung == 0 && !crashPending
+        // On the phone and the tablet the card stands in the floating bar's banner slot, just
+        // above the bar, rather than in a row under it; the connection notice goes first and the
+        // card comes when it is gone. The television keeps its slim row at the foot.
+        val tipAboveBar = tourOffer && !FormFactor.isTv(context)
+        com.tmplayer.ui.settings.TourOfferFrame(
+            offer = tourOffer && !tipAboveBar,
+            hintUp = tvHintUp && FormFactor.isTv(context) && inShell && screen is Screen.Chats,
+            card = { cardModifier ->
+                TipsCard(
+                    onShow = { scope.launch { val _ = runCatching { settings.openTour() } } },
+                    // One tap, one answer: the card does not come back (the tour stays in Settings).
+                    onDismiss = { scope.launch { val _ = runCatching { settings.markTourSkipped() } } },
+                    modifier = cardModifier,
+                )
+            },
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            if (FormFactor.isTv(context)) {
+                val tvPageFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+                com.tmplayer.ui.browse.TvBarFrame(
+                    shown = tvBarShown,
+                    holdBar = tvBarHold,
+                    barFocus = tvBarFocus,
+                    contentFocus = tvPageFocus,
+                    bar = {
+                        // A tab picked here lands in the browser with the remote still on the bar.
+                        val stayOnBar = { railReturn = com.tmplayer.ui.browse.RailReturn.Settings }
+                        com.tmplayer.ui.browse.TvTopBar(
+                            nav = touchNav,
+                            current = null,
+                            inProfile = screen is Screen.Downloads,
+                            downloadsShown = screen is Screen.Downloads,
+                            searchOpen = false,
+                            onHome = { stayOnBar(); touchNav.onHome() },
+                            onChats = { stayOnBar(); touchNav.onChats() },
+                            onSearch = {
+                                com.tmplayer.ui.browse.TvBarSignals.searchAsked.value = true
+                                screen = Screen.Chats
+                            },
+                            beforeProfile = stayOnBar,
+                            onRefresh = null,
+                            currentFocus = tvBarFocus,
+                            contentFocus = tvPageFocus,
+                            overArt = false,
+                            modifier = Modifier.onFocusChanged { tvBarFocused = it.hasFocus },
+                        )
+                    },
+                ) { com.tmplayer.ui.browse.ListPickerHost(watchedStore.lists, toast) { screens(screen) } }
+            } else {
+                // The phone: one floating bar over every page it belongs to, and the pages changing
+                // under it the way Home and Chats do (see PhoneBrowse), each keeping its scroll.
+                val holder = rememberSaveableStateHolder()
+                // The end a pushed screen comes in from: the right, or the left in a right to left language.
+                val endSign = if (androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl) -1 else 1
+                TouchNavHost(
+                    nav = touchNav,
+                    chrome = touchChrome,
+                    pageKey = TouchScreens.key(screen),
+                    // The connection notice stands above the bar, never over it, and the pages make
+                    // room for it (R4, 9.1): Offline is a card with Try again and Downloads.
+                    bannerShown = (connectionNotice != ConnectionNotice.Hidden && auth is AuthState.Ready) ||
+                        globalLine != com.tmplayer.data.GlobalLine.Idle || tipAboveBar,
+                    banner = {
+                        // The notice first; the card only while it is really due, so the banner's fade-out
+                        // after a notice clears never draws the card (or hands the remote to it).
+                        if (auth is AuthState.Ready && connectionNotice != ConnectionNotice.Hidden) {
+                            if (connectionNotice == ConnectionNotice.Offline) {
+                                com.tmplayer.ui.connect.OfflineBanner(
+                                    onOpenDownloads = openDownloads.takeIf { screen !is Screen.Downloads },
+                                )
+                            } else {
+                                ConnectionStatus(notice = connectionNotice)
                             }
-                            // A chat and About open as they always have, at once.
-                            from == null || to == null -> EnterTransition.None togetherWith ExitTransition.None
-                            reducedMotion -> fadeIn(Motion.standard(Motion.Fast)) togetherWith fadeOut(Motion.standard(Motion.Fast))
-                            else -> (
-                                fadeIn(Motion.standard(Motion.Normal)) +
-                                    slideInHorizontally(Motion.standard(Motion.Normal)) { width -> (if (to >= from) width else -width) / TouchScreens.SLIDE_PART }
-                                ) togetherWith fadeOut(Motion.standard(Motion.Fast))
+                        } else if (globalLine != com.tmplayer.data.GlobalLine.Idle) {
+                            com.tmplayer.ui.components.GlobalStatusPill(
+                                line = globalLine,
+                                syncStatus = syncStatus,
+                                onRetry = { scope.launch { Td.retryConnecting() } },
+                                // The viewer's own run, now: the sync also tries again by itself after its back off (T11).
+                                // A real run at once (HX96): the line stays until it ends, then says what that run found,
+                                // or goes when it went through.
+                                onTryAgainSync = {
+                                    com.tmplayer.platform.Background.scope.launch { val _ = runCatching { com.tmplayer.data.ResumeSync.sync(settings, manual = true) } }
+                                },
+                                onSendLogs = syncSendLogs,
+                                onOpenSettings = {
+                                    syncHintId?.let { id -> scope.launch { val _ = runCatching { settings.markHintSeen(id) } } }
+                                    openSettings()
+                                    settingsPage = SettingsPage.Accounts
+                                },
+                                onDismiss = { syncHintId?.let { id -> scope.launch { val _ = runCatching { settings.markHintSeen(id) } } } },
+                            )
+                        } else if (tipAboveBar) {
+                            TipsCard(
+                                onShow = { scope.launch { val _ = runCatching { settings.openTour() } } },
+                                // One tap, one answer: the card does not come back (the tour stays in Settings).
+                                onDismiss = { scope.launch { val _ = runCatching { settings.markTourSkipped() } } },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     },
-                    label = "phoneScreen",
-                ) { shown ->
-                    val key = TouchScreens.key(shown)
-                    holder.SaveableStateProvider(key) {
-                        CompositionLocalProvider(LocalTouchPageKey provides key) { screens(shown) }
+                ) {
+                    AnimatedContent(
+                        targetState = screen,
+                        contentKey = { TouchScreens.key(it) },
+                        transitionSpec = {
+                            val from = TouchScreens.order(initialState, pickedTab)
+                            val to = TouchScreens.order(targetState, pickedTab)
+                            val push = TouchScreens.isPushed(targetState) && initialState !is Screen.About && initialState !is Screen.AddChats
+                            val pop = TouchScreens.isPushed(initialState) && targetState !is Screen.About && targetState !is Screen.AddChats
+                            when {
+                                // Settings, pushed over the page that opened it and popped back off:
+                                // in from the end and out towards it, the way a pushed screen moves.
+                                (push || pop) && reducedMotion -> fadeIn(Motion.standard(Motion.Fast)) togetherWith fadeOut(Motion.standard(Motion.Fast))
+                                push || pop -> {
+                                    val sign = if (push) endSign else -endSign
+                                    (
+                                        fadeIn(Motion.standard(Motion.Normal)) +
+                                            slideInHorizontally(Motion.standard(Motion.Normal)) { width -> sign * width / TouchScreens.PUSH_PART }
+                                        ) togetherWith (
+                                        fadeOut(Motion.standard(Motion.Fast)) +
+                                            slideOutHorizontally(Motion.standard(Motion.Normal)) { width -> -sign * width / TouchScreens.PUSH_PART }
+                                        )
+                                }
+                                // A chat and About open as they always have, at once.
+                                from == null || to == null -> EnterTransition.None togetherWith ExitTransition.None
+                                reducedMotion -> fadeIn(Motion.standard(Motion.Fast)) togetherWith fadeOut(Motion.standard(Motion.Fast))
+                                else -> (
+                                    fadeIn(Motion.standard(Motion.Normal)) +
+                                        slideInHorizontally(Motion.standard(Motion.Normal)) { width -> (if (to >= from) width else -width) / TouchScreens.SLIDE_PART }
+                                    ) togetherWith fadeOut(Motion.standard(Motion.Fast))
+                            }
+                        },
+                        label = "phoneScreen",
+                    ) { shown ->
+                        val key = TouchScreens.key(shown)
+                        holder.SaveableStateProvider(key) {
+                            CompositionLocalProvider(LocalTouchPageKey provides key) {
+                                com.tmplayer.ui.browse.ListPickerHost(watchedStore.lists, toast) {
+                                    androidx.compose.foundation.layout.Box(
+                                        Modifier.pageBackScale(pageBack.floatValue, com.tmplayer.ui.theme.rememberReducedMotion()),
+                                    ) { screens(shown) }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2255,16 +3101,38 @@ private fun Root() {
             onOpenChat = { chat -> openChat(chat) },
         )
 
+        markWatchedAsk?.let { (item, _, mark) ->
+            // Mark as unwatched is one press away, but the place is forgotten, so it is asked, and
+            // focus starts on Cancel.
+            TvConfirm(
+                title = L.browseMarkWatchedTitle,
+                message = L.browseMarkWatchedMessage(com.tmplayer.ui.browse.continueCardTitle(item, L.messages).ifBlank { item.title }),
+                confirmLabel = L.gridMarkWatched,
+                destructive = false,
+                onConfirm = {
+                    markWatchedAsk = null
+                    mark()
+                },
+                onDismiss = { markWatchedAsk = null },
+            )
+        }
+
+        // Which lists to keep, when this device and the sync file disagree (HX96).
+        com.tmplayer.ui.components.SyncConflictHost(
+            settings = settings,
+            active = auth is AuthState.Ready && !com.tmplayer.data.ProfileUnlock.hiddenNow(),
+        )
+
         lowStorageAsk?.let { (ask, refusal) ->
             // An invitation, so focus starts on "Switch and play": it does what the viewer pressed.
             TvConfirm(
-                title = L.settingsLowStorage,
+                title = L.settingsStreamSwitchTitle,
                 message = if (ask.keep) {
-                    L.mainLowStorageAskKeep(mode = L.settingsLowStorage)
+                    L.mainStreamAskKeep
                 } else {
-                    L.mainLowStorageAskPlay(mode = L.settingsLowStorage)
+                    L.mainStreamAskPlay
                 },
-                detail = L.settingsLowStorageDetail,
+                detail = L.settingsStreamSaveDetail,
                 confirmLabel = L.mainLowStorageSwitchPlay,
                 cancelLabel = L.mainLowStorageNotNow,
                 destructive = false,
@@ -2272,7 +3140,7 @@ private fun Root() {
                 onConfirm = {
                     lowStorageAsk = null
                     scope.launch {
-                        runCatching { settings.setLowStorageMode(true) }
+                        val _ = runCatching { settings.setLowStorageMode(true) }
                         play(ask.item, chatTitle = ask.chatTitle)
                     }
                 },
@@ -2305,7 +3173,7 @@ private fun Root() {
                         }
                         ) +
                     // A stream, with the mode off: the one answer that deletes nothing is named.
-                    if (pending.lowStorageOff) " " + L.mainNoRoomLowStorage(mode = L.settingsLowStorage, device = device) else "",
+                    if (pending.lowStorageOff) " " + L.mainStreamNoRoom(device = device) else "",
                 detail = L.mainNoRoomDetail,
                 // Straight to what can go, with the sheet that says what each line frees already up
                 // (user, 2026-10-18), rather than to a tab to work it out from.
@@ -2315,7 +3183,6 @@ private fun Root() {
                 onConfirm = {
                     roomPrompt = null
                     if (screen !is Screen.Downloads) downloadsCameFrom = screen
-                    downloadsOnCached = false
                     downloadsFreeUp += 1
                     downloadsAskedForRoom = true
                     screen = Screen.Downloads
@@ -2324,15 +3191,68 @@ private fun Root() {
             )
         }
 
+        // The storage popups (StorageNudge): "Stream videos to save space?" once after an update for an install that
+        // never chose, and "Make room" when the copies pass the device's limit. Popups only. Composed here, after the
+        // lock, the setup and the chats question have returned, so none of them is ever under it;
+        // [storageQuiet] adds the player (another activity: not resumed), the kids lock, and every other window or sheet.
+        // The support window waits for it through StorageNudgeSession.up, and it waits for the support window.
+        val kidsChats by settings.kidsAllowedChats.collectAsStateWithLifecycle(initialValue = emptySet<Long>())
+        val storageQuiet = com.tmplayer.data.StorageNudge.mayAsk(
+            com.tmplayer.data.StorageNudge.Surroundings(
+                notSettled = !inShell || tourState == SettingsStore.TourState.Pending || SettingsStore.tipsDue(tourState),
+                locked = appLock?.let { it.onOpen && !appUnlocked } ?: true,
+                kidsLock = kidsChats != null,
+                // A first use question is up or its moment is still to be looked at: it goes first.
+                firstUseAsk = firstUseUp || finishedAt != 0L,
+                anotherWindow = showUpdate || languageNotice.language != null || pickingLanguage || crashPending ||
+                    whatsNew.showing || supportRung != 0 || sponsorUp || roomPrompt != null ||
+                    lowStorageAsk != null || newVideoOffer || changelogQr,
+                offPage = screen !is Screen.Chats,
+            ),
+        )
+        if (watchNextAsk) {
+            // A television, after the first finished video, once: Yes turns "Play next" on, Not now leaves it off. Neither is asked again.
+            val answerWatchNext: (Boolean) -> Unit = { yes ->
+                watchNextAsk = false
+                com.tmplayer.data.FirstUseAsks.watchNextUp(false)
+                scope.launch { val _ = runCatching { settings.answerWatchNextAsk(yes) } }
+            }
+            TvConfirm(
+                title = s.notifyWatchNextAskTitle,
+                message = s.notifyWatchNextAskBody,
+                detail = s.notifyWatchNextAskDetail,
+                confirmLabel = s.notifyWatchNextAskYes,
+                cancelLabel = s.notifyWatchNextAskNo,
+                destructive = false,
+                icon = com.tmplayer.ui.icons.TmIcons.History,
+                onConfirm = { answerWatchNext(true) },
+                onDismiss = { answerWatchNext(false) },
+            )
+        }
+        val downloadsLanded by com.tmplayer.data.DownloadsLanded.count.collectAsStateWithLifecycle()
+        com.tmplayer.ui.components.StorageNudgeHost(
+            settings = settings,
+            quiet = storageQuiet,
+            refresh = downloadsLanded,
+            now = { System.currentTimeMillis() },
+            measure = {
+                runCatching { com.tmplayer.data.StorageSplit.measure(context).chart(com.tmplayer.data.DiskSpace.read(context)) }.getOrNull()
+            },
+            onOpenReview = {
+                // The same review "Not enough space" opens, with the copies ticked and the downloads kept.
+                if (screen !is Screen.Downloads) downloadsCameFrom = screen
+                downloadsFreeUp += 1
+                downloadsAskedForRoom = false
+                screen = Screen.Downloads
+            },
+        )
+
         if (showUpdate) {
             UpdateDialog(onDismiss = { showUpdate = false; Updates.dismiss() })
         }
 
-        val crashQuestion by CrashReports.pending.collectAsStateWithLifecycle()
-        val crashPending = crashQuestion != null
         crashQuestion?.let { question -> if (!showUpdate) CrashQuestion(question, settings) }
 
-        val noticeLanguage = languageNotice.language
         if (noticeLanguage != null && inShell && screen is Screen.Chats && !showUpdate) {
             LanguageNoticeCard(
                 language = noticeLanguage,
@@ -2355,7 +3275,9 @@ private fun Root() {
         if (FormFactor.isTv(context) && inShell && screen is Screen.Chats) {
             TvBrowseHint(
                 keys = remoteKeys,
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 40.dp),
+                // Above the pill slot, which the work pill or the connection pill may hold (F-03).
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = com.tmplayer.ui.theme.Tv.SafeV + 56.dp),
+                onBusy = { tvHintUp = it },
             )
         }
         if (whatsNew.showing && !showUpdate) {
@@ -2365,22 +3287,6 @@ private fun Root() {
                     whatsNew.showing = false
                     if (!openLink(context, WhatsNew.CHANGELOG)) changelogQr = true
                 },
-            )
-        }
-        // The quick tour, offered once to an install that was signed in before it existed (CP69): a
-        // fresh sign in has it after the setup. Behind every other card, and on the chat list only.
-        if (tourState == SettingsStore.TourState.Never && inShell && screen is Screen.Chats && !showUpdate &&
-            noticeLanguage == null && !whatsNew.showing && supportRung == 0 && !crashPending
-        ) {
-            TvConfirm(
-                title = s.tourOfferTitle,
-                message = s.tourOfferBody,
-                confirmLabel = s.tourOfferTake,
-                cancelLabel = s.deviceNotNow,
-                destructive = false,
-                focusConfirm = true,
-                onConfirm = { scope.launch { runCatching { settings.openTour() } } },
-                onDismiss = { scope.launch { runCatching { settings.markTourDone() } } },
             )
         }
         if (changelogQr) LinkQrDialog(WhatsNew.CHANGELOG, s.settingsQrChangelogPage, onClose = { changelogQr = false })
@@ -2399,7 +3305,7 @@ private fun Root() {
                     // Android 13 asks for the permission here, at the switch, and nowhere else.
                     com.tmplayer.ui.browse.askForNotifications(context)
                     App.backgroundScope.launch {
-                        runCatching {
+                        val _ = runCatching {
                             settings.setNewVideoAlerts(true)
                             com.tmplayer.data.BackgroundChecks.schedule(context.applicationContext)
                         }
@@ -2407,29 +3313,54 @@ private fun Root() {
                 },
                 onDismiss = {
                     newVideoOffer = false
-                    scope.launch { runCatching { settings.markNewVideoOffered() } }
+                    scope.launch { val _ = runCatching { settings.markNewVideoOffered() } }
                 },
             )
         }
-        if (supportRung > 0 && noticeLanguage == null && (screen is Screen.Chats || screen is Screen.Downloads) && !showUpdate) {
+        if (BuildConfig.SUPPORT_ENABLED && supportRung > 0 && noticeLanguage == null && (screen is Screen.Chats || screen is Screen.Downloads) && !showUpdate) {
             CoffeeDialog(
                 counters = supportCounters,
                 asking = true,
                 onLater = { supportRung = 0 },
                 onNever = {
                     supportRung = 0
-                    if (SupportReminder.forcedRung == 0) scope.launch { runCatching { settings.markSupportNever() } }
+                    if (SupportReminder.forcedRung == 0) scope.launch { val _ = runCatching { settings.markSupportNever() } }
                 },
             )
         }
-        supporting?.let { from -> SupportDialog(from = from, onClose = { supporting = null }) }
 
-        ConnectionStatus(
-            notice = connectionNotice,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 20.dp),
-        )
+        // The phone's notice stands in the floating bar's host, above the bar (TouchNavHost's banner).
+        // Elsewhere the pills keep the foot of the screen and Offline is the card at the top (R4).
+        if (FormFactor.isTv(context)) {
+            // One status at a time (TvStatusRules.pick): the top bar draws it in its free space, over no card or page.
+            // Only where no bar is shown (a chat's grid) it keeps the foot, inside the safe area.
+            // Settings and About carry it in their own header (SettingsHeader); a standing sync status never stands here.
+            if (tvBarsShown == 0 && screen !is Screen.Settings && screen !is Screen.About) com.tmplayer.ui.components.TvStatusPill(
+                input = com.tmplayer.ui.components.TvStatusInput(globalLine, syncStatus, connection = connectionNotice, standing = false),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .tvPillSlot(),
+            )
+        }
+        if (connectionNotice == ConnectionNotice.Offline && auth is AuthState.Ready && FormFactor.isTv(context)) {
+            com.tmplayer.ui.connect.OfflineBanner(
+                modifier = if (FormFactor.isTv(context)) {
+                    // On a TV, in the Connect banner's place: Up from the bar goes into it (HX22).
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .zIndex(2f)
+                        .padding(top = com.tmplayer.ui.theme.Tv.SafeV, end = com.tmplayer.ui.theme.Tv.SafeH)
+                        .widthIn(max = TV_BANNER_MAX)
+                } else {
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .zIndex(2f)
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(top = 8.dp, start = 16.dp, end = 16.dp)
+                },
+                onOpenDownloads = openDownloads.takeIf { !FormFactor.isTv(context) && screen !is Screen.Downloads },
+            )
+        }
         // Over the connection notice's place, a little higher when both are up.
         com.tmplayer.ui.components.StartingStatus(
             Modifier
@@ -2460,10 +3391,40 @@ private fun Root() {
             )
         }
         com.tmplayer.ui.connect.ProxyScreenHost()
+        // Signed in: a new API ID waits for a sign out, which is the app's own (HX112).
+        com.tmplayer.ui.connect.ApiIdScreenHost(onSignOut = { signOutState.request() })
     }
 }
 
-private const val OFFLINE_SETTLE_MS = 750L
+/**
+ * Home's rows for the shell, and the TV home screen channels that follow them, in a restart scope
+ * of their own. What they read changes often: every chat Home reads answers in turn, Recently
+ * added, new episodes and the chat list itself, which a busy account changes on every post. Read
+ * in [Root]'s body each of those recomposed the whole shell on the main thread (HX81). Here a
+ * change recomposes this and, through [into], only what draws the rows. [into] takes the rows
+ * after this composition is applied, so the browser's Home gets them a frame later; they are
+ * worked out off the main thread and arrive whenever they are ready anyway.
+ */
+@Composable
+internal fun ShellHomeRows(
+    model: HomeViewModel,
+    chats: androidx.compose.runtime.State<List<ChatSummary>>,
+    favourites: Set<Long>,
+    continueWatching: List<ResumeRecord>,
+    watchLater: List<com.tmplayer.data.WatchLaterRecord>,
+    watched: Collection<WatchedRecord>,
+    layout: com.tmplayer.data.HomeLayout?,
+    lists: List<com.tmplayer.data.VisibleList>,
+    watchProgress: Map<String, com.tmplayer.data.WatchPoint>,
+    signedIn: Boolean,
+    channelsOn: Boolean?,
+    into: androidx.compose.runtime.MutableState<List<HomeRow>>,
+) {
+    val list = chats.value
+    val rows = rememberHomeRows(model, list, favourites, continueWatching, watchLater, watched, recentMinStarred = 1, layout = layout, lists = lists)
+    androidx.compose.runtime.SideEffect { into.value = rows }
+    TvHomeChannels(model = model, rows = rows, chats = list, watchProgress = watchProgress, signedIn = signedIn, enabled = channelsOn)
+}
 
 /** The connection banner's width on a TV, clear of the bar's tabs at the start. */
 private val TV_BANNER_MAX = 440.dp
@@ -2473,6 +3434,9 @@ private const val CONNECTING_SETTLE_MS = 2_500L
 
 /** How long the chat list is up before the support card may slide in. */
 private const val SUPPORT_CARD_DELAY_MS = 4_000L
+
+/** The first use questions wait this long after the list is back, so they come before the sponsor prompt's delay above. */
+private const val FIRST_USE_DELAY_MS = 1_200L
 
 /** How long the remote rests after coming back to Home before its stale rows are refreshed. */
 private const val RETURN_REFRESH_QUIET_MS = 3_000L
@@ -2519,13 +3483,45 @@ private fun CrashQuestion(question: CrashReports.Question, settings: SettingsSto
             val keep = always
             com.tmplayer.platform.Background.scope.launch(Dispatchers.IO) {
                 if (keep) {
-                    runCatching { settings.setCrashReports(true) }
-                    runCatching { CrashReports.start(context, true) }
+                    val _ = runCatching { settings.setCrashReports(true) }
+                    val _ = runCatching { CrashReports.start(context, true) }
                 }
-                runCatching { CrashReports.sendPending(context) }
+                val _ = runCatching { CrashReports.sendPending(context) }
             }
         },
         onDismiss = { CrashReports.discardPending() },
+    )
+}
+
+/**
+ * Says once that this run is a safe one ([com.tmplayer.data.SafeMode]): the last two runs crashed
+ * soon after opening, so it opened on Chats with Home and the background loading off. Continue
+ * (or Back) keeps it; "Open normally next time" forgets the crashes now; Send logs shares the log
+ * with the last crash in it. The same dialog on a phone and a television, as the crash question is.
+ */
+@Composable
+private fun SafeModeNotice() {
+    if (!com.tmplayer.data.SafeMode.active) return
+    var open by rememberSaveable { mutableStateOf(true) }
+    if (!open) return
+    val s = LocalStrings.current
+    TvConfirm(
+        title = s.mainSafeTitle,
+        message = s.mainSafeMessage,
+        confirmLabel = s.mainSafeContinue,
+        destructive = false,
+        focusConfirm = true,
+        extra = {
+            com.tmplayer.ui.components.TmSecondaryButton(
+                onClick = {
+                    com.tmplayer.data.SafeMode.openNormallyNextTime()
+                    open = false
+                },
+            ) { Text(s.mainSafeNormal) }
+            com.tmplayer.ui.settings.SendLogsButton()
+        },
+        onConfirm = { open = false },
+        onDismiss = { open = false },
     )
 }
 
@@ -2569,12 +3565,12 @@ private fun DeviceStruggleHint(settings: SettingsStore, inShell: Boolean) {
     fun answer(apply: Boolean) {
         com.tmplayer.data.DeviceFitHint.clear()
         scope.launch {
-            runCatching {
+            val _ = runCatching {
                 if (apply) settings.applyRecommendations(recommendations)
                 settings.markDeviceHintShown()
             }
         }
-        if (apply) toast(L.deviceApplied)
+        if (apply) toast(L.deviceApplied, ToastKind.Success)
     }
     val context = LocalContext.current
     if (FormFactor.isTv(context)) {
@@ -2601,4 +3597,9 @@ private fun DeviceStruggleHint(settings: SettingsStore, inShell: Boolean) {
             )
         }
     }
+}
+
+/** What the shell's keys call, set once the screens that answer them exist (WP-28). */
+private class ShellKeyHooks {
+    var settings: () -> Unit = {}
 }

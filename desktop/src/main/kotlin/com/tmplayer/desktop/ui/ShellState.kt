@@ -19,6 +19,7 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.utf16CodePoint
 import androidx.compose.ui.unit.dp
 import com.tmplayer.data.ChatSummary
 import com.tmplayer.data.CopyHandoff
@@ -89,6 +90,8 @@ data class PlayRequest(
     val item: MediaItem,
     val startFromBeginning: Boolean,
     val chatTitle: String,
+    /** The profile open when it was asked for: the window's title names the video only for it (SEC2-08). */
+    val owner: com.tmplayer.data.AccountStamp = com.tmplayer.data.Accounts.stamp,
 )
 
 /**
@@ -160,6 +163,9 @@ class ShellState(
      */
     var settingsUnlocked by mutableStateOf(false)
 
+    /** A sign out runs (SEC-08): both sign out hosts, the menu's and Settings' page, ask nothing more until it ends. */
+    var signingOut by mutableStateOf(false)
+
     /**
      * The Settings page to open on next, set by [openSettings] and taken by Settings once it is
      * shown (after its PIN, when the lock asks for one).
@@ -173,17 +179,14 @@ class ShellState(
     }
 
     var chatFilter by mutableStateOf(ChatFilter.All)
+
+    /** The Telegram folder chip chosen on the Chats page, or null for [chatFilter]; written down with it. */
+    var chatFolder by mutableStateOf<Int?>(null)
     var chatSort by mutableStateOf(ChatSort.Recent)
     var historyTab by mutableStateOf(HistoryTab.Continue)
 
     /** History's order, one for its three lists: most recent first, or by title. */
     var historySort by mutableStateOf(ChatSort.Recent)
-
-    /**
-     * Set by Settings' Recently played row: Downloads opens with that section, folded away at the
-     * page's foot otherwise, unfolded and in view. The page clears it once it has done so.
-     */
-    var downloadsOpenRecent by mutableStateOf(false)
 
     /** Set by the low storage notification (CP76): Downloads opens with Free up space up. */
     var downloadsOpenFreeUp by mutableStateOf(false)
@@ -250,6 +253,13 @@ class ShellState(
         private set
 
     /**
+     * The full player is the thing on screen: a video is open. Back closes it (the resume point
+     * is saved by the player) and the page that opened it is what is left; there is no bar that
+     * keeps a video playing over a page.
+     */
+    val playerUp: Boolean get() = nowPlaying != null
+
+    /**
      * Whether the window is fullscreen: the first rung of the Esc ladder, and the last in the
      * big-screen mode, where the whole app is full screen. The player and F11 set it.
      */
@@ -257,6 +267,9 @@ class ShellState(
 
     /** Whether the update popup is open: the side bar item, Settings or the once per version rule. */
     var updatePopup by mutableStateOf(false)
+
+    /** The Buy Me a Coffee window is up, so the storage popup waits for it (SupportAskHost sets it). */
+    var supportUp by mutableStateOf(false)
 
     /** The window's back dispatcher, fed by Esc, Backspace, Alt+Left, Cmd+[ and the mouse. */
     val backStack = BackStack()
@@ -267,7 +280,13 @@ class ShellState(
      */
     var paletteOpen by mutableStateOf(false)
 
+    /** The shell's keyboard sheet, opened by ? and F1 and by Settings' Keyboard shortcuts row (WP-51). */
+    var shortcutsOpen by mutableStateOf(false)
+
     var paletteQuery by mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(""))
+
+    /** When the palette last closed, for [com.tmplayer.ui.browse.SearchLifetime]: null before its first opening. */
+    var paletteClosedAtMs: Long? = null
 
     /**
      * Set with the palette's text when something other than typing opened it ([searchEverywhere]),
@@ -338,6 +357,11 @@ class ShellState(
 
     /** Opens a pane afresh, from a poster on a page: any panes open before are let go. */
     fun openDetail(request: DetailRequest) {
+        // Home drawn from the disk before Telegram is ready (UX2): the press waits for it.
+        if (com.tmplayer.ui.browse.HomeWarmup.waiting) {
+            com.tmplayer.ui.browse.HomeWarmup.hold(request.item.title) { openDetail(request) }
+            return
+        }
         details.open(request)
         detailUnderPlayer = false
     }
@@ -370,6 +394,27 @@ class ShellState(
     }
 
     fun chatOf(chatId: Long): ChatSummary? = knownChats[chatId]
+
+    /** The named lists' page (HX43), shown over Home, by the list it opens on ("" for the first); null while closed. */
+    var openList by mutableStateOf<String?>(null)
+
+    /** Home, at the lists' page on list [id]. */
+    fun openLists(id: String = "") {
+        go(Destination.Home)
+        openList = id
+    }
+
+    /**
+     * Ctrl+J (Cmd+J) and the bar's Downloads button: open Downloads, and the same again from there
+     * closes it back to the page it was reached from, as Settings' key does not (it only opens).
+     */
+    fun toggleDownloads() {
+        if (destination == Destination.Downloads) {
+            if (modalOpen) closeModal() else go(Destination.Home)
+        } else {
+            go(Destination.Downloads)
+        }
+    }
 
     fun go(to: Destination) {
         openChat = null
@@ -423,6 +468,11 @@ class ShellState(
      *   off, if anywhere.
      */
     fun openPlayer(item: MediaItem, startFromBeginning: Boolean) {
+        // Home drawn from the disk before Telegram is ready (UX2): the press waits for it.
+        if (com.tmplayer.ui.browse.HomeWarmup.waiting) {
+            com.tmplayer.ui.browse.HomeWarmup.hold(item.title) { openPlayer(item, startFromBeginning) }
+            return
+        }
         // Known gone from Telegram this session (HX21): said in the window, and its kept entries
         // go ([com.tmplayer.data.GoneVideos.follow]), unless a download of it still plays.
         val gone = com.tmplayer.data.GoneVideos.reasonFor(item.chatId, item.messageId)
@@ -446,16 +496,18 @@ class ShellState(
 
     private fun openPlayerNow(item: MediaItem, startFromBeginning: Boolean) {
         if (detail != null) detailUnderPlayer = true
-        warmStream(item, fromStart = startFromBeginning)
         if (item.versions.size <= 1) {
+            warmStream(item, fromStart = startFromBeginning)
             nowPlaying = PlayRequest(item, startFromBeginning, chatTitleOf(item.chatId))
             return
         }
         // A film posted more than once plays the copy chosen for the viewer (VideoCopies.pick),
-        // and the player is handed the others for its Copies menu.
+        // and the player is handed the others for its Copies menu. Resolve that copy before
+        // warming so the actual file Play will open is warmed.
         CopyHandoff.offer(item.versions, item.versions.associate { it.chatId to chatTitleOf(it.chatId) }.filterValues { it.isNotBlank() })
         Background.scope.launch {
             val picked = runCatching { settings.copyToPlay(item) }.getOrDefault(item)
+            warmResolvedStream(picked, fromStart = startFromBeginning)
             withContext(Dispatchers.Main) { nowPlaying = PlayRequest(picked, startFromBeginning, chatTitleOf(picked.chatId)) }
         }
     }
@@ -463,15 +515,43 @@ class ShellState(
     /**
      * Starts the head and the index of [item]'s stream coming the moment it is asked for
      * ([com.tmplayer.player.StreamWarmup]), unless it plays from the Downloads folder. Also the
-     * call for a card under the pointer for a moment, or the details pane's Play. A video with a
-     * saved place is warmed there too, unless it is to start over ([fromStart]).
+     * call for a card under the pointer for a moment, or the details pane's open and Play. A
+     * multi-copy film resolves `copyToPlay` first so the actual copy Play will open is warmed.
      */
     fun warmStream(item: MediaItem, fromStart: Boolean = false) {
-        if (item.isJoined || item.fileId <= 0) return
+        com.tmplayer.player.StreamWarmup.noteItemProtection(item)
+        if (!item.isJoined && item.parts.size <= 1 && item.fileId <= 0) return
         Background.scope.launch {
-            if (com.tmplayer.desktop.DownloadIndex.fileFor(settings, item.chatId, item.messageId) == null) {
-                com.tmplayer.player.StreamWarmup.warm(item, if (fromStart) null else ({ settings.resumeStartFor(item) }))
+            val picked = if (item.versions.size > 1) runCatching { settings.copyToPlay(item) }.getOrDefault(item) else item
+            warmResolvedStream(picked, fromStart)
+        }
+    }
+
+    private suspend fun warmResolvedStream(item: MediaItem, fromStart: Boolean) {
+        com.tmplayer.player.StreamWarmup.noteItemProtection(item)
+        if (item.isJoined) {
+            val playable = com.tmplayer.data.SplitPieces.playablePieces(item.pieces)
+            if (playable.isEmpty()) return
+            val remotePieces = playable.filter { piece ->
+                com.tmplayer.desktop.DownloadIndex.fileFor(settings, piece.chatId, piece.messageId) == null
             }
+            if (remotePieces.isEmpty()) return
+            com.tmplayer.player.StreamWarmup.warmPieces(
+                first = playable.first().takeIf { it in remotePieces },
+                last = playable.last().takeIf { it.fileId != playable.first().fileId && it in remotePieces },
+                archive = com.tmplayer.data.Archives.opensAsContainer(item.fileName) ||
+                    com.tmplayer.data.Archives.opensAsContainer(playable.first().fileName),
+                canBeSaved = item.canBeSaved,
+            )
+            return
+        }
+        val first = if (item.parts.size > 1) item.parts.first() else item
+        if (first.fileId <= 0) return
+        if (com.tmplayer.desktop.DownloadIndex.fileFor(settings, first.chatId, first.messageId) == null) {
+            com.tmplayer.player.StreamWarmup.warm(
+                item,
+                if (fromStart || item.parts.size > 1) null else ({ settings.resumeStartFor(item) }),
+            )
         }
     }
 
@@ -520,7 +600,7 @@ class ShellState(
             return
         }
         go(Destination.Home)
-        if (BigScreen.on) runCatching { tvBar.home.requestFocus() }
+        if (BigScreen.on) { val _ = runCatching { tvBar.home.requestFocus() } }
     }
 
     /**
@@ -559,7 +639,9 @@ class ShellState(
             it()
             return
         }
-        runCatching { searchFocus.requestFocus() }
+        // A page with no field on screen (Home, Downloads, Settings): Ctrl+F opens the search across
+        // every chat rather than doing nothing (WP-51).
+        if (!runCatching { searchFocus.requestFocus() }.getOrDefault(false)) paletteOpen = true
     }
 
     /** Set by a page whose search field is not on screen until asked for (a chat's bar). */
@@ -573,7 +655,28 @@ class ShellState(
     var refreshAction: (() -> Unit)? = null
 
     /** Whether the profile popover over the floating bar is open. */
+    /**
+     * Where Home's rows were scrolled to when the viewer left Home (first visible item, then its
+     * offset), so coming back from Downloads, Chats or Settings finds the rows where they were
+     * rather than at the top, laid out as before. Plain fields: nothing reads them while drawing.
+     */
+    var homeScrollIndex: Int = 0
+    var homeScrollOffset: Int = 0
+
     var profileOpen by mutableStateOf(false)
+
+    /**
+     * Whether the Choose chats button and its key may act: signed in, and neither the setup nor the
+     * mandatory chat choice (which is the chooser itself) is up. Set by the shell.
+     */
+    var chooseChatsAllowed by mutableStateOf(false)
+
+    /** Opens Choose chats (the screen Settings' row opens) unless it is up already or not allowed. */
+    fun chooseChats(): Boolean {
+        if (!chooseChatsAllowed || com.tmplayer.ui.browse.AddChatsState.open) return false
+        com.tmplayer.ui.browse.AddChatsRequest.ask()
+        return true
+    }
 
     /**
      * Ends the app, set by the window. Ctrl+Q (Cmd+Q) reaches it from any page: a tiling window
@@ -586,15 +689,24 @@ class ShellState(
     var minimize: (() -> Unit)? = null
 
     /**
+     * Whether this shell is what the window shows (HX88, review P3): false while Who's watching?
+     * or the open profile's PIN is drawn in its place. The window's shortcuts then leave the shell
+     * alone: only the window's own keys (quit, minimise, full screen) still work.
+     */
+    @Volatile
+    var shellShown: Boolean = true
+
+    /**
      * Shortcuts that work wherever focus is, even inside a text field: Ctrl+F (Cmd+F) to search
      * the page, Ctrl+K (Cmd+K) to open or close the search across every chat, Ctrl+, (Cmd+,) for
-     * Settings, Ctrl+Q (Cmd+Q) to quit. The command key is the OS's own, as
+     * Settings, Ctrl+J (Cmd+J) for Downloads, Ctrl+Shift+A (Cmd+Shift+A) for Choose chats, Ctrl+Q (Cmd+Q) to quit. The command key is the OS's own, as
      * the player reads it: Ctrl on a Mac is a text field's caret key, and Super+Q on Linux belongs
      * to the window manager.
      */
     fun onPreviewKey(event: KeyEvent): Boolean {
-        if (event.type != KeyEventType.KeyDown || nowPlaying != null) return false
+        if (event.type != KeyEventType.KeyDown || playerUp) return false
         val command = (if (OsInfo.isMac) event.isMetaPressed else event.isCtrlPressed) && !event.isAltPressed
+        if (!shellShown) return windowKey(event, command)
         return when {
             command && event.key == Key.Q && quit != null -> {
                 quit?.invoke()
@@ -610,6 +722,12 @@ class ShellState(
                 minimize?.invoke()
                 true
             }
+            // The interface size, as a browser's zoom keys have it (WP-50): Ctrl+= and Ctrl+- step, Ctrl+0 resets.
+            command && sizeStep(event.key, event.isShiftPressed) != null -> {
+                val direction = sizeStep(event.key, event.isShiftPressed) ?: 0
+                Background.scope.launch { val _ = runCatching { InterfaceSize.step(settings, extras.prefs, direction) } }
+                true
+            }
             command && event.key == Key.K -> {
                 paletteOpen = !paletteOpen
                 true
@@ -618,6 +736,13 @@ class ShellState(
                 focusSearch()
                 true
             }
+            // Downloads, the bar's own button's key (R2); again closes it.
+            command && event.key == Key.J && !event.isShiftPressed -> {
+                toggleDownloads()
+                true
+            }
+            // Choose chats, the person-with-a-plus button's key (Ctrl+A is the picker's own Select all).
+            command && event.isShiftPressed && event.key == Key.A -> chooseChats()
             command && event.key == Key.Comma -> {
                 go(Destination.Settings)
                 true
@@ -648,6 +773,44 @@ class ShellState(
         }
     }
 
+    /** 1 for Ctrl+= (and Ctrl++, the same key with Shift), -1 for Ctrl+-, 0 for Ctrl+0, else null. */
+    private fun sizeStep(key: Key, shift: Boolean): Int? = when (key) {
+        Key.Equals, Key.Plus, Key.NumPadAdd -> 1
+        Key.Minus, Key.NumPadSubtract -> if (shift) null else -1
+        Key.Zero, Key.NumPad0 -> if (shift) null else 0
+        else -> null
+    }
+
+    /** The window's own keys, the only ones heard while the shell is hidden behind the gate. */
+    private fun windowKey(event: KeyEvent, command: Boolean): Boolean = when {
+        command && event.key == Key.Q && quit != null -> {
+            quit?.invoke()
+            true
+        }
+        OsInfo.isMac && command && event.key == Key.W && quit != null -> {
+            quit?.invoke()
+            true
+        }
+        OsInfo.isMac && command && event.key == Key.M && minimize != null -> {
+            minimize?.invoke()
+            true
+        }
+        (event.key == Key.F11 && !event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed) ||
+            (OsInfo.isMac && event.isCtrlPressed && event.isMetaPressed && event.key == Key.F) -> {
+            fullscreen = !fullscreen
+            true
+        }
+        else -> false
+    }
+
+    /**
+     * Whether something sits over the page that Esc should close before it does anything to the
+     * window: the profile menu, the search palette, a detail pane or a modal page (Settings).
+     * Dialogs are their own layer and take the key before it gets here.
+     */
+    val transientLayerOpen: Boolean
+        get() = profileOpen || paletteOpen || detail != null || modalOpen
+
     /**
      * Keys nothing focused wanted: "/" to search (a text field keeps its own slash), and the back
      * keys, which unwind the [backStack] one rung at a time.
@@ -658,13 +821,17 @@ class ShellState(
             // On a television full screen is the last rung rather than the first: Back unwinds
             // the pages, and only then leaves it.
             if (BigScreen.on) return backStack.handleBack() || lastBack()
-            if (fullscreen) {
+            // Esc is spent on the layer over the page (a menu, a pane, Settings) before the window.
+            if (fullscreen && !transientLayerOpen) {
                 fullscreen = false
                 return true
             }
             return backStack.handleBack()
         }
-        if (BigScreen.on && nowPlaying == null && event.type == KeyEventType.KeyDown) {
+        // Behind the gate (HX88, review P3): Back above is the gate's own (its panels hold the back
+        // stack's top while the shell's pages are not drawn); nothing else of the hidden shell moves.
+        if (!shellShown) return false
+        if (BigScreen.on && !playerUp && event.type == KeyEventType.KeyDown) {
             val plain = !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && !event.isShiftPressed
             val direction = when (event.key) {
                 Key.DirectionUp -> FocusDirection.Up
@@ -676,15 +843,28 @@ class ShellState(
             if (direction != null && plain) return arrow(direction, event.key)
             if (remote == RemoteKey.Home) {
                 go(Destination.Home)
-                runCatching { tvBar.home.requestFocus() }
+                val _ = runCatching { tvBar.home.requestFocus() }
                 return true
             }
         }
-        if (event.type == KeyEventType.KeyDown && event.key == Key.Slash && nowPlaying == null &&
-            !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed
-        ) {
-            focusSearch()
-            return true
+        if (event.type == KeyEventType.KeyDown && !playerUp && !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed) {
+            // By the character the key types, not by its place: "?" is Shift+/ on a US keyboard and
+            // its own key elsewhere, and "/" is Shift+7 on a German one (WP-51).
+            val typed = event.utf16CodePoint
+            when {
+                typed == '?'.code -> {
+                    shortcutsOpen = !shortcutsOpen
+                    return true
+                }
+                typed == '/'.code || (event.key == Key.Slash && !event.isShiftPressed) -> {
+                    focusSearch()
+                    return true
+                }
+                event.key == Key.F1 && !event.isShiftPressed -> {
+                    shortcutsOpen = !shortcutsOpen
+                    return true
+                }
+            }
         }
         return false
     }

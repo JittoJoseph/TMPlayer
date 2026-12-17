@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.browse.chipLabel
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -127,46 +128,6 @@ class BrowseRenderTest {
         save("sidebar-watch-folded.png", render(dark = true, folders = folders) {})
         com.tmplayer.ui.browse.NavGroupState.toggle(com.tmplayer.ui.browse.NavGroup.Watch)
         shell.chatFilter = com.tmplayer.ui.browse.ChatFilter.All
-    }
-
-    /**
-     * The Chats page's chips as Telegram's folder tab bar has them: All chats where Telegram puts
-     * it, each folder with its icon, then the filters no folder already is; a folder's page, with
-     * Chats lit in the side bar, in dark and light.
-     */
-    @Test
-    fun folderChips() {
-        val folders = listOf(
-            com.tmplayer.data.ChatFolderSummary(3, "Films", icon = "Custom"),
-            com.tmplayer.data.ChatFolderSummary(5, "Unread", icon = "Unread"),
-            com.tmplayer.data.ChatFolderSummary(7, "Family", icon = "Private"),
-        )
-        val chats = listOf(
-            chat(2, "Film Club", ChatKind.Channel, 12, 0xFFE5484D.toInt()),
-            chat(3, "Documentaries in 4K", ChatKind.Channel, 0, 0xFF46A758.toInt()),
-        )
-        val films = com.tmplayer.ui.browse.BrowseSection.Folder(3, "Films")
-        val chips = com.tmplayer.ui.browse.chatPageChips(folders)
-        assertTrue(chips.count { it.label == "Unread" } == 1)
-        shell.showChats(films)
-        try {
-            for (dark in listOf(true, false)) {
-                val theme = if (dark) "dark" else "light"
-                save("folder-chips-$theme.png", render(dark = dark, folders = folders) {
-                    Column(Modifier.fillMaxSize()) {
-                        PageHeader(films.heading, films.blurb)
-                        ChoiceChips(
-                            chips.map { chip ->
-                                Choice(chip.label, chip.label, chip.icon, selected = chip.label == "Films") {}
-                            },
-                        )
-                        chats.forEach { ChatRow(it, favourite = false, onOpen = {}, onStar = {}) }
-                    }
-                })
-            }
-        } finally {
-            shell.showChats(com.tmplayer.ui.browse.BrowseSection.of(com.tmplayer.ui.browse.BrowseTab.Chats))
-        }
     }
 
     @Test
@@ -301,6 +262,24 @@ class BrowseRenderTest {
         }
     }
 
+    /**
+     * R1: a chat's grid ends with how many small videos "Hide small clips" left out and Show them
+     * (the number only once the whole chat is read), in both themes.
+     */
+    @Test
+    fun smallHiddenFooter() {
+        val items = releaseItems()
+        for (dark in listOf(true, false)) {
+            val theme = if (dark) "dark" else "light"
+            save("desktop-small-hidden-exact-$theme.png", render(dark = dark) {
+                VideoGrid(shell, items, "Weekend series", footer = { SmallHiddenFooter(12, exact = true) {} })
+            })
+            save("desktop-small-hidden-some-$theme.png", render(dark = dark) {
+                VideoGrid(shell, items, "Weekend series", footer = { SmallHiddenFooter(12, exact = false) {} })
+            })
+        }
+    }
+
     /** Home with a starred chat's poster opened: the pane offers to go to that chat. */
     @Test
     fun detailPaneFromHome() {
@@ -400,12 +379,12 @@ class BrowseRenderTest {
                 StateBox(state, onRetry = {}, onAction = {}, slowAfterMs = 100) {}
             }
         }
-        val hidden = "${com.tmplayer.i18n.L.browseHiddenBySize(12)} ${com.tmplayer.i18n.L.browseSizeLimitsInSettings}"
         save(
             "state-empty-hidden.png",
             page(
                 com.tmplayer.ui.components.UiState.Empty(
-                    "${com.tmplayer.ui.browse.noVideosWithin(com.tmplayer.data.SizeFilter.DEFAULT_MIN, com.tmplayer.data.SizeFilter.DEFAULT_MAX)}\n\n$hidden",
+                    com.tmplayer.i18n.L.gridSmallHiddenAll(12),
+                    com.tmplayer.ui.components.StateAction.ShowSmall,
                     icon = com.tmplayer.ui.icons.TmIcons.FilterHorizontal,
                 ),
             ),
@@ -615,7 +594,6 @@ class BrowseRenderTest {
             save("desktop-meta-omdb-dialog.png", render { OmdbKeyDialog(onClose = {}) })
 
             MetaFixture.install("on")
-            assertTrue(com.tmplayer.ui.about.About.groups("2.0.0").any { it.tmdbLogo && it.links.any { l -> l.url == com.tmplayer.ui.about.About.TVMAZE } })
             save("desktop-meta-about.png", render(height = 1900) { AboutPage("2.0.0", onBack = {}) })
 
             // Off: the pane offers to turn lookups on, and shows the video's own picture.
@@ -670,7 +648,7 @@ class BrowseRenderTest {
             com.tmplayer.data.ChatFolderSummary(3, "Films", icon = "Custom"),
             com.tmplayer.data.ChatFolderSummary(7, "Family", icon = "Private"),
         )
-        val chips = com.tmplayer.ui.browse.chatPageChips(folders)
+        val chips = com.tmplayer.ui.browse.ChatFilter.entries
         val items = releaseItems()
         val film = chat(2, "Film Club", ChatKind.Channel, 0, 0xFFE5484D.toInt())
         settings.addRecentSearch("harbour lights")
@@ -711,6 +689,8 @@ class BrowseRenderTest {
                             com.tmplayer.data.VideoFilter.Unwatched,
                             onSort = {},
                             onFilter = {},
+                            hideSmall = true,
+                            onHideSmall = {},
                         ),
                         onDismiss = {},
                     )
@@ -724,7 +704,7 @@ class BrowseRenderTest {
                 save("parity-chats-$theme.png", frame(dark, account) {
                     Column(Modifier.fillMaxSize()) {
                         PageHeader(com.tmplayer.ui.browse.BrowseTab.Chats.heading)
-                        ChoiceChips(chips.map { chip -> Choice(chip.label, chip.label, chip.icon, selected = chip == chips.first()) {} })
+                        ChoiceChips(chips.map { chip -> Choice(chip.name, chip.chipLabel, chip.icon, selected = chip == chips.first()) {} })
                         chats.forEach { ChatRow(it, favourite = it.id == 2L, onOpen = {}, onStar = {}) }
                     }
                 })
@@ -760,12 +740,6 @@ class BrowseRenderTest {
             shell.closeChat()
             shell.go(Destination.Chats)
         }
-    }
-
-    @Test
-    fun downloadLineCarriesFreeSpace() {
-        org.junit.Assert.assertEquals("Download (12.0 GB free)", withFree("Download", 12L * 1024 * 1024 * 1024))
-        org.junit.Assert.assertEquals("Download", withFree("Download", 0))
     }
 
     private fun save(name: String, png: ByteArray) {

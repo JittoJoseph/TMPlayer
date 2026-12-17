@@ -49,6 +49,82 @@ object MediaText {
         return inner in VIDEO_EXTENSIONS || EpisodeCopies.markers(piece.base).isNotEmpty() || qualityTags(piece.base).isNotEmpty()
     }
 
+    /** The smallest plain `.zip` that is a video in a box: phone backups and mod zips are smaller or unnamed like a release. */
+    const val MIN_ZIP_VIDEO_BYTES = 100L * 1024 * 1024
+
+    /**
+     * Whether a document is a video kept in a ZIP or a RAR, to be played out of it ([ZipArchive],
+     * [RarArchive]): the pieces of a split archive (`Name.1080p.zip.001`, `.002`, which join like
+     * any cut video), or one `.zip` or `.rar` as large as a video whose name reads like a release (a resolution, an episode
+     * mark, a video extension inside). Anything else in a chat (a backup, a Magisk module, an OTA
+     * zip, a photo pack) stays out of the grid, as it always did.
+     *
+     * Whether the video inside can play is not known from the name: a stored (uncompressed) one
+     * streams, a compressed one is told so when opened.
+     */
+    fun looksLikeVideoArchive(fileName: String, sizeBytes: Long): Boolean {
+        val name = fileName.trim()
+        if (name.isEmpty()) return false
+        val piece = SplitPieces.pieceOf(name)
+        // A volume of a real multi-volume RAR set (`.part1.rar`) is no archive of one video.
+        val whole = name.endsWith(".zip", ignoreCase = true) || (name.endsWith(".rar", ignoreCase = true) && !RAR_VOLUME.containsMatchIn(name))
+        val base = when {
+            piece != null && (piece.base.endsWith(".zip", ignoreCase = true) || piece.base.endsWith(".rar", ignoreCase = true)) -> piece.base
+            whole -> name
+            else -> return false
+        }
+        val stem = base.dropLast(4)
+        // An album or a soundtrack in a ZIP ("..._Original_Motion_Picture_Soundtrack_AMAZON_UHD.zip") reads like a
+        // release by its source and quality words and has no video in it. A release name that carries a real
+        // resolution or a video extension is kept even when it has one of these words.
+        if (isAudioPack(stem)) return false
+        val release = stem.substringAfterLast('.', "").lowercase() in VIDEO_EXTENSIONS ||
+            qualityTags(stem).isNotEmpty() || EpisodeCopies.markers(stem).isNotEmpty()
+        if (!release) return false
+        // A piece of a numbered set is one whatever its size (the last is the remainder); a lone
+        // archive has to be as large as a video to be taken for one.
+        return piece != null || sizeBytes >= MIN_ZIP_VIDEO_BYTES
+    }
+
+    /**
+     * The name a ZIP or RAR (or one piece of a split one) goes by in the listing.
+     *
+     * File hosts and re-uploaders rename the file to a hash or a site tag
+     * (`GDFlix.com cc7d3ef76033c94781e11.zip.003`) and keep the release name in the caption
+     * (`Hope 2026 1080p AMZN WEB-DL [Hindi AAC 2.0] H.265 (KyoGo-Mack).zip.003`). Read by the file
+     * name alone these pieces look like a backup and are listed as archives that cannot be played.
+     * So when the file name reads like no release, and the caption's first line ends in the very
+     * same archive suffix and does read like one, that line is the name. Anything else keeps the
+     * file name: a caption is somebody's text, so it is only believed for a shape this exact.
+     */
+    fun archiveName(fileName: String, caption: String?): String {
+        val name = fileName.trim()
+        if (name.isEmpty() || caption.isNullOrBlank()) return fileName
+        val suffix = ARCHIVE_SUFFIX.find(name)?.value ?: return fileName
+        if (looksLikeVideoArchive(name, Long.MAX_VALUE)) return fileName
+        val line = captionOf(caption).lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: return fileName
+        if (line.length > MediaName.MAX_NAME_CHARS || !line.endsWith(suffix, ignoreCase = true)) return fileName
+        return if (looksLikeVideoArchive(line, Long.MAX_VALUE)) line else fileName
+    }
+
+    /** Words that make an archive name an album, not a video: the whole word between separators, `_` and `.` included. */
+    private val AUDIO_WORDS = setOf(
+        "soundtrack", "ost", "album", "albums", "discography", "songs", "flac", "mp3", "wav", "alac", "dsd",
+        "lossless", "kbps", "playlist",
+    )
+
+    /** An archive name that is an album: an audio word, and nothing that says video (a resolution in pixels, a video extension). UHD alone does not: albums carry it too. */
+    private fun isAudioPack(stem: String): Boolean {
+        val words = stem.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        if (words.none { it in AUDIO_WORDS }) return false
+        if (words.any { it in VIDEO_EXTENSIONS }) return false
+        return !Regex("""\b(2160p|1080p|720p|480p)\b""", RegexOption.IGNORE_CASE).containsMatchIn(stem)
+    }
+
+    private val ARCHIVE_SUFFIX = Regex("""\.(zip|rar)(\.\d{1,4})?$""", RegexOption.IGNORE_CASE)
+
+    private val RAR_VOLUME = Regex("""\.part\d{1,4}\.rar$""", RegexOption.IGNORE_CASE)
+
     /**
      * The one marker worth a badge: how sharp the file is.
      *
@@ -102,10 +178,46 @@ object MediaText {
      * A release name such as `1917.2019.1080p.mkv` carries words or tags and is never one.
      */
     fun isGenericName(fileName: String): Boolean {
-        val base = fileName.trim().substringBeforeLast('.').trim().lowercase()
+        val shown = fileName.trim().substringBeforeLast('.').trim()
+        val base = shown.lowercase()
         if (base.isEmpty()) return true
+        // A story saved from Instagram is named by its media id: "AQN" or "AQO" and sixty random characters.
+        if (INSTAGRAM_ID.matches(shown) || (shown.length >= 16 && looksLikeAnId(shown))) return true
         return GENERIC_NAMES.any { it.matches(base) }
     }
+
+    /**
+     * One word that is a random id and no word of any language: [MIN_ID_LENGTH] or more letters, digits
+     * and "+", with both a digit and a letter, and the kind of character (capital, small, digit,
+     * sign) changing at least every second character ("Kbojw2D5PqBTOgAZ", a YouTube id, a post's id).
+     * "WhatsAppVideo2024" and "Lantara2025" change far less often and are not ids.
+     */
+    fun looksLikeAnId(word: String): Boolean {
+        if (word.length < MIN_ID_LENGTH || !word.all { it.isLetterOrDigit() || it == '+' }) return false
+        if (word.none { it.isDigit() } || word.none { it.isLetter() }) return false
+        fun kind(char: Char) = when {
+            char.isDigit() -> 0
+            char.isUpperCase() -> 1
+            char.isLetter() -> 2
+            else -> 3
+        }
+        // A hash: sixteen or more hexadecimal digits, which change case and kind too seldom to show.
+        if (word.length >= 16 && word.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) return true
+        val changes = word.zipWithNext().count { (a, b) -> kind(a) != kind(b) }
+        return changes * 2 >= word.length
+    }
+
+    private const val MIN_ID_LENGTH = 11
+
+    /**
+     * Whether [title] is one of the words a phone, a messenger or a downloader names a file by
+     * ("video.mp4", "clip", "recording"): a name of no video, so no poster is asked for it. Only
+     * such a bare word, and only with no year: "Clip (2019)" still names a film.
+     */
+    fun isGenericTitleWord(title: String, year: Int?): Boolean =
+        year == null && title.trim().lowercase() in GENERIC_TITLE_WORDS
+
+    private val GENERIC_TITLE_WORDS = setOf("video", "videos", "vid", "clip", "clips", "file", "files", "recording", "recordings", "download", "downloads", "media")
 
     /**
      * The first line of the caption that is not the title already, for a second line under it.
@@ -172,13 +284,39 @@ object MediaText {
         val repeats = buildSet {
             fileName?.let { name ->
                 add(plainWords(name))
+                add(plainWords(stripVideoExtension(name)))
                 add(plainWords(name.substringBeforeLast('.', name)))
             }
             title?.let { add(plainWords(it)) }
         }.filterTo(HashSet()) { it.isNotEmpty() }
-        return text.lineSequence()
-            .filterNot { line -> isFactLine(line) || (line.isNotBlank() && plainWords(line) in repeats) }
-            .joinToString("\n")
+        val knownTitleKey = listOfNotNull(
+            fileName?.takeIf { it.isNotBlank() }?.let { MediaName.parse(it).title },
+            title?.takeIf { it.isNotBlank() },
+        ).mapTo(HashSet()) { plainWords(it) }.apply { remove("") }
+        val fileEpisodeWords = fileName?.takeIf { it.isNotBlank() }?.let { MediaName.episodeName(it.take(RELEASE_LINE_CAP)) }?.let(::plainWords)
+        val out = ArrayList<String>()
+        for (line in text.lineSequence()) {
+            if (isFactLine(line)) continue
+            if (line.isBlank()) {
+                out += ""
+                continue
+            }
+            val words = plainWords(line)
+            val withoutExtWords = plainWords(stripVideoExtension(line))
+            if (words in repeats || withoutExtWords in repeats) continue
+            if (isReleaseNameLine(line, knownTitleKey)) {
+                val ep = MediaName.episodeName(line.trim().take(RELEASE_LINE_CAP))
+                if (ep != null) {
+                    val epWords = plainWords(ep)
+                    if (epWords.isNotEmpty() && epWords !in repeats && epWords != fileEpisodeWords) {
+                        out += ep
+                    }
+                }
+                continue
+            }
+            out += line
+        }
+        return out.joinToString("\n")
             .replace(BLANK_RUN, "\n\n")
             .trim()
             .takeIf { it.any(Char::isLetterOrDigit) }
@@ -186,6 +324,37 @@ object MediaText {
 
     /** Overload for a video as it is listed. */
     fun overviewOf(item: MediaItem): String? = overviewOf(item.caption, item.fileName, item.title)
+
+    private fun stripVideoExtension(text: String): String = text.trim().replace(VIDEO_EXT, "")
+
+    /**
+     * Whether [line] reads as a release file name rather than a human overview: a single dotted
+     * token (or a line carrying release tags like 1080p/WEB-DL/x264) that matches the known title,
+     * carries an episode code, ends in a video extension, or is an unbroken dotted string.
+     */
+    private fun isReleaseNameLine(line: String, knownTitleKeys: Set<String>): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return false
+        val sample = trimmed.take(RELEASE_LINE_CAP)
+        val hasVideoExt = VIDEO_EXT.containsMatchIn(sample)
+        val hasReleaseTag = RELEASE_LINE_TAGS.containsMatchIn(sample)
+        val dottedToken = sample.none(Char::isWhitespace) && (sample.count { it == '.' || it == '_' } >= 2 || hasVideoExt)
+        if (dottedToken && (trimmed.length > 80 || hasVideoExt || hasReleaseTag)) return true
+        if (!dottedToken && !hasReleaseTag && !hasVideoExt) return false
+        val parsed = MediaName.parse(sample)
+        if (parsed.isEpisode) return true
+        if (hasVideoExt && (parsed.year != null || hasReleaseTag)) return true
+        val parsedKey = plainWords(parsed.title)
+        if (parsedKey.isNotEmpty() && parsedKey in knownTitleKeys) return true
+        return false
+    }
+
+    private const val RELEASE_LINE_CAP = 400
+    private val VIDEO_EXT = Regex("""\.(mkv|mp4|avi|mov|m4v|webm|ts|flv|wmv|mpg|mpeg|m2ts)$""", RegexOption.IGNORE_CASE)
+    private val RELEASE_LINE_TAGS = Regex(
+        """(?<![A-Za-z0-9])(2160p|1080p|720p|480p|360p|4k|uhd|web[-.\s]?dl|web[-.\s]?rip|bluray|blu-ray|bdrip|brrip|hdrip|hdtv|dvdrip|x264|x265|h\.?264|h\.?265|hevc|av1|10bit|8bit|hdr10|ddp5|aac|ac3|eac3|esubs?|msubs?)(?![A-Za-z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
 
     private fun isFactLine(line: String): Boolean {
         val match = FACT_LINE.find(line) ?: return false
@@ -222,9 +391,12 @@ object MediaText {
 
     private const val TITLE_MAX = 120
 
+    private val INSTAGRAM_ID = Regex("""AQ[MNOP][A-Za-z0-9_-]{40,}""")
+
     private val GENERIC_NAMES = listOf(
-        // Camera rolls, Telegram's own saves and screen recorders: a prefix, then the date and time.
-        Regex("""(vid|img|mov|pxl|mvimg|video|movie|clip|file|document|telegram|tg|record|recording|screen[ _-]?record(ing)?|screenrecorder|wa)[ _-]*\d[\d _.:-]*(wa\d+)?([ _-]?\(\d+\))?"""),
+        // Camera rolls, Telegram's own saves and screen recorders: a prefix, then the date and time
+        // ("Screen Recording 2024-03-05 at 12.14.50 PM", as macOS and iOS write it).
+        Regex("""(vid|img|mov|pxl|mvimg|video|movie|clip|file|document|telegram|tg|record|recording|screen[ _-]?record(ing)?|screenrecorder|wa)[ _-]*\d[\d _.:-]*([ _]at[ _]\d[\d _.:-]*( ?[ap]m)?)?(wa\d+)?([ _-]?\(\d+\))?"""),
         // "video", "video (2)", "untitled".
         Regex("""(video|vid|movie|clip|file|untitled|new video)([ _-]*\(?\d+\)?)?"""),
         // A number and nothing else, or a date and time and nothing else.

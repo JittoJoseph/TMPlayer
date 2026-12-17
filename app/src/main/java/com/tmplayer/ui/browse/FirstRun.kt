@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -26,6 +25,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,17 +43,21 @@ import androidx.tv.material3.Text
 import com.tmplayer.data.SettingsStore
 import com.tmplayer.online.MetaNotice
 import com.tmplayer.online.OnlineMetadata
+import com.tmplayer.ui.components.LocalBottomChrome
 import com.tmplayer.ui.components.PhonePad
 import com.tmplayer.ui.components.TmSecondaryButton
 import com.tmplayer.ui.components.TvConfirm
 import com.tmplayer.ui.components.isTouch
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.floatingSurface
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Home on a first run, before anything has been played or starred: how to get a first video in
@@ -65,24 +70,20 @@ internal fun FirstVideoEmpty(onOpen: (BrowseSection) -> Unit) {
     val s = LocalStrings.current
     val touch = isTouch()
     val focus = remember { FocusRequester() }
-    // Scrolls, because a phone on its side has less height than the words and the button need.
+    // Scrolls, because a phone on its side has less height than the words and the button need,
+    // and ends above the floating bar: large text had put the card's last line under the bar,
+    // where a page short enough not to scroll could never bring it out (iPhone 14, 2026-11-15).
+    val side = if (touch) PhonePad.Side else 72.dp
     Box(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = if (touch) PhonePad.Side else 72.dp, vertical = 24.dp),
+            .padding(start = side, end = side, top = 24.dp, bottom = 24.dp + LocalBottomChrome.current),
         contentAlignment = Alignment.Center,
     ) {
-        FirstVideoCard(
-            title = s.homeFirstTitle,
-            body = s.homeFirstBody,
-            more = s.homeFirstMore,
-            button = s.homeFirstOpenSaved,
-            onButton = { onOpen(BrowseSection.of(BrowseTab.Saved)) },
-            focus = focus,
-        )
+        com.tmplayer.ui.browse.HomeEmptyCard(onOpenSaved = { onOpen(BrowseSection.of(BrowseTab.Saved)) }, focus = focus)
     }
-    if (!touch) LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    if (!touch) LaunchedEffect(Unit) { val _ = runCatching { focus.requestFocus() } }
 }
 
 /** The promo build's say over the tip: null follows the stored state, true or false forces it. */
@@ -93,12 +94,15 @@ object FirstVideoTipOverride {
 
 /**
  * The chat list's first-run tip: forward a video to Saved Messages. Shown above the chats until
- * anything has been played ([nothingPlayed] false) or, on a phone, until it is closed. On a
- * television it is a line of text the D-pad passes over, and playing a first video retires it.
+ * anything has been played ([nothingPlayed] false) or until it is closed, with the close button
+ * on a phone and a television alike (the remote reaches it, and OK closes it).
  */
 @Composable
 internal fun FirstVideoTip(nothingPlayed: Boolean, start: Dp, end: Dp) {
     if (!nothingPlayed) return
+    // Chats already chosen: forwarding a video to Saved Messages is not the advice (ON-15).
+    val picked by com.tmplayer.data.AddedChats.choice.collectAsState()
+    if (picked.mode == com.tmplayer.data.AddedMode.Picked) return
     val context = LocalContext.current
     val settings = remember { SettingsStore(context.applicationContext) }
     val stored by settings.firstVideoTipDismissed.collectAsState(initial = true)
@@ -131,10 +135,19 @@ internal fun FirstVideoTip(nothingPlayed: Boolean, start: Dp, end: Dp) {
         )
         if (touch) {
             com.tmplayer.ui.components.IconTip(s.commonDismiss) {
-                IconButton(onClick = { scope.launch { runCatching { settings.setFirstVideoTipDismissed() } } }) {
+                PressIconButton(onClick = { scope.launch { val _ = runCatching { settings.setFirstVideoTipDismissed() } } }) {
                     Icon(TmIcons.Close, contentDescription = s.commonDismiss, tint = Tone.muted)
                 }
             }
+        } else {
+            // The remote reaches it with Up from the first chat and presses OK; Back keeps its own job.
+            val focus = androidx.compose.ui.platform.LocalFocusManager.current
+            com.tmplayer.ui.components.CardCloseButton(
+                onClick = {
+                    focus.moveFocus(androidx.compose.ui.focus.FocusDirection.Down)
+                    scope.launch { val _ = runCatching { settings.setFirstVideoTipDismissed() } }
+                },
+            )
         }
     }
 }
@@ -174,7 +187,7 @@ internal fun OnlineMetaInvite(onAnswered: () -> Unit = {}) {
         MetaNoticeOverride.invite = null
         if (turnOn) online.setEnabled(true)
         scope.launch {
-            runCatching { settings.markOnlineMetaInviteSeen(turnedOn = turnOn) }
+            val _ = runCatching { settings.markOnlineMetaInviteSeen(turnedOn = turnOn) }
             onAnswered()
         }
     }
@@ -188,6 +201,16 @@ internal fun OnlineMetaInvite(onAnswered: () -> Unit = {}) {
         destructive = false,
         icon = TmIcons.Image,
         focusConfirm = true,
+        // The three services that answer, as their tiles (HX93); drawn only, never a stop of their own.
+        extra = {
+            com.tmplayer.ui.components.ServiceBadgeRow(
+                listOf(
+                    com.tmplayer.ui.components.Service.Tmdb,
+                    com.tmplayer.ui.components.Service.TvMaze,
+                    com.tmplayer.ui.components.Service.AniList,
+                ),
+            )
+        },
     )
 }
 
@@ -229,7 +252,7 @@ internal fun OnlineMetaNotice(
     fun dismiss() {
         MetaNoticeOverride.show = null
         scope.launch {
-            runCatching { settings.setOnlineMetaNoticeDismissed() }
+            val _ = runCatching { settings.setOnlineMetaNoticeDismissed() }
             onDismissed()
         }
     }
@@ -311,23 +334,32 @@ class KeyPresses {
  * The television's one-time browse hint: OK opens, hold OK for favourites, Back goes up a level.
  * The tour no longer teaches the remote; this says it once, over the first chat list, and goes
  * after a while, or at a key pressed once it has been up long enough to read the start of it.
- * It never takes focus.
+ * It never takes focus. [onBusy] is true from the start until the hint is over (or was seen on an
+ * earlier run, or is left), so a card that would stack with it (the tour offer, D-1) waits its turn.
  */
 @Composable
-internal fun TvBrowseHint(keys: KeyPresses, modifier: Modifier = Modifier) {
+internal fun TvBrowseHint(keys: KeyPresses, modifier: Modifier = Modifier, onBusy: (Boolean) -> Unit = {}) {
     val context = LocalContext.current
     val settings = remember { SettingsStore(context.applicationContext) }
     var showing by remember { mutableStateOf(false) }
     var shownAt by remember { mutableStateOf(0L) }
+    val busy by rememberUpdatedState(onBusy)
     LaunchedEffect(Unit) {
-        if (runCatching { settings.tvBrowseHintSeenNow() }.getOrDefault(true)) return@LaunchedEffect
-        // After the chat list has drawn, so it does not land on a loading screen.
-        delay(TV_HINT_DELAY_MS)
-        runCatching { settings.markTvBrowseHintSeen() }
-        shownAt = System.currentTimeMillis()
-        showing = true
-        delay(TV_HINT_MS)
-        showing = false
+        onBusy(true)
+        try {
+            if (runCatching { settings.tvBrowseHintSeenNow() }.getOrDefault(true)) return@LaunchedEffect
+            // After the chat list has drawn, so it does not land on a loading screen.
+            delay(TV_HINT_DELAY_MS)
+            val _ = runCatching { settings.markTvBrowseHintSeen() }
+            shownAt = System.currentTimeMillis()
+            showing = true
+            // Up for TV_HINT_MS, or until a key put it away.
+            withTimeoutOrNull(TV_HINT_MS) { snapshotFlow { showing }.first { !it } }
+            showing = false
+        } finally {
+            // Done, or left before it finished: either way nothing is waiting on it any more.
+            busy(false)
+        }
     }
     DisposableEffect(keys) {
         val hide = { if (showing && System.currentTimeMillis() - shownAt > TV_HINT_MIN_MS) showing = false }

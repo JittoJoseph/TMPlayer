@@ -46,7 +46,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon as M3Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -68,6 +67,10 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -83,17 +86,21 @@ import androidx.tv.material3.Text
 import com.tmplayer.R
 import com.tmplayer.data.Bookmark
 import com.tmplayer.i18n.Translator
+import com.tmplayer.ui.browse.ListPickerActions
 import com.tmplayer.ui.components.ChoiceLine
 import com.tmplayer.ui.components.ChoiceList
 import com.tmplayer.ui.components.ChoicePage
+import com.tmplayer.ui.components.ChoiceSection
 import com.tmplayer.ui.components.ChoiceSheet
 import com.tmplayer.ui.components.FocusOnOpen
 import com.tmplayer.ui.components.LocalChoicePageHost
+import com.tmplayer.ui.components.PageKeys
 import com.tmplayer.ui.components.PhoneSheet
 import com.tmplayer.ui.components.TvChoiceRow
 import com.tmplayer.ui.components.isTouch
 import com.tmplayer.ui.components.keepScrollInSheet
 import com.tmplayer.ui.components.rememberLessMotion
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
@@ -129,18 +136,55 @@ interface PlayerMoreHost {
     fun stereoDetail(): String?
     fun volumeBoost(): Boolean
     fun nightMode(): Boolean
+
+    /** The sound plays as a Dolby or DTS bitstream, which Volume boost and Night mode cannot reach (WP-24). */
+    fun soundBypassed(): Boolean = false
+
+    /** Player volume (#33), [PlayerVolume.MIN] to [PlayerVolume.FULL] per cent. */
+    fun playerVolume(): Int = PlayerVolume.FULL
+    fun setPlayerVolume(percent: Int) = Unit
+
+    /** Brightness (WP-27), in per cent, or [TouchPrefs.BRIGHTNESS_SYSTEM] while it follows the system's. */
+    fun brightness(): Int = TouchPrefs.BRIGHTNESS_SYSTEM
+    fun setBrightness(percent: Int) = Unit
+
+    /** Rotate picture (#34), in clockwise degrees ([PictureRotation]). */
+    fun pictureRotation(): Int = PictureRotation.NONE
+
+    /** Answers with why the turn could not be made (or null) and the turn in force. */
+    fun setPictureRotation(degrees: Int): Pair<String?, Int> = null to degrees
     fun evenVolume(): Boolean
     fun sleepDetail(): String?
     fun sleepChoice(): Int?
     fun loop(): AbLoop?
+
+    /** Whether Repeat this video is on (EG-F52), the line's detail. */
+    fun repeatVideo(): Boolean = false
+
+    /** Between the two presses of Mark this as the intro: the line then asks for the end. */
+    fun introMarking(): Boolean = false
     fun chapter(): String?
+
+    /** The file's chapters and the moment playing (WP-26), for the Chapters page; none for a file without. */
+    fun chapterList(): List<ChapterRow> = emptyList()
+
+    /** The Chapters page's OK: play from the start of the chapter at [startMs]. */
+    fun jumpToChapter(startMs: Long) = Unit
     fun watched(): Boolean
 
     /** The video's bookmarks and what to do with them, or null for a video with no message. */
     fun bookmarks(): BookmarkSheetActions?
 
+    /**
+     * What "Add to a list" works on (the video as it is now, the lists, the line a write says),
+     * or null for a video with no message, which a list cannot point at.
+     */
+    fun addToList(): PlayerListTarget? = null
+
     /** The playback details' heading and lines, or null before there is a player. */
     fun playbackDetails(): Pair<String, List<String>>?
+    /** The decoder line's value ("Auto HW", "SW"...) while the line is offered. */
+    fun decoderDetail(): String? = null
     fun onPhoneEntry(entry: PhoneMenuEntry)
     fun onTvEntry(entry: PlayerMenuEntry)
     fun setShape(scale: VideoScale)
@@ -185,8 +229,20 @@ class PlayerMorePanel(
         data object Stereo : Page
         data object Sleep : Page
         data object Keys : Page
+
+        /** A keyboard's keys (WP-28): opened by "?", Back closes the panel. */
+        data object KeyboardKeys : Page
+        data object Rotation : Page
+        data object Volume : Page
+
+        /** Brightness (WP-27). */
+        data object Brightness : Page
+        data object Chapters : Page
         class Details(val title: String, val lines: List<String>) : Page
         class Bookmarks(val actions: BookmarkSheetActions) : Page
+
+        /** "Add to a list" (HX43) for the video as it was when the page opened. */
+        class Lists(val target: PlayerListTarget) : Page
         class BookmarkActions(val mark: Bookmark, val actions: BookmarkSheetActions) : Page
 
         /** A note for a new bookmark at [positionMs] ([editing] null), or for [editing]. */
@@ -232,11 +288,47 @@ class PlayerMorePanel(
         view.bringToFront()
     }
 
+    /**
+     * Opens it on the keys: the remote's, or with [keyboard] the keyboard's ("?" on a tablet or a
+     * Chromebook), whose Back closes the panel rather than showing the list.
+     */
+    fun openKeys(keyboard: Boolean) {
+        open()
+        if (keyboard) {
+            page = Page.KeyboardKeys
+        } else {
+            openedFrom = Kind.RemoteKeys
+            page = Page.Keys
+        }
+    }
+
     /** Opens it straight on the shapes' page, Back leading to the list (the render tests' view). */
     internal fun openOnShapes() {
         open()
         openedFrom = Kind.PictureShape
         page = Page.Shape
+    }
+
+    /** Opens it straight on Rotate picture's page, for the render tests. */
+    internal fun openOnRotation() {
+        open()
+        openedFrom = Kind.RotatePicture
+        page = Page.Rotation
+    }
+
+    /** Opens it straight on "Add to a list", Back leading to the list (the render tests' view). */
+    internal fun openOnLists() {
+        open()
+        val target = host.addToList() ?: return
+        openedFrom = Kind.AddToList
+        page = Page.Lists(target)
+    }
+
+    /** Opens it straight on Player volume's page, for the render tests. */
+    internal fun openOnVolume() {
+        open()
+        openedFrom = Kind.PlayerVolume
+        page = Page.Volume
     }
 
     /** Closes it, sliding out; the player hears of it at once, not after the slide. */
@@ -341,7 +433,7 @@ class PlayerMorePanel(
         // Closed from the panel (a line chosen, ⋮ again): the sheet goes down before it goes.
         LaunchedEffect(state.targetState) {
             if (!state.targetState) {
-                runCatching { sheetState.hide() }
+                val _ = runCatching { sheetState.hide() }
                 finish()
             }
         }
@@ -381,10 +473,10 @@ class PlayerMorePanel(
 
     /** Every line the panel can carry: the phone's and the television's entries share these names. */
     private enum class Kind {
-        LockScreen, PictureInPicture, PlaybackDetails, StartOver, PictureShape, ResetZoom, Stereo, Speed,
-        VolumeBoost, NightMode, EvenVolume, SleepTimer, AbLoop, NextChapter, PreviousChapter,
-        NextFrame, PreviousFrame, SaveFrame, AddBookmark, Bookmarks, OpenInAnotherApp,
-        LoadSubtitleFile, SaveToDownloads, MarkWatched, RemoteKeys,
+        LockScreen, PictureInPicture, AirPlay, PlaybackDetails, StartOver, PictureShape, ZoomOut, ZoomIn, ResetZoom, RotatePicture, Stereo, Speed,
+        PlayerVolume, Brightness, VolumeBoost, NightMode, PassthroughOff, EvenVolume, SleepTimer, AbLoop, RepeatVideo, Chapters, NextChapter, PreviousChapter,
+        NextFrame, PreviousFrame, SaveFrame, AddBookmark, Bookmarks, MarkIntro, RemoveIntroMark, OpenInAnotherApp,
+        CopyLinkAtTime, LoadSubtitleFile, SaveToDownloads, MarkWatched, AddToList, ReportStutter, ReportWrongPicture, Decoder, RemoteKeys,
     }
 
     private class Line(val kind: Kind, val label: String, val icon: ImageVector, val detail: String?)
@@ -400,16 +492,49 @@ class PlayerMorePanel(
         val count = bookmarks?.bookmarks?.collectAsState()?.value?.size ?: 0
         val lines = kinds.map { line(it, count) }
         val requesters = remember { mutableMapOf<Kind, FocusRequester>() }
+        // The television's groups (WP-20): the group of each line, and the line the remote is on,
+        // so Page Down and Page Up jump from group to group.
+        val groups = if (host.tv) {
+            kinds.map { PlayerMenu.groupOf(PlayerMenuEntry.valueOf(it.name)) }
+        } else {
+            // T5: the phone's lines are headed the same way, so the long list reads as five short ones.
+            kinds.map { PlayerMenu.phoneGroupOf(PhoneMenuEntry.valueOf(it.name)) }
+        }
+        var focusedLine by remember { mutableIntStateOf(-1) }
+        val pageKeys = if (host.tv) {
+            Modifier.onPreviewKeyEvent { event ->
+                val step = PageKeys.step(event.key, tv = true)
+                if (step == 0) return@onPreviewKeyEvent false
+                if (event.type == KeyEventType.KeyDown) {
+                    val to = PlayerMenu.pageTarget(groups, focusedLine, forward = step > 0)
+                    if (to != null) lines.getOrNull(to)?.let { requesters[it.kind]?.requestFocus() }
+                }
+                true
+            }
+        } else {
+            Modifier
+        }
         Header(title = s.playerMoreOptions, subtitle = host.title().ifBlank { null })
-        Column(Modifier.weight(1f, fill = false).fillMaxWidth().padding(horizontal = PAD)) {
+        Column(Modifier.weight(1f, fill = false).fillMaxWidth().padding(horizontal = PAD).then(pageKeys)) {
             ChoiceList {
                 lines.forEachIndexed { index, line ->
                     val requester = requesters.getOrPut(line.kind) { FocusRequester() }
+                    // A headed group starts with its heading: spoken as one, never a stop for the remote.
+                    if (groups.isNotEmpty() && (index == 0 || groups[index] != groups[index - 1])) {
+                        groupTitle(groups[index], s)?.let { ChoiceSection(it) }
+                    }
+                    // Player volume steps on its own line with Left and Right, held to repeat,
+                    // so the remote need not open its page for a few per cent.
+                    val keys = if (line.kind == Kind.PlayerVolume && !touch) {
+                        Modifier.volumeStepKeys { up -> stepVolume(up) }
+                    } else {
+                        Modifier
+                    }
                     ChoiceLine(
                         title = line.label,
                         detail = line.detail,
                         icon = line.icon,
-                        modifier = Modifier.focusRequester(requester),
+                        modifier = keys.onFocusChanged { if (it.hasFocus) focusedLine = index }.focusRequester(requester),
                     ) { choose(line.kind) }
                     // Lock the screen heads the list in a group of its own.
                     if (index == 0 && line.kind == Kind.LockScreen && lines.size > 1) {
@@ -425,6 +550,16 @@ class PlayerMorePanel(
         if (target != null) FocusOnOpen(target, key = openedFrom)
     }
 
+    /** The heading of a television group (WP-20); the top group, with the lock, has none. */
+    private fun groupTitle(group: PlayerMenuGroup, s: com.tmplayer.i18n.Messages): String? = when (group) {
+        PlayerMenuGroup.Top -> null
+        PlayerMenuGroup.Picture -> s.playerMenuGroupPicture
+        PlayerMenuGroup.Sound -> s.playerMenuGroupSound
+        PlayerMenuGroup.Playback -> s.playerMenuGroupPlayback
+        PlayerMenuGroup.Library -> s.playerMenuGroupLibrary
+        PlayerMenuGroup.Help -> s.playerMenuGroupHelp
+    }
+
     @Composable
     private fun line(kind: Kind, bookmarkCount: Int): Line {
         val s = LocalStrings.current
@@ -432,14 +567,28 @@ class PlayerMorePanel(
         return when (kind) {
             Kind.LockScreen -> Line(kind, s.playerLockScreen, TmIcons.Lock, if (host.tv) s.playerHoldOkToUnlock else null)
             Kind.PictureInPicture -> Line(kind, s.playerPictureInPicture, ImageVector.vectorResource(R.drawable.ic_pip), null)
+            Kind.AirPlay -> Line(kind, s.playerAirplay, ImageVector.vectorResource(R.drawable.ic_airplay), null)
             Kind.PlaybackDetails -> Line(kind, s.playerPlaybackDetails, TmIcons.Info, null)
+            Kind.Decoder -> Line(kind, s.playerEngineDecoder, TmIcons.Chip, host.decoderDetail())
             Kind.StartOver -> Line(kind, s.playerStartOver, TmIcons.Refresh, null)
             Kind.PictureShape -> Line(kind, s.playerPictureShape, TmIcons.AspectRatio, host.shape().label)
-            Kind.ResetZoom -> Line(kind, s.playerResetZoom, TmIcons.Refresh, host.zoomDetail())
-            Kind.Stereo -> Line(kind, s.playerStereo, TmIcons.Visibility, host.stereoDetail() ?: s.commonOff)
+            Kind.ResetZoom -> Line(kind, s.playerResetZoom, TmIcons.FullscreenExit, host.zoomDetail())
+            Kind.ZoomOut -> Line(kind, s.playerZoomOut, TmIcons.Remove, host.zoomDetail())
+            Kind.ZoomIn -> Line(kind, s.playerZoomIn, TmIcons.Add, host.zoomDetail())
+            Kind.Stereo -> Line(kind, s.playerStereo, ImageVector.vectorResource(R.drawable.ic_stereo_3d), host.stereoDetail() ?: s.commonOff)
             Kind.Speed -> Line(kind, s.playerSpeed, ImageVector.vectorResource(R.drawable.ic_speed), PlaybackSpeed.label(host.speed()))
-            Kind.VolumeBoost -> Line(kind, s.playerVolumeBoost, volume, if (host.volumeBoost()) s.playerVolumeBoostOnDetail else s.commonOff)
-            Kind.NightMode -> Line(kind, s.playerNightMode, TmIcons.VolumeDown, if (host.nightMode()) s.playerNightModeOnDetail else s.commonOff)
+            Kind.RotatePicture -> Line(kind, s.playerRotatePicture, ImageVector.vectorResource(R.drawable.ic_picture_rotate), rotationDetail(host.pictureRotation()))
+            Kind.PlayerVolume -> {
+                val percent = Translator.messages.formatter.scalePercent(host.playerVolume())
+                Line(kind, s.playerVolumeLevel, TmIcons.VolumeUp, if (host.tv) s.playerVolumeLevelTvDetail(percent) else percent)
+            }
+            Kind.Brightness -> {
+                val now = host.brightness()
+                Line(kind, s.playerBrightness, ImageVector.vectorResource(R.drawable.ic_brightness), if (now < TouchPrefs.BRIGHTNESS_MIN) s.playerBrightnessSystem else Translator.messages.formatter.scalePercent(now))
+            }
+            Kind.VolumeBoost -> Line(kind, s.playerVolumeBoost, volume, soundDetail(host.volumeBoost(), s.playerVolumeBoostOnDetail, host.soundBypassed(), s.playerBoostNotApplied, s.commonOff))
+            Kind.NightMode -> Line(kind, s.playerQuietLoudScenes, TmIcons.VolumeDown, soundDetail(host.nightMode(), s.playerQuietLoudScenesOnDetail, host.soundBypassed(), s.playerBoostNotApplied, s.commonOff))
+            Kind.PassthroughOff -> Line(kind, s.playerPassthroughOffOnce, volume, null)
             Kind.EvenVolume -> Line(kind, s.playerEvenVolume, volume, if (host.evenVolume()) s.playerEvenVolumeOnDetail else s.commonOff)
             Kind.SleepTimer -> Line(kind, s.playerSleepTimer, TmIcons.Clock, host.sleepDetail() ?: s.commonOff)
             Kind.AbLoop -> {
@@ -455,6 +604,8 @@ class PlayerMorePanel(
                     },
                 )
             }
+            Kind.RepeatVideo -> Line(kind, s.playerRepeatVideo, TmIcons.Repeat, if (host.repeatVideo()) s.commonOn else s.commonOff)
+            Kind.Chapters -> Line(kind, s.playerChapters, TmIcons.List, host.chapter())
             // The chapter playing under the step, so a step is a choice and not a guess.
             Kind.NextChapter -> Line(kind, s.playerChapterNext, TmIcons.SkipNext, host.chapter())
             Kind.PreviousChapter -> Line(kind, s.playerChapterPrevious, TmIcons.SkipPrevious, null)
@@ -463,7 +614,10 @@ class PlayerMorePanel(
             Kind.SaveFrame -> Line(kind, s.playerSaveFrame, TmIcons.Image, null)
             Kind.AddBookmark -> Line(kind, s.playerAddBookmark, TmIcons.Add, null)
             Kind.Bookmarks -> Line(kind, s.playerBookmarks, TmIcons.Bookmark, bookmarkCount.takeIf { it > 0 }?.let { s.playerBookmarksCount(it) })
+            Kind.MarkIntro -> Line(kind, if (host.introMarking()) s.playerMarkIntroEnd else s.playerMarkIntro, TmIcons.SkipNext, null)
+            Kind.RemoveIntroMark -> Line(kind, s.playerMarkIntroRemove, TmIcons.Close, null)
             Kind.OpenInAnotherApp -> Line(kind, s.playerOpenInAnotherApp, TmIcons.OpenExternal, null)
+            Kind.CopyLinkAtTime -> Line(kind, s.playerCopyLinkAtTime, TmIcons.Copy, null)
             Kind.LoadSubtitleFile -> Line(kind, s.playerLoadSubtitleFile, TmIcons.Subtitles, null)
             Kind.SaveToDownloads -> Line(kind, s.playerSaveToDownloads, TmIcons.Download, s.playerSaveToDownloadsDetail)
             Kind.MarkWatched -> if (host.watched()) {
@@ -471,6 +625,9 @@ class PlayerMorePanel(
             } else {
                 Line(kind, s.playerMarkWatched, TmIcons.Check, s.playerMarkWatchedDetail)
             }
+            Kind.AddToList -> Line(kind, s.listsAddTo, TmIcons.List, s.listsAddToDetail)
+            Kind.ReportStutter -> Line(kind, s.playerReportStutter, TmIcons.Info, if (host.tv) s.playerReportStutterDetailTv else s.playerReportStutterDetail)
+            Kind.ReportWrongPicture -> Line(kind, s.playerReportWrongPicture, TmIcons.Info, s.playerReportWrongPictureDetail)
             Kind.RemoteKeys -> Line(kind, s.playerRemoteKeys, TmIcons.Remote, s.playerRemoteKeysDetail)
         }
     }
@@ -487,7 +644,12 @@ class PlayerMorePanel(
             Kind.Stereo -> Page.Stereo
             Kind.SleepTimer -> Page.Sleep
             Kind.RemoteKeys -> Page.Keys
+            Kind.RotatePicture -> Page.Rotation
+            Kind.PlayerVolume -> Page.Volume
+            Kind.Brightness -> Page.Brightness
+            Kind.Chapters -> Page.Chapters
             Kind.Bookmarks -> host.bookmarks()?.let { Page.Bookmarks(it) }
+            Kind.AddToList -> host.addToList()?.let { Page.Lists(it) }
             Kind.PlaybackDetails -> host.playbackDetails()?.let { (title, lines) -> Page.Details(title, lines) }
             // The phone asks for a note first, at the moment the line was chosen; the television
             // saves at once, without the keyboard.
@@ -507,6 +669,14 @@ class PlayerMorePanel(
             runCatching { PhoneMenuEntry.valueOf(kind.name) }.getOrNull()?.let(host::onPhoneEntry)
         }
         if (staysOpen) refresh()
+    }
+
+    /** One step of Player volume from the main page's line, which stays where it is. */
+    private fun stepVolume(up: Boolean) {
+        val now = host.playerVolume()
+        if (!PlayerVolume.canStep(now, up)) return
+        host.setPlayerVolume(PlayerVolume.step(now, up))
+        refresh()
     }
 
     // ---- the pages ----------------------------------------------------------------------------
@@ -561,7 +731,71 @@ class PlayerMorePanel(
                 onClose = ::close,
             )
             Page.Keys -> RemoteKeysPage(onBack = ::back)
+            Page.KeyboardKeys -> KeyboardKeysPage(onBack = ::close)
+            // A turn and a volume step act at once and the page stays, beside what they change.
+            Page.Rotation -> {
+                var rotation by remember { mutableStateOf(host.pictureRotation()) }
+                var refused by remember { mutableStateOf<String?>(null) }
+                RotationSheet(
+                    current = rotation,
+                    refused = refused,
+                    onPick = {
+                        val (why, now) = host.setPictureRotation(it)
+                        refused = why
+                        rotation = now
+                    },
+                    onDismiss = ::back,
+                    onClose = ::close,
+                )
+            }
+            Page.Volume -> {
+                var volume by remember { mutableStateOf(host.playerVolume()) }
+                VolumeSheet(
+                    current = volume,
+                    onChange = { next ->
+                        volume = next
+                        host.setPlayerVolume(next)
+                    },
+                    onDismiss = ::back,
+                    onClose = ::close,
+                )
+            }
+            Page.Brightness -> {
+                var level by remember { mutableStateOf(host.brightness()) }
+                BrightnessSheet(
+                    current = level,
+                    onChange = { next ->
+                        level = next
+                        host.setBrightness(next)
+                    },
+                    onDismiss = ::back,
+                    onClose = ::close,
+                )
+            }
+            // A chapter chosen is the end of the errand: the jump is made and the panel closes.
+            Page.Chapters -> {
+                val rows = remember { host.chapterList() }
+                ChaptersSheet(
+                    rows = rows,
+                    onPick = { row -> close(); host.jumpToChapter(row.startMs) },
+                    onDismiss = ::back,
+                    onClose = ::close,
+                )
+            }
             is Page.Details -> PlaybackDetailsSheet(current.title, current.lines, onClose = ::back)
+            is Page.Lists -> {
+                val target = current.target
+                val s = LocalStrings.current
+                val all by remember(target.lists) { target.lists.visible }.collectAsState(initial = null)
+                val actions = remember(target, s) { ListPickerActions(target.lists, s, target.record, target.say) }
+                PlayerListsSheet(
+                    record = target.record,
+                    lists = all,
+                    onPick = { list, _ -> actions.toggle(list) },
+                    onNew = { name -> actions.create(name, all?.size ?: 0) },
+                    onBack = ::back,
+                )
+            }
             is Page.Bookmarks -> {
                 val actions = current.actions
                 val list by actions.bookmarks.collectAsState()
@@ -630,7 +864,7 @@ class PlayerMorePanel(
     @Composable
     private fun CloseButton(label: String) {
         com.tmplayer.ui.components.IconTip(label, side = com.tmplayer.ui.components.TipSide.Below) {
-            IconButton(onClick = ::close) { M3Icon(TmIcons.Close, contentDescription = label, tint = Tone.text) }
+            PressIconButton(onClick = ::close) { M3Icon(TmIcons.Close, contentDescription = label, tint = Tone.text) }
         }
     }
 
@@ -661,7 +895,7 @@ class PlayerMorePanel(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     com.tmplayer.ui.components.IconTip(s.commonBack, side = com.tmplayer.ui.components.TipSide.Below) {
-                        IconButton(onClick = choice.onBack, modifier = backModifier) {
+                        PressIconButton(onClick = choice.onBack, modifier = backModifier) {
                             M3Icon(TmIcons.ArrowBack, contentDescription = s.commonBack, tint = Tone.text)
                         }
                     }
@@ -698,7 +932,7 @@ class PlayerMorePanel(
             LaunchedEffect(choice.title) {
                 withFrameNanos { }
                 withFrameNanos { }
-                if (!focusInside) runCatching { backFocus.requestFocus() }
+                if (!focusInside) { val _ = runCatching { backFocus.requestFocus() } }
             }
         }
     }
@@ -719,7 +953,7 @@ class PlayerMorePanel(
         const val SCRIM_ALPHA = 0.32f
 
         /** Lines that act and leave the panel up: the switches and the frame steps. */
-        val STAYS_OPEN = setOf(Kind.VolumeBoost, Kind.NightMode, Kind.EvenVolume, Kind.NextFrame, Kind.PreviousFrame)
+        val STAYS_OPEN = setOf(Kind.ZoomOut, Kind.ZoomIn, Kind.VolumeBoost, Kind.NightMode, Kind.EvenVolume, Kind.RepeatVideo, Kind.NextFrame, Kind.PreviousFrame)
     }
 }
 
@@ -741,6 +975,22 @@ private fun RemoteKeysPage(onBack: () -> Unit) {
     }
 }
 
+/** The keyboard's keys, as [RemoteKeysPage] draws the remote's: the rows come from the shared table. */
+@Composable
+private fun KeyboardKeysPage(onBack: () -> Unit) {
+    val s = LocalStrings.current
+    val first = remember { FocusRequester() }
+    val rows = remember { PlayerKeyMap.androidSheet() }
+    ChoiceSheet(title = s.keysKeyboardTitle, note = s.playerRemoteKeysClose, onDismiss = onBack) {
+        ChoiceList {
+            rows.forEachIndexed { index, row ->
+                KeyRow(row.keys, row.what, if (index == 0) Modifier.focusRequester(first) else Modifier)
+            }
+        }
+        FocusOnOpen(first)
+    }
+}
+
 @Composable
 private fun KeyRow(key: String, does: String, modifier: Modifier) {
     val interactions = remember { MutableInteractionSource() }
@@ -755,7 +1005,7 @@ private fun KeyRow(key: String, does: String, modifier: Modifier) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(Corner.Medium))
             .background(background)
-            .focusRing(focused, RoundedCornerShape(Corner.Medium))
+            .focusRing(focused, RoundedCornerShape(Corner.Medium), filled = false)
             .focusable(interactionSource = interactions)
             .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {

@@ -1,0 +1,39 @@
+{
+  "name": "tmplayer-video",
+  "version": "1.0.0",
+  "description": "TMPlayer promo videos",
+  "repository": {},
+  "license": "UNLICENSED",
+  "engines": {
+    "node": "^20.19.0 || ^22.13.0 || >=24"
+  },
+  "private": true,
+  "dependencies": {
+    "@remotion/captions": "4.0.549",
+    "@remotion/cli": "4.0.549",
+    "@remotion/fonts": "4.0.549",
+    "@remotion/install-whisper-cpp": "4.0.549",
+    "@remotion/transitions": "4.0.549",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.549"
+  },
+  "devDependencies": {
+    "@remotion/eslint-config-flat": "4.0.549",
+    "@types/react": "19.3.0",
+    "@types/web": "0.0.166",
+    "eslint": "10.15.0",
+    "prettier": "3.8.1",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "studio": "remotion studio",
+    "dev": "remotion studio",
+    "build": "remotion bundle",
+    "lint": "eslint src && tsc",
+    "render:all": "tools/render.sh Trailer trailer trailer-16x9 && tools/render.sh Short04 short-04-wont-play short-04-9x16 && tools/render.sh Short05 short-05-how-it-works short-05-9x16 && tools/render.sh Short06 short-06-open-source short-06-9x16"
+  },
+  "allowScripts": {
+    "esbuild": false
+  }
+}

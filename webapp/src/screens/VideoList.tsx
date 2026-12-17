@@ -1,24 +1,37 @@
-import { createEffect, createResource, createSignal, onCleanup, onMount, Show } from 'solid-js'
+import { trackCardParallax } from '../ui/cardParallax'
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, untrack, useContext } from 'solid-js'
 import { A, useNavigate } from '@solidjs/router'
-import { PlayCircleIcon, PlayIcon } from '@hugeicons/core-free-icons'
+import { PlayCircleIcon, PlayIcon, StarIcon } from '@hugeicons/core-free-icons'
 import { Icon } from '../ui/Icon'
 import { resumes, settings, watchedTick } from '../store'
-import { loadThumb } from './thumbs'
+import { hasOwnPoster, ownPosterUrl } from '../store/ownPoster'
+import { AskGate, useCardThumb, useOnScreen } from './cardAsk'
 import { coverBackground } from './cover'
-import { keptRating, loadBackdrop, loadPoster, posterSizeFor } from './posters'
+import { isPromoCover, useObservedCovers } from './promo'
+import { askOf, keptDetails, keptRating, loadBackdrop, loadPoster, peekBackdrop, peekPoster, posterKey, posterSizeFor, type KeptDetails } from './posters'
+import { peekThumb } from './thumbs'
 import { TmdbMark } from '../ui/TmdbMark'
 import { warmDataCentres, warmFile } from '../stream/reader'
-import { t } from '../i18n'
+import { formatNumber, t } from '../i18n'
 import { form } from '../form'
-import { cardLayout, VirtualGrid } from '../ui/VirtualGrid'
-import { historyMenu } from '../ui/CardMenu'
+import { blurredNow, reveal } from '../ui/sensitive'
+import { SensitiveVeil } from '../ui/SensitiveVeil'
+import { cardLayout, rowLayout, VirtualGrid } from '../ui/VirtualGrid'
+import { cleanCertification, cleanGenres, cleanRuntime, cleanStory, cleanYear, progressChip, scoreText } from '../ui/detailRow'
+import './detailRows.css'
+import { sameKeys, stableCards } from './stableCards'
+export { stableCards }
+import { cardMenu, rememberCard } from '../ui/CardMenu'
 import { placeSponsored, SponsoredCard } from './Sponsored'
-import type { SponsoredItem, Tile, VideoItem } from '../tg/types'
+import type { SponsoredItem, Storyboard, Tile, VideoItem } from '../tg/types'
+import { TilePreview } from './TilePreview'
 import type { PosterAsk } from '../rules'
+import { dot } from '../ui/dot'
+import { continueWords } from './continueWords'
 
 export function size(bytes: number): string {
-    if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`
-    return `${Math.max(1, Math.round(bytes / 1e6))} MB`
+    if (bytes >= 1e9) return t('format.size_gb', { size: formatNumber(bytes / 1e9, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) })
+    return t('format.size_mb', { size: formatNumber(Math.max(1, Math.round(bytes / 1e6))) })
 }
 
 export function length(s: number): string {
@@ -64,38 +77,107 @@ const cardPath = (v: VideoItem, direct?: boolean) => (direct ? watchPath(v) : de
  * a pointer over the card shows Play in the middle, which plays at once past the video's page
  * (the desktop app's poster hover).
  */
-function CardArt(props: { thumb: string | null; title: string; poster: PosterAsk | null; progress?: number; onPlay?: (e: MouseEvent) => void }) {
+export function CardArt(props: { own?: { chatId: number; messageId: number; sensitive?: boolean }; storyboard?: Storyboard | null; thumb: string | null; cover?: string | null; title: string; poster: PosterAsk | null; tile?: string; badge?: string | null; progress?: number; onPlay?: (e: MouseEvent) => void; bare?: boolean; onLooked?: () => void }) {
     let el!: HTMLDivElement
-    const [src, setSrc] = createSignal<string | null>(null)
-    const [seen, setSeen] = createSignal(false)
-    const [picture, setPicture] = createSignal<string | null>(null)
-    let gone = false
-    onCleanup(() => (gone = true))
-    onMount(() => {
-        const io = new IntersectionObserver((entries) => {
-            if (!entries.some((e) => e.isIntersecting)) return
-            io.disconnect()
-            setSeen(true)
-            const thumb = props.thumb
-            if (thumb) againOnce(() => loadThumb(thumb), (url) => !gone && setSrc(url), () => gone)
-        })
-        io.observe(el)
-        onCleanup(() => io.disconnect())
+    // An 18+ video's pictures stay blurred, its storyboard unread, until shown (ui/sensitive.ts).
+    const blurred = () => blurredNow(props.own)
+    const initThumb = isPromoCover(props.cover) ? null : peekThumb(props.thumb)
+    const [src, setSrc] = createSignal<string | null>(initThumb)
+    const [thumbCached, setThumbCached] = createSignal(!!initThumb)
+    const initPoster = settings().posters ? (peekPoster(props.poster) ?? null) : null
+    const [picture, setPicture] = createSignal<string | null>(initPoster)
+    const [posterCached, setPosterCached] = createSignal(!!initPoster)
+    const thumbKey = createMemo(() => props.thumb)
+    const skipThumb = createMemo(() => isPromoCover(props.cover))
+    // Asked once the card is on screen (and its Home row has stayed there), taken back when it leaves (HX54).
+    // Not asked when it is an uploader's advert (promo.ts): the cover gradient stands in.
+    const { seen } = useCardThumb({
+        el: () => el,
+        thumb: thumbKey,
+        skip: skipThumb,
+        open: useContext(AskGate),
+        onUrl: (url) => {
+            if (url === src()) return
+            setThumbCached(false)
+            setSrc(url)
+        },
     })
+    const ownKey = createMemo(() => (props.own && hasOwnPoster(props.own.chatId, props.own.messageId) ? `${props.own.chatId}:${props.own.messageId}` : ''))
+    const askKey = createMemo(() => posterKey(props.poster))
+    let lastIdentity = ownKey() || askKey()
     createEffect(() => {
-        const ask = props.poster
-        if (!seen() || !ask || !settings().posters) return void setPicture(null)
-        let live = true
+        const own = ownKey()
+        const key = askKey()
+        const identity = own || key
+        const on = seen()
+        const enabled = settings().posters
+        // The picture the viewer chose for this video ("Fix this video"), kept in this browser: over TMDB's, and shown with posters off too.
+        if (own) {
+            if (!on) return
+            lastIdentity = identity
+            const target = untrack(() => props.own!)
+            let live = true
+            void ownPosterUrl(target.chatId, target.messageId).then((url) => {
+                if (!live || !url || url === picture()) return
+                setPosterCached(false)
+                setPicture(url)
+            })
+            return onCleanup(() => (live = false))
+        }
+        if (!enabled) {
+            lastIdentity = identity
+            setPicture(null)
+            return
+        }
+        if (!key) {
+            if (identity !== lastIdentity) {
+                lastIdentity = identity
+                setPicture(null)
+            }
+            return
+        }
+        if (!on) return
+        const ask = untrack(() => props.poster)
+        if (!ask) return
         // The size the card is drawn at, so a phone's small cards take the lighter file.
         const size = posterSizeFor(el.clientWidth)
-        againOnce(() => loadPoster(ask, size), (url) => live && setPicture(url), () => !live)
+        const cached = peekPoster(ask, size)
+        if (cached !== undefined) {
+            lastIdentity = identity
+            if (cached !== picture()) {
+                setPosterCached(true)
+                setPicture(cached)
+            }
+            if (cached) untrack(() => props.onLooked?.())
+            return
+        }
+        if (identity !== lastIdentity) {
+            lastIdentity = identity
+            setPicture(null)
+        }
+        let live = true
+        againOnce(
+            () => loadPoster(ask, size),
+            (url) => {
+                if (!live) return
+                if (url !== picture()) {
+                    setPosterCached(false)
+                    setPicture(url)
+                }
+                // The answer is kept by now: a detail row beside the art reads its story from it.
+                props.onLooked?.()
+            },
+            () => !live,
+        )
         onCleanup(() => (live = false))
     })
     // The title's one score, only once its poster is up and only from what this browser keeps.
     const [score, setScore] = createSignal<number | null>(null)
     createEffect(() => {
-        const ask = props.poster
-        if (!picture() || !ask) return void setScore(null)
+        const key = askKey()
+        if (!picture() || !key) return void setScore(null)
+        const ask = untrack(() => props.poster)
+        if (!ask) return void setScore(null)
         let live = true
         keptRating(ask).then((r) => live && setScore(r), () => {})
         onCleanup(() => (live = false))
@@ -103,18 +185,29 @@ function CardArt(props: { thumb: string | null; title: string; poster: PosterAsk
     return (
         // The desktop's cover gradient for the title under everything, so a card waiting for its
         // frame or poster, or one with neither, is never a grey box.
-        <div class="card-art" classList={{ posted: !!picture(), progressed: !!props.progress }} ref={el} title={picture() ? props.title : undefined} style={{ background: coverBackground(props.title) }}>
+        <div class="card-art" classList={{ posted: !!picture(), progressed: !!props.progress, blurred: blurred() }} ref={el} title={picture() ? props.title : undefined} style={{ background: coverBackground(props.title) }}>
             {/* Under the pictures, so it shows only on the bare cover (GeneratedCover's play mark). */}
             <span class="card-mark" aria-hidden="true">
                 <Icon icon={PlayCircleIcon} size={56} />
             </span>
-            <Show when={src()}>
-                <img class="card-thumb" src={src()!} alt="" decoding="async" />
+            <Show when={src() && !skipThumb()}>
+                <img class="card-thumb" classList={{ cached: thumbCached() }} src={src()!} alt="" decoding="async" width="320" height="180" />
             </Show>
             <Show when={picture()}>
-                <img class="card-poster" src={picture()!} alt="" decoding="async" />
+                <img class="card-poster" classList={{ cached: posterCached() }} src={picture()!} alt="" decoding="async" width="300" height="450" />
             </Show>
-            <Show when={score()}>
+            {/* Telegram's storyboard stepped through on a card pointed at or focused a moment (TP3), under the card's marks. */}
+            <TilePreview storyboard={blurred() ? null : props.storyboard} art={() => el} />
+            <Show when={props.own}>{(own) => <SensitiveVeil item={own()} />}</Show>
+            {/* The resolution pill (FormatBadge on a poster tile): 720p and up, only when known; text, not a control. */}
+            <Show when={props.tile && !props.bare}>
+                <span class="card-format">{props.tile}</span>
+            </Show>
+            {/* What the card is when it is not a plain video, from the app's rules: "5 parts", "ZIP". Top start, text, not a control. */}
+            <Show when={props.badge}>
+                <span class="card-part">{props.badge}</span>
+            </Show>
+            <Show when={score() && !props.bare}>
                 <span class="card-score" classList={{ lifted: !!props.progress }} role="img" aria-label={t('metadata.score_out_of_ten', { site: 'TMDB', score: score()! })}>
                     <TmdbMark height={9} />
                     {score()!.toFixed(1)}
@@ -157,13 +250,20 @@ export interface CardData {
     title: string
     item: VideoItem
     facts: string
+    /** How many versions the card stands for (HX38): the same count its page lists. */
+    versions?: number
+    /** The mark over the picture's top start corner for a video cut into parts or kept in an archive. */
+    badge?: string | null
+    /** The chat the video is in, where cards come from several (a detail row names it). */
+    chat?: string
+    /** A show's tile: its menu has no Rename (a title belongs to one video, renamed from its own page). */
+    show?: boolean
 }
 
-const dot = '  ·  '
 
 /** A video on its own: its chat (where cards come from several), size and length. */
 export function videoCard(v: VideoItem, showChat = true): CardData {
-    return { key: v.key, title: v.title, item: v, facts: [showChat ? v.chat : '', size(v.size), length(v.duration)].filter(Boolean).join(dot) }
+    return { key: v.key, title: v.title, item: v, facts: [showChat ? v.chat : '', size(v.size), length(v.duration)].filter(Boolean).join(dot), ...(showChat && v.chat ? { chat: v.chat } : {}) }
 }
 
 /** A tile of a shelf: a show with its seasons and episodes, or a file with its parts; `showChat` where cards come from several chats. */
@@ -176,11 +276,12 @@ export function tileCard(tile: Tile, showChat = false): CardData {
                   showChat ? v.chat : '',
                   tile.parts > 1 ? t('grid.parts_count', { count: tile.parts }) : size(v.size),
                   length(v.duration),
-                  tile.copies ? t('search.copies', { count: tile.copies + 1 }) : '',
+                  // One count with the page's list of copies (VideoCopies.versionCount): the same file posted twice counts once.
+                  tile.versions > 1 ? t('detail.versions', { count: tile.versions }) : '',
               ]
                   .filter(Boolean)
                   .join(dot)
-    return { key: tile.key, title: tile.title, item: v, facts }
+    return { key: tile.key, title: tile.title, item: v, facts, ...(showChat && v.chat ? { chat: v.chat } : {}), versions: tile.kind === 'file' ? tile.versions : 1, badge: tile.badge ?? null, ...(tile.kind === 'show' ? { show: true } : {}) }
 }
 
 /** Where each video was left, for the line on its card. */
@@ -201,36 +302,151 @@ const intent = (v: VideoItem) => {
 }
 
 /** What every card's link does: warm the file on intent, keep the video it stands for for the page it opens. */
-function cardLink(item: VideoItem, direct?: boolean, replace?: boolean, history?: boolean) {
+function cardLink(item: VideoItem, direct?: boolean, replace?: boolean, history?: boolean, versions?: number, shown?: string | null) {
     return {
-        ...(history ? historyMenu(item) : {}),
+        // The right click and long press menu on every card. A TV remote has no pointer, but its hold of OK and its
+        // context key dispatch the same contextmenu event (tv/focus.ts), so the menu opens there too (WP-14).
+        ...cardMenu(item, !!history, versions ?? 1, shown),
         href: cardPath(item, direct),
         state: { video: item },
         replace,
+        // An 18+ card's first press shows its picture and stays; the next opens it (Enter, OK and a tap all arrive as a click).
+        onClick: (e: MouseEvent) => {
+            if (!blurredNow(item)) return
+            e.preventDefault()
+            reveal(item)
+        },
         onPointerEnter: () => intent(item),
         onPointerLeave: () => clearTimeout(hoverTimer),
-        onFocus: () => intent(item),
+        onFocus: (e: FocusEvent) => {
+            intent(item)
+            // The card the grid header's Options button acts on (a TV only).
+            if (form() === 'tv') rememberCard(item, !!history, versions ?? 1, shown === undefined ? item.name : shown, e.currentTarget as HTMLElement)
+        },
         // A touch may be the start of a scroll: the watch page warms the file once it opens.
         onPointerDown: (e: PointerEvent) => e.pointerType === 'mouse' && warmFile(item),
     }
 }
 
 /** One portrait card, which opens the video's page (or plays it, from Continue watching). */
-export function Card(props: { card: CardData; progress?: number; replace?: boolean; direct?: boolean; history?: boolean }) {
+export function Card(props: { card: CardData; progress?: number; replace?: boolean; direct?: boolean; history?: boolean; row?: boolean }) {
     const navigate = useNavigate()
     // The hover's Play: plays at once, past the video's page, as a double click does in the desktop app.
     const play = (e: MouseEvent) => {
         e.preventDefault()
         e.stopPropagation()
+        if (blurredNow(props.card.item)) return void reveal(props.card.item)
         navigate(watchPath(props.card.item), { state: { video: props.card.item } })
     }
     return (
-        <A class="card" {...cardLink(props.card.item, props.direct, props.replace, props.history)}>
-            <CardArt thumb={props.card.item.thumb} title={props.card.title} poster={props.card.item.poster} progress={props.progress} onPlay={play} />
+        <A class="card" {...cardLink(props.card.item, props.direct, props.replace, props.history, props.card.versions, props.card.show ? null : props.card.title)}>
+            <CardArt own={props.card.item} storyboard={props.card.item.storyboard} thumb={props.card.item.thumb} cover={props.card.item.cover} title={props.card.title} poster={askOf(props.card.item)} tile={props.card.item.tile} badge={props.card.badge} progress={props.progress} onPlay={play} />
             {/* Under the card, as the apps write it (two lines kept, so the facts line up along a row). */}
             <div class="card-name">{props.card.title}</div>
             <div class="card-facts">{props.card.facts}</div>
+            {/* A row's length, on the foot of its small picture (the compact list, CSS .compact-list). */}
+            <Show when={props.row && props.card.item.duration > 0}>
+                <span class="row-duration">{clock(props.card.item.duration)}</span>
+            </Show>
         </A>
+    )
+}
+
+/**
+ * One video as a row (the Details layout, the apps' DetailRow): the 2:3 picture at a fixed width, the
+ * name, then one line of year, length, age rating and genres with the score, a two-line story, and
+ * chips for quality, size, copies and where it was left; Play beside it plays at once. The row opens
+ * the video's page as a card does, and its menu is the card's. The words come only from what this
+ * browser keeps of the title's answer (never one lookup per row), so a video with no match is
+ * its cleaned name, size, length and quality, with no gap where a story would be.
+ */
+export function DetailCard(props: { card: CardData; progress?: number; replace?: boolean; direct?: boolean; history?: boolean }) {
+    let el!: HTMLDivElement
+    const [kept, setKept] = createSignal<KeptDetails | null>(null)
+    const [looked, setLooked] = createSignal(0)
+    const onScreen = useOnScreen(() => el)
+    const askKey = createMemo(() => posterKey(askOf(props.card.item)))
+    createEffect(() => {
+        const key = askKey()
+        looked()
+        if (!onScreen() || !key || !settings().posters) return void setKept(null)
+        const ask = untrack(() => askOf(props.card.item))
+        if (!ask) return void setKept(null)
+        let live = true
+        keptDetails(ask).then((d) => live && setKept(d), () => {})
+        onCleanup(() => (live = false))
+    })
+    const item = () => props.card.item
+    const title = () => props.card.title.trim() || t('grid.row_untitled')
+    const year = () => cleanYear(kept()?.year) ?? cleanYear(item().poster?.year)
+    const score = () => scoreText(kept()?.rating)
+    const story = () => cleanStory(kept()?.overview)
+    const runtime = () => {
+        const m = cleanRuntime(kept()?.runtime)
+        return m ? shortLength(m * 60) : ''
+    }
+    const info = () => [year(), runtime(), cleanCertification(kept()?.certification), cleanGenres(kept()?.genres).join(', ')].filter(Boolean).join(dot)
+    const stopped = () => progressChip(props.progress)
+    const progressText = () => {
+        const p = stopped()
+        if (p.kind === 'watched') return t('common.watched')
+        if (p.kind !== 'left') return ''
+        return item().duration > 0 ? t('grid.stopped_at', { time: clock((props.progress ?? 0) * item().duration) }) : t('grid.percent_watched', { percent: p.percent })
+    }
+    // A show's tile has no size of its own: its seasons and episodes are its facts.
+    const chips = createMemo(() => {
+        const c = props.card
+        const v = item()
+        const out: string[] = []
+        if (c.show) out.push(c.facts)
+        else {
+            if (v.tile) out.push(v.tile)
+            if (c.badge) out.push(c.badge)
+            else if (v.size > 0) out.push(size(v.size))
+            if (v.duration > 0 && !runtime()) out.push(shortLength(v.duration))
+            if ((c.versions ?? 1) > 1) out.push(t('detail.versions', { count: c.versions! }))
+        }
+        if (c.chat) out.push(c.chat)
+        return out
+    })
+    // One spoken label for the row, as the apps' row has; Play is its own button.
+    const spoken = () => [title(), year(), ...chips(), progressText(), score() ? t('metadata.score_out_of_ten', { site: 'TMDB', score: score()! }) : ''].filter(Boolean).join(', ')
+    return (
+        <div class="drow" ref={el}>
+            <A class="card drow-body" aria-label={spoken()} {...cardLink(item(), props.direct, props.replace, props.history, props.card.versions, props.card.show ? null : props.card.title)}>
+                <div class="drow-art">
+                    <CardArt own={item()} storyboard={item().storyboard} thumb={item().thumb} cover={item().cover} title={props.card.title} poster={askOf(item())} badge={null} progress={props.progress} bare onLooked={() => setLooked(looked() + 1)} />
+                </div>
+                <div class="drow-text" aria-hidden="true">
+                    <div class="drow-title">{title()}</div>
+                    <Show when={score() || info()}>
+                        <div class="drow-info">
+                            <Show when={score()}>
+                                <span class="drow-score">
+                                    <Icon icon={StarIcon} size={14} />
+                                    {score()}
+                                </span>
+                            </Show>
+                            <Show when={info()}>
+                                <span class="drow-line">{info()}</span>
+                            </Show>
+                        </div>
+                    </Show>
+                    <Show when={story()}>
+                        <p class="drow-story">{story()}</p>
+                    </Show>
+                    <div class="drow-chips">
+                        <For each={chips()}>{(chip, i) => <span class="drow-chip" classList={{ quality: i() === 0 && !!item().tile && chip === item().tile }}>{chip}</span>}</For>
+                        <Show when={progressText()}>
+                            <span class="drow-chip going">{progressText()}</span>
+                        </Show>
+                    </div>
+                </div>
+            </A>
+            <A class="drow-play" href={watchPath(item())} state={{ video: item() }} replace={props.replace} aria-label={t('grid.row_play', { title: title() })} title={t('common.play')} onClick={() => clearTimeout(hoverTimer)}>
+                <Icon icon={PlayIcon} size={22} />
+            </A>
+        </div>
     )
 }
 
@@ -257,39 +473,82 @@ export function useLeft(): (v: VideoItem) => Left | undefined {
  */
 export function ContinueCard(props: { item: VideoItem; left?: Left }) {
     let el!: HTMLDivElement
-    const [src, setSrc] = createSignal<string | null>(null)
-    const [seen, setSeen] = createSignal(false)
-    const [wide, setWide] = createSignal<string | null>(null)
-    onMount(() => {
-        const io = new IntersectionObserver((entries) => {
-            if (!entries.some((e) => e.isIntersecting)) return
-            io.disconnect()
-            setSeen(true)
-            if (props.item.thumb) loadThumb(props.item.thumb).then(setSrc, () => {})
-        })
-        io.observe(el)
-        onCleanup(() => io.disconnect())
+    const initThumb = isPromoCover(props.item.cover) ? null : peekThumb(props.item.thumb)
+    const [src, setSrc] = createSignal<string | null>(initThumb)
+    const [thumbCached, setThumbCached] = createSignal(!!initThumb)
+    const initWide = settings().posters ? (peekBackdrop(askOf(props.item)) ?? null) : null
+    const [wide, setWide] = createSignal<string | null>(initWide)
+    const [wideCached, setWideCached] = createSignal(!!initWide)
+    const thumbKey = createMemo(() => props.item.thumb)
+    const skipThumb = createMemo(() => isPromoCover(props.item.cover))
+    const { seen } = useCardThumb({
+        el: () => el,
+        thumb: thumbKey,
+        skip: skipThumb,
+        open: useContext(AskGate),
+        onUrl: (url) => {
+            if (url === src()) return
+            setThumbCached(false)
+            setSrc(url)
+        },
     })
+    const askKey = createMemo(() => posterKey(askOf(props.item)))
+    let lastKey = askKey()
     // The title's own wide picture where TMDB has one (OnlineArt), the video's frame until then.
     createEffect(() => {
-        const ask = props.item.poster
-        if (!seen() || !ask || !settings().posters) return void setWide(null)
+        const key = askKey()
+        const on = seen()
+        const enabled = settings().posters
+        if (!enabled) {
+            lastKey = key
+            setWide(null)
+            return
+        }
+        if (!key) {
+            if (key !== lastKey) {
+                lastKey = key
+                setWide(null)
+            }
+            return
+        }
+        if (!on) return
+        const ask = untrack(() => askOf(props.item))
+        if (!ask) return
+        const cached = peekBackdrop(ask)
+        if (cached !== undefined) {
+            lastKey = key
+            if (cached !== wide()) {
+                setWideCached(true)
+                setWide(cached)
+            }
+            return
+        }
+        if (key !== lastKey) {
+            lastKey = key
+            setWide(null)
+        }
         let live = true
         loadBackdrop(ask).then(
-            (url) => live && setWide(url),
+            (url) => {
+                if (!live || url === wide()) return
+                setWideCached(false)
+                setWide(url)
+            },
             () => {},
         )
-        onCleanup(() => live && setWide(null))
+        onCleanup(() => (live = false))
     })
-    const facts = () => [props.item.chat, size(props.item.size)].filter(Boolean).join(dot)
+    // An episode is a card for its show (HX109): the show's name, and "S2 E4" first on the facts line.
+    const words = () => continueWords(props.item.name, t('series.episode_short', { season: 0, episode: 0 }), t('series.episode_range', { season: 0, first: 0, last: 0 }))
+    const facts = () => [words().line, props.item.chat, size(props.item.size)].filter(Boolean).join(dot)
     return (
-        <A class="card continue-card" {...cardLink(props.item, true, false, form() !== 'tv')}>
-            <div class="continue-art" ref={el}>
-                <Show when={src()}>
-                    <img class="continue-img" src={src()!} alt="" decoding="async" />
+        <A class="card continue-card" {...cardLink(props.item, true, false, form() !== 'tv', undefined, props.item.name.includes(dot) ? null : props.item.name)}>
+            <div class="continue-art" ref={(art) => ((el = art), trackCardParallax(art))} style={skipThumb() ? { background: coverBackground(props.item.title) } : undefined}>
+                <Show when={src() && !skipThumb()}>
+                    <img class="continue-img" classList={{ cached: thumbCached() }} src={src()!} alt="" decoding="async" />
                 </Show>
                 <Show when={wide()}>
-                    <img class="continue-img" src={wide()!} alt="" decoding="async" />
+                    <img class="continue-img" classList={{ cached: wideCached() }} src={wide()!} alt="" decoding="async" />
                 </Show>
                 <div class="continue-scrim" />
                 <Show when={props.left && props.left.seconds > 0}>
@@ -301,7 +560,7 @@ export function ContinueCard(props: { item: VideoItem; left?: Left }) {
                     </div>
                 </Show>
             </div>
-            <div class="continue-name">{props.item.name}</div>
+            <div class="continue-name">{words().title}</div>
             <div class="card-facts">{facts()}</div>
         </A>
     )
@@ -326,24 +585,27 @@ const isSponsored = (e: CardData | SponsoredItem): e is SponsoredItem => !('item
  */
 export function VideoList(props: { cards: CardData[]; label?: string; onEnd?: () => void; sponsored?: SponsoredItem[]; sponsoredBetween?: number }) {
     useWarmDataCentres(() => props.cards.map((c) => c.item))
+    useObservedCovers(() => props.cards.map((c) => c.item))
     onCleanup(() => clearTimeout(hoverTimer))
     const progress = useProgress()
-    const entries = () => placeSponsored(props.cards, props.sponsored ?? [], props.sponsoredBetween ?? 0)
+    const entries = createMemo(() => placeSponsored(props.cards, props.sponsored ?? [], props.sponsoredBetween ?? 0))
+    const entryKey = (e: CardData | SponsoredItem) => (isSponsored(e) ? `ad:${e.id}` : `c:${e.key}`)
+    const entryKeys = createMemo(() => entries().map(entryKey), [] as string[], { equals: sameKeys })
+    const entryByKey = createMemo(() => new Map(entries().map((e) => [entryKey(e), e])))
+    // The Details layout (Sort and filter > Layout, kept on this device): one row per video, a few across on a wide screen.
+    const rows = () => settings().videoLayout === 'details'
     return (
-        <VirtualGrid items={entries()} layout={cardLayout} rowClass="cards" label={props.label} onEnd={props.onEnd} wide={isSponsored}>
-            {(e) => (isSponsored(e) ? <SponsoredCard item={e} />  : <Card card={e} progress={progress(e.item)} />)}
+        <VirtualGrid items={entryKeys()} layout={rows() ? rowLayout : cardLayout} rowClass={rows() ? 'drows' : 'cards'} label={props.label} onEnd={props.onEnd} wide={(k) => k.startsWith('ad:')}>
+            {(key) => {
+                let kept: CardData | SponsoredItem
+                const entry = () => (kept = entryByKey().get(key) ?? kept)
+                if (key.startsWith('ad:')) return <SponsoredCard item={entry() as SponsoredItem} />
+                return (
+                    <Show when={rows()} fallback={<Card card={entry() as CardData} progress={progress((entry() as CardData).item)} />}>
+                        <DetailCard card={entry() as CardData} progress={progress((entry() as CardData).item)} />
+                    </Show>
+                )
+            }}
         </VirtualGrid>
-    )
-}
-
-/** "3 videos hidden by the size limits. Change the minimum and maximum size in Settings." */
-export function HiddenBySize(props: { count: number }) {
-    return (
-        <Show when={props.count}>
-            <p class="notice muted small">
-                {t('browse.hidden_by_size', { count: props.count })}{' '}
-                <A class="inline-link" href="/settings/library#size">{t('browse.size_limits_in_settings')}</A>
-            </p>
-        </Show>
     )
 }

@@ -3,6 +3,7 @@ package com.tmplayer.desktop.os
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -10,10 +11,33 @@ import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
+private const val SHORT_TMP = 40
+
 class InstanceLockTest {
 
+    /**
+     * A socket's path has a 108 byte limit, so the folders here are made under a short temp
+     * directory even when the build points java.io.tmpdir somewhere deep (a worktree's build
+     * folder): the fallback the lock takes for a deep folder is java.io.tmpdir itself.
+     */
+    private val shortTmp: File = File(System.getProperty("java.io.tmpdir")).takeIf { it.absolutePath.length <= SHORT_TMP }
+        ?: File("/tmp").takeIf { it.isDirectory && it.canWrite() }
+        ?: File(System.getProperty("java.io.tmpdir"))
+
+    private val tmpdirBefore: String? = System.getProperty("java.io.tmpdir")
+
     @get:Rule
-    val tmp = TemporaryFolder()
+    val tmp = TemporaryFolder(shortTmp)
+
+    @org.junit.Before
+    fun shortTempDirectory() {
+        System.setProperty("java.io.tmpdir", shortTmp.absolutePath)
+    }
+
+    @org.junit.After
+    fun restoreTempDirectory() {
+        if (tmpdirBefore != null) System.setProperty("java.io.tmpdir", tmpdirBefore)
+    }
 
     @Test
     fun `a second launch forwards its arguments to the first and is told to exit`() {
@@ -101,7 +125,11 @@ class InstanceLockTest {
             val pid = File(tmp.root, "instance.pid")
             val deadline = System.currentTimeMillis() + 20_000
             while (!pid.isFile && System.currentTimeMillis() < deadline) Thread.sleep(100)
-            assertTrue("child never took the lock: " + child.inputStream.bufferedReader().readText().take(500), pid.isFile)
+            // The message is built only on failure: reading the child's output waits for it to end, and it sleeps for a minute.
+            if (!pid.isFile) {
+                child.destroyForcibly().waitFor()
+                fail("child never took the lock: " + child.inputStream.bufferedReader().readText().take(500))
+            }
 
             val later = InstanceLock(tmp.root, stuckAfterMs = 0)
             try {

@@ -6,8 +6,12 @@ import com.tmplayer.i18n.L
  * How big subtitles are drawn, with the figure each player needs for it.
  *
  * [fraction] is the share of the picture's height Media3's `SubtitleView` gives a line; [mpvFontSize]
- * is mpv's `sub-font-size`, which is in pixels of a 720 line high frame. Medium is what both players
- * used before the setting existed, so nobody's subtitles change size on the upgrade.
+ * is the size in pixels of a 720 line high frame mpv draws a plain line at. Medium is what both
+ * players used before the setting existed, so nobody's subtitles change size on the upgrade.
+ *
+ * A styled track (ASS or SSA) brings its own size, which neither player's own text size reaches:
+ * [cueScale] and [mpvScale] are this size against Medium, which both players multiply the track's
+ * own size by, so the setting moves every text track (issues 32 and 36).
  */
 enum class SubtitleSize(private val labelText: () -> String, val fraction: Float, val mpvFontSize: Int) {
     Small({ L.subtitlesSizeSmall }, 0.052f, 38),
@@ -17,6 +21,27 @@ enum class SubtitleSize(private val labelText: () -> String, val fraction: Float
     ;
 
     val label: String get() = labelText()
+
+    /**
+     * The word on a segment of four in a narrow column (T5): "Extra large" wrapped to two lines and made
+     * its own box taller than the other three. The others are short enough as they are.
+     */
+    val shortLabel: String get() = if (this == ExtraLarge) L.subtitlesSizeExtraLargeShort else label
+
+    /** How much a cue that carries its own size is scaled on the phone and the television: 1 at Medium. */
+    val cueScale: Float get() = fraction / Medium.fraction
+
+    /**
+     * mpv's `sub-scale`, "0.826" for Small: this size over Medium's to three places. mpv applies it
+     * to plain lines (drawn at Medium's `sub-font-size`, so they land on [mpvFontSize]) and to an
+     * ASS track's own sizes alike.
+     */
+    val mpvScale: String
+        get() {
+            val medium = Medium.mpvFontSize
+            val thousandths = (mpvFontSize * 1000 + medium / 2) / medium
+            return "${thousandths / 1000}.${(thousandths % 1000).toString().padStart(3, '0')}"
+        }
 }
 
 /**
@@ -97,9 +122,16 @@ enum class SubtitleBox(val percent: Int) {
     val label: String get() = if (this == Off) L.commonOff else L.subtitlesBoxPercent(percent)
 
     /** Black at [percent], as an ARGB colour; transparent for [Off]. */
-    val argb: Int get() = ((percent * 255 + 50) / 100) shl 24
+    val argb: Int get() = blackAt(percent)
 
     companion object {
+        /** Black at [percent] (clamped to 0..100) as an ARGB colour. */
+        fun blackAt(percent: Int): Int = ((percent.coerceIn(0, 100) * 255 + 50) / 100) shl 24
+
+        /** The step nearest to [percent], so a figure from the slider still names a step for the preset rows. */
+        fun nearest(percent: Int): SubtitleBox = entries.minByOrNull { kotlin.math.abs(it.percent - percent) } ?: Off
+
+
         /**
          * What a stored "box on" from before the darkness steps meant. The phone drew the box
          * at 75 % and the desktop at 70 %; the nearest step is Dark.
@@ -111,8 +143,11 @@ enum class SubtitleBox(val percent: Int) {
 /**
  * The look of subtitles, shared by the phone, the television and the desktop.
  *
- * A file's own styled subtitles (ASS) keep their styling; this applies to plain text tracks, which
- * is what most videos carry.
+ * A file's own styled subtitles (ASS) keep their colours, fonts and placed signs; the size and the
+ * height of the bottom lines follow this look on them too ([SubtitleSize.cueScale],
+ * [SubtitleSize.mpvScale], [AssMargins]), since a track converted to ASS is what many videos carry
+ * and a setting that skipped it read as broken (issues 32 and 36). The rest applies to plain text
+ * tracks.
  */
 data class SubtitleStyle(
     val size: SubtitleSize = SubtitleSize.Medium,
@@ -123,25 +158,126 @@ data class SubtitleStyle(
     val edge: SubtitleEdge = SubtitleEdge.Outline,
     val face: SubtitleFace = SubtitleFace.Default,
     val bold: Boolean = false,
+    /**
+     * The size as a figure, 50 to 300 per cent of Medium (WP-29, a slider since T15), or 0 to use the preset
+     * [size]. A style stored before the fine steps has 0 here, so nothing changes size on the upgrade;
+     * [fineSizePercent] is the nearest step a preset stands for.
+     */
+    val sizePercent: Int = 0,
+    /** How far up the picture the bottom line sits, 0 to 50 per cent of its height, or -1 for the preset [position]. */
+    val positionPercent: Int = -1,
+    /** A colour of [CUSTOM_COLOURS] for the letters, or 0 for the preset [colour]. */
+    val customColour: Int = 0,
+    /**
+     * The box's opacity as a free figure, 0 to 100 per cent, or -1 to use the step [boxLevel] stands
+     * for. A style stored before the slider has -1, so every old step keeps its darkness; a figure that
+     * is exactly a step is kept as that step ([withBoxOpacity]), so one look has one form.
+     */
+    val boxPercent: Int = -1,
+    /** The outline's or shadow's opacity, 0 to 100 per cent, or -1 for full (what both drew before the slider). */
+    val edgePercent: Int = -1,
 ) {
+    /** The box's opacity now, 0 to 100. */
+    val boxOpacity: Int get() = if (boxPercent >= 0) boxPercent else boxLevel.percent
+
+    /** The box as an ARGB colour: black at [boxOpacity]. */
+    val boxArgb: Int get() = SubtitleBox.blackAt(boxOpacity)
+
+    /** The edge's opacity now, 0 to 100. */
+    val edgeOpacity: Int get() = if (edgePercent >= 0) edgePercent else EDGE_FULL
+
+    /** The outline's colour as an ARGB: black at [edgeOpacity]. */
+    val edgeArgb: Int get() = SubtitleBox.blackAt(edgeOpacity)
+
+    /** The box's opacity set to [percent]; a figure that is a step is stored as the step. */
+    fun withBoxOpacity(percent: Int): SubtitleStyle {
+        val p = percent.coerceIn(0, 100)
+        val step = SubtitleBox.nearest(p)
+        return if (step.percent == p) copy(boxLevel = step, boxPercent = -1) else copy(boxLevel = step, boxPercent = p)
+    }
+
+    /** The edge's opacity set to [percent]; full is the default form. */
+    fun withEdgeOpacity(percent: Int): SubtitleStyle {
+        val p = percent.coerceIn(0, 100)
+        return copy(edgePercent = if (p == EDGE_FULL) -1 else p)
+    }
+
+    /** The size as a free figure, 50 to 300; 100 is Medium, kept as the preset. */
+    fun withSizePercent(percent: Int): SubtitleStyle {
+        val p = percent.coerceIn(SIZE_MIN, SIZE_MAX_PERCENT)
+        return if (p == 100) copy(size = SubtitleSize.Medium, sizePercent = 0) else copy(sizePercent = p)
+    }
+
+    /** The height of the bottom line as a free figure, 0 (the very bottom) to [POSITION_MAX] (the middle). */
+    fun withPositionPercent(percent: Int): SubtitleStyle {
+        val p = percent.coerceIn(0, POSITION_MAX)
+        val preset = SubtitlePosition.entries.firstOrNull { kotlin.math.round(it.bottomFraction * 100f).toInt() == p }
+        return if (preset != null) copy(position = preset, positionPercent = -1) else copy(positionPercent = p)
+    }
+
+    /** The size against Medium: 1 at Medium, from the fine step when there is one. */
+    val sizeScale: Float get() = if (sizePercent > 0) sizePercent / 100f else size.cueScale
+
+    /** The share of the picture's height a line is given (Media3's `SubtitleView` text size). */
+    val fraction: Float get() = SubtitleSize.Medium.fraction * sizeScale
+
+    /** [SubtitleSize.cueScale] for the fine size too: what a styled track's own sizes are multiplied by. */
+    val cueScale: Float get() = sizeScale
+
+    /** mpv's `sub-scale`, to three places. */
+    val mpvScale: String
+        get() {
+            if (sizePercent <= 0) return size.mpvScale
+            val thousandths = sizePercent * 10
+            return "${thousandths / 1000}.${(thousandths % 1000).toString().padStart(3, '0')}"
+        }
+
+    /** The nearest fine step of the size now, so the stepper starts from what is on screen. */
+    val fineSizePercent: Int
+        get() = if (sizePercent > 0) sizePercent else (kotlin.math.round(size.cueScale * 10f).toInt() * 10).coerceIn(SIZE_MIN, SIZE_MAX_PERCENT)
+
+    /** `SubtitleView`'s bottom padding as a share of its height. */
+    val bottomFraction: Float get() = if (positionPercent >= 0) positionPercent / 100f else position.bottomFraction
+
+    /** mpv's `sub-pos`: 100 is the bottom. */
+    val mpvSubPos: Int get() = if (positionPercent >= 0) 100 - positionPercent else position.mpvSubPos
+
+    /** The height now as a whole per cent from the bottom, for the stepper. */
+    val positionNowPercent: Int
+        get() = if (positionPercent >= 0) positionPercent else kotlin.math.round(position.bottomFraction * 100f).toInt().coerceIn(0, POSITION_MAX)
+
+    /** The letters' colour as an opaque ARGB. */
+    val colourArgb: Int get() = if (customColour != 0) customColour else colour.argb
+
+    /** "#FFE14D" for [colourArgb]. */
+    val colourHex: String get() = "#" + (colourArgb and 0xFFFFFF).toString(16).uppercase().padStart(6, '0')
+
+    /** One fine step larger or smaller ([direction] 1 or -1), held between 50 and 300 per cent. */
+    fun stepSize(direction: Int): SubtitleStyle =
+        copy(sizePercent = (fineSizePercent + direction * SIZE_STEP).coerceIn(SIZE_MIN, SIZE_MAX_PERCENT))
+
+    /** The bottom line higher ([direction] 1) or lower (-1) by two per cent of the height, held between 0 and 50. */
+    fun stepPosition(direction: Int): SubtitleStyle =
+        copy(positionPercent = (positionNowPercent + direction * POSITION_STEP).coerceIn(0, POSITION_MAX))
+
     /** Whether there is a box at all. */
-    val box: Boolean get() = boxLevel != SubtitleBox.Off
+    val box: Boolean get() = boxOpacity > 0
 
     /** Nothing changed from the look subtitles have out of the box, so "Back to the default look" has nothing to do. */
     val isDefault: Boolean get() = this == SubtitleStyle()
 
     /** The next size up, wrapping back to the smallest: what a single remote button can drive. */
-    fun nextSize(): SubtitleStyle = copy(size = SubtitleSize.entries.cycle(size))
+    fun nextSize(): SubtitleStyle = copy(size = SubtitleSize.entries.cycle(size), sizePercent = 0)
 
-    fun nextPosition(): SubtitleStyle = copy(position = SubtitlePosition.entries.cycle(position))
+    fun nextPosition(): SubtitleStyle = copy(position = SubtitlePosition.entries.cycle(position), positionPercent = -1)
 
-    fun nextColour(): SubtitleStyle = copy(colour = SubtitleColour.entries.cycle(colour))
+    fun nextColour(): SubtitleStyle = copy(colour = SubtitleColour.entries.cycle(colour), customColour = 0)
 
     fun nextEdge(): SubtitleStyle = copy(edge = SubtitleEdge.entries.cycle(edge))
 
     fun nextFace(): SubtitleStyle = copy(face = SubtitleFace.entries.cycle(face))
 
-    fun nextBox(): SubtitleStyle = copy(boxLevel = SubtitleBox.entries.cycle(boxLevel))
+    fun nextBox(): SubtitleStyle = SubtitleBox.entries.cycle(SubtitleBox.nearest(boxOpacity)).let { copy(boxLevel = it, boxPercent = -1) }
 
     /** "Regular" or "Bold". */
     val weightLabel: String get() = if (bold) L.subtitlesWeightBold else L.subtitlesWeightRegular
@@ -151,12 +287,12 @@ data class SubtitleStyle(
      * with the box, the face and the weight named only when they are not the default.
      */
     fun summary(): String = listOfNotNull(
-        size.label,
-        colour.label,
-        if (box) L.subtitlesBoxSummary(boxLevel.percent) else edge.label,
+        if (sizePercent > 0) L.messages.formatter.scalePercent(sizePercent) else size.label,
+        if (customColour != 0) colourHex else colour.label,
+        if (box) L.subtitlesBoxSummary(boxOpacity) else edge.label,
         face.label.takeIf { face != SubtitleFace.Default },
         weightLabel.takeIf { bold },
-        position.label,
+        if (positionPercent >= 0) L.messages.formatter.scalePercent(positionPercent) else position.label,
     ).joinToString("  ·  ")
 
     /**
@@ -170,13 +306,16 @@ data class SubtitleStyle(
      * mpv's colours are #AARRGGBB.
      */
     fun mpvProperties(font: String): List<Pair<String, String>> = buildList {
-        add("sub-font-size" to this@SubtitleStyle.size.mpvFontSize.toString())
-        add("sub-pos" to position.mpvSubPos.toString())
-        add("sub-color" to colour.hex)
+        // The size is the scale, not the font size: `sub-font-size` never reaches an ASS track
+        // (mpv's `sub-ass-override` stays at `scale`), `sub-scale` reaches both.
+        add("sub-font-size" to SubtitleSize.Medium.mpvFontSize.toString())
+        add("sub-scale" to mpvScale)
+        add("sub-pos" to mpvSubPos.toString())
+        add("sub-color" to colourHex)
         add("sub-font" to font)
         add("sub-bold" to if (bold) "yes" else "no")
         if (box) {
-            add("sub-back-color" to mpvColour(boxLevel.argb))
+            add("sub-back-color" to mpvColour(boxArgb))
             add("sub-border-size" to "0")
             add("sub-shadow-offset" to "0")
             add("sub-border-style" to "background-box")
@@ -185,14 +324,15 @@ data class SubtitleStyle(
         add("sub-border-style" to "outline-and-shadow")
         when (edge) {
             SubtitleEdge.Outline -> {
-                add("sub-outline-color" to "#FF000000")
-                add("sub-border-size" to MPV_OUTLINE)
+                add("sub-outline-color" to mpvColour(edgeArgb))
+                // Nothing to see at 0 per cent: no border at all rather than a clear one.
+                add("sub-border-size" to if (edgeOpacity > 0) MPV_OUTLINE else "0")
                 add("sub-shadow-offset" to "0")
             }
             SubtitleEdge.Shadow -> {
                 add("sub-border-size" to "0")
-                add("sub-shadow-color" to MPV_SHADOW_COLOUR)
-                add("sub-shadow-offset" to MPV_SHADOW_OFFSET)
+                add("sub-shadow-color" to mpvColour(((MPV_SHADOW_ALPHA * edgeOpacity + 50) / 100) shl 24))
+                add("sub-shadow-offset" to if (edgeOpacity > 0) MPV_SHADOW_OFFSET else "0")
             }
             SubtitleEdge.None -> {
                 add("sub-border-size" to "0")
@@ -205,7 +345,11 @@ data class SubtitleStyle(
         /** What both players drew before the setting, in mpv's units of a 720 line frame. */
         const val MPV_OUTLINE = "2.5"
         const val MPV_SHADOW_OFFSET = "2"
-        const val MPV_SHADOW_COLOUR = "#C0000000"
+        /** The shadow's alpha at a full edge: 0xC0, mpv's "#C0000000", as before the slider. */
+        const val MPV_SHADOW_ALPHA = 192
+
+        /** The edge's opacity when nothing is stored. */
+        const val EDGE_FULL = 100
 
         /** "#B3000000" for black at 70 %. */
         fun mpvColour(argb: Int): String = "#" + (argb.toLong() and 0xFFFFFFFFL).toString(16).uppercase().padStart(8, '0')
@@ -226,6 +370,11 @@ data class SubtitleStyle(
             edge: String?,
             face: String?,
             bold: Boolean?,
+            sizePercent: Long? = null,
+            positionPercent: Long? = null,
+            customColour: Long? = null,
+            boxPercent: Long? = null,
+            edgePercent: Long? = null,
         ) = SubtitleStyle(
             size = SubtitleSize.entries.firstOrNull { it.name == size } ?: SubtitleSize.Medium,
             boxLevel = SubtitleBox.entries.firstOrNull { it.name == boxLevel }
@@ -235,7 +384,83 @@ data class SubtitleStyle(
             edge = SubtitleEdge.entries.firstOrNull { it.name == edge } ?: SubtitleEdge.Outline,
             face = SubtitleFace.entries.firstOrNull { it.name == face } ?: SubtitleFace.Default,
             bold = bold ?: false,
+            sizePercent = sanitiseSizePercent(sizePercent),
+            positionPercent = sanitisePositionPercent(positionPercent),
+            customColour = sanitiseCustomColour(customColour),
+            boxPercent = sanitiseOpacity(boxPercent),
+            edgePercent = sanitiseOpacity(edgePercent),
         )
+
+        /** The size, 50 to 300 per cent of Medium: a slider's figure, a stepper's tens (an older store only had tens up to 250). */
+        const val SIZE_MIN = 50
+        const val SIZE_MAX_PERCENT = 300
+        const val SIZE_STEP = 10
+
+        /** The bottom line's height, 0 (the very bottom) to 50 per cent (the middle); a stepper moves it by two. */
+        const val POSITION_MAX = 50
+        const val POSITION_STEP = 2
+
+        /**
+         * The colours the fine pickers offer (the same 16 hues the television's sub-page draws), each
+         * opaque. Index 0 is white, the default.
+         */
+        val CUSTOM_COLOURS: List<Int> = listOf(
+            0xFFFFFFFFL, 0xFFFFE14DL, 0xFFFFB347L, 0xFFFF6B6BL, 0xFFFF9AE0L, 0xFFD08CFFL, 0xFF8C9EFFL, 0xFF5CB8FFL,
+            0xFF5CE6FFL, 0xFF5CF0C8L, 0xFF7CF08AL, 0xFFB8F05CL, 0xFFE6E6E6L, 0xFFBFBFBFL, 0xFFA3C2A0L, 0xFFE8D2A6L,
+        ).map { it.toInt() }
+
+        /** A stored size off the steps (or garbage) is no fine size: the preset stays. */
+        fun sanitiseSizePercent(value: Long?): Int =
+            value?.takeIf { it in SIZE_MIN..SIZE_MAX_PERCENT }?.toInt() ?: 0
+
+        fun sanitisePositionPercent(value: Long?): Int =
+            value?.takeIf { it in 0..POSITION_MAX }?.toInt() ?: -1
+
+        /** A stored opacity outside 0 to 100 (or none) is no figure: -1 keeps the step or the full edge. */
+        fun sanitiseOpacity(value: Long?): Int = value?.takeIf { it in 0..100 }?.toInt() ?: -1
+
+        /** Only a colour of [CUSTOM_COLOURS], stored as its unsigned value, counts; anything else is the preset. */
+        fun sanitiseCustomColour(value: Long?): Int {
+            if (value == null || value < 0L || value > 0xFFFFFFFFL) return 0
+            val argb = value.toInt()
+            return if (argb in CUSTOM_COLOURS) argb else 0
+        }
+
+        /** [argb] as the unsigned value the store keeps. */
+        fun storedColour(argb: Int): Long = argb.toLong() and 0xFFFFFFFFL
+
+        /** The longest stored per-video look read back (WP-29): a longer value is garbage. */
+        const val ENCODED_MAX = 300
+
+        /**
+         * One video's own look as one short line ("This video only", WP-29), kept beside its offsets.
+         * Names and numbers only; [decode] reads it back through the same checks as the stored look.
+         */
+        fun encode(style: SubtitleStyle): String = listOf(
+            "size=${style.size.name}", "box=${style.boxLevel.name}", "pos=${style.position.name}",
+            "col=${style.colour.name}", "edge=${style.edge.name}", "face=${style.face.name}",
+            "bold=${if (style.bold) 1 else 0}", "sp=${style.sizePercent}", "pp=${style.positionPercent}",
+            "cc=${storedColour(style.customColour)}", "bp=${style.boxPercent}", "ep=${style.edgePercent}",
+        ).joinToString(";")
+
+        /** Null for nothing stored, or anything cut short, wrong typed, too long or not a look at all. */
+        fun decode(text: String?): SubtitleStyle? {
+            if (text.isNullOrBlank() || text.length > ENCODED_MAX) return null
+            val parts = HashMap<String, String>()
+            for (piece in text.split(';')) {
+                val at = piece.indexOf('=')
+                if (at <= 0) continue
+                parts[piece.substring(0, at)] = piece.substring(at + 1)
+            }
+            if (parts.isEmpty()) return null
+            return from(
+                size = parts["size"], box = null, boxLevel = parts["box"], position = parts["pos"],
+                colour = parts["col"], edge = parts["edge"], face = parts["face"], bold = parts["bold"] == "1",
+                sizePercent = parts["sp"]?.toLongOrNull(), positionPercent = parts["pp"]?.toLongOrNull(),
+                customColour = parts["cc"]?.toLongOrNull(),
+                boxPercent = parts["bp"]?.toLongOrNull(), edgePercent = parts["ep"]?.toLongOrNull(),
+            )
+        }
 
         private fun <T> List<T>.cycle(current: T): T = this[(indexOf(current) + 1) % size]
     }
@@ -262,19 +487,43 @@ data class SyncDelays(val subtitleMs: Long = 0, val audioMs: Long = 0) {
          * As far as either can go. A subtitle file for another cut of the film can be minutes out,
          * but that is a different file, not something to fix a tenth of a second at a time.
          */
-        const val MAX_MS = 10_000L
+        const val MAX_MS = 60_000L
+
+        /**
+         * How far ahead of the picture a subtitle track inside the video file may be shown (PB2-11):
+         * an earlier line needs the file read that far ahead, and a TV stick's buffer holds 15 to 30
+         * seconds, so further than this the lines go missing. A subtitle file loaded beside the video
+         * is read whole and keeps the full [MAX_MS].
+         */
+        const val EMBEDDED_LEAD_MS = 10_000L
+
+        /** The subtitle delay put in force for a track inside the file (not [sideLoaded]): no earlier than [EMBEDDED_LEAD_MS]. */
+        fun subtitleApplied(ms: Long, sideLoaded: Boolean): Long = if (sideLoaded) ms else ms.coerceAtLeast(-EMBEDDED_LEAD_MS)
+
+        /** The sound stays at ten seconds: its delay is a buffer of audio held in memory, which a minute would make large. */
+        const val AUDIO_MAX_MS = 10_000L
+
+        /** A long press on Earlier or Later (WP-29): a whole second at a time, so a minute is not six hundred presses. */
+        const val LONG_STEP_MS = 1_000L
 
         fun decode(encoded: String?): SyncDelays {
             val parts = encoded?.split(',') ?: return SyncDelays()
             if (parts.size != 2) return SyncDelays()
             return SyncDelays(
                 subtitleMs = clamp(parts[0].toLongOrNull() ?: 0L),
-                audioMs = clamp(parts[1].toLongOrNull() ?: 0L),
+                audioMs = clamp(parts[1].toLongOrNull() ?: 0L).coerceIn(-AUDIO_MAX_MS, AUDIO_MAX_MS),
             )
         }
 
         /** [current] moved one step later ([direction] 1) or earlier (-1), within [MAX_MS]. */
         fun step(current: Long, direction: Int): Long = clamp(current + direction * STEP_MS)
+
+        /** The sound's own step: as [step], held to [AUDIO_MAX_MS]. [long] is a second, for the long press. */
+        fun stepAudio(current: Long, direction: Int, long: Boolean = false): Long =
+            (if (long) stepLong(current, direction) else step(current, direction)).coerceIn(-AUDIO_MAX_MS, AUDIO_MAX_MS)
+
+        /** [current] moved a second later ([direction] 1) or earlier (-1), within [MAX_MS]. */
+        fun stepLong(current: Long, direction: Int): Long = clamp(current + direction * LONG_STEP_MS)
 
         fun clamp(ms: Long): Long {
             // Snapped onto the step, so a stored figure never shows as "+0.25 s".

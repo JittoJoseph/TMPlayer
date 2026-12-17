@@ -16,6 +16,7 @@ import dev.g000sha256.tdl.dto.SearchMessagesChatTypeFilterGroup
 import dev.g000sha256.tdl.dto.SearchMessagesChatTypeFilterPrivate
 import dev.g000sha256.tdl.dto.SearchMessagesFilterAnimation
 import dev.g000sha256.tdl.dto.SearchMessagesFilterDocument
+import dev.g000sha256.tdl.dto.SearchMessagesFilterPhoto
 import dev.g000sha256.tdl.dto.SearchMessagesFilterVideo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -88,6 +89,7 @@ class ChatRepository(private val td: TdlClient) {
         val position = chat.positions.firstOrNull {
             it.list is ChatListMain || it.list is ChatListArchive
         }
+        if (!saved) com.tmplayer.online.ChatLanguageHints.note(chat.id, chat.title)
         return ChatSummary(
             id = chat.id,
             title = if (saved) L.chatsSavedMessages else chat.title.ifBlank { L.chatsUntitled(chat.id.toString()) },
@@ -115,20 +117,19 @@ class ChatRepository(private val td: TdlClient) {
      * `getChat` fan-out that makes [cachedChats] the expensive half of a sync.
      */
     suspend fun chatOrder(limit: Int = CHAT_LIMIT): List<Long> = withContext(Dispatchers.IO) {
-        val main = td.getChats(ChatListMain(), limit).valueOrNull?.chatIds?.toList() ?: return@withContext emptyList()
-        // The archive belongs in the answer even though nothing reorders within it. The caller
-        // matches this against every row it holds and gives up if any of them is missing, so a
-        // main-list-only answer would silently stop the whole screen from ever reordering.
-        val archived = td.getChats(ChatListArchive(), ARCHIVE_LIMIT).valueOrNull?.chatIds?.toList()
-            .orEmpty()
-        (main + archived).distinct()
+        chatOrder(
+            main = { td.getChats(ChatListMain(), limit).valueOrNull?.chatIds?.toList() },
+            archived = { td.getChats(ChatListArchive(), ARCHIVE_LIMIT).valueOrNull?.chatIds?.toList() },
+        )
     }
 
     /**
      * Next page of playable media in [chatId], newest first.
      *
      * The three searches run concurrently and are merged by message id, which is monotonic
-     * per chat, so a straight descending sort restores true chronological order.
+     * per chat, so a straight descending sort restores true chronological order. A page lists
+     * only what every search still open has been read back past ([PageHorizon]), so the next
+     * page never holds a video newer than the last of this one.
      */
     suspend fun mediaPage(
         chatId: Long,
@@ -147,49 +148,172 @@ class ChatRepository(private val td: TdlClient) {
         coroutineScope {
             // TDLib answers getChat from memory for any chat it has listed, so this is no round trip.
             val chatProtected = td.getChat(chatId).valueOrNull?.hasProtectedContent ?: false
+            // Only the searches furthest toward the newest posts are asked, and a page lists only
+            // what every open search has been read back past ([PageHorizon]): a page of documents
+            // reaches far further back than one of videos, and appending each as it came put old
+            // documents above newer videos (issue 44).
+            val lanes = listOf(
+                PageHorizon.Lane(cursors.video, cursors.videoDone),
+                PageHorizon.Lane(cursors.document, cursors.documentDone),
+                PageHorizon.Lane(cursors.animation, cursors.animationDone),
+            )
+            val ask = PageHorizon.toAsk(lanes)
             val videos = async {
-                if (cursors.videoDone) null
+                if (!ask[0]) null
                 else attempt { search(chatId, cursors.video, SearchMessagesFilterVideo(), query, chatProtected, pageSize, topicId) }
             }
             val documents = async {
-                if (cursors.documentDone) null
+                if (!ask[1]) null
                 else attempt { search(chatId, cursors.document, SearchMessagesFilterDocument(), query, chatProtected, pageSize, topicId) }
             }
             val animations = async {
-                if (cursors.animationDone) null
+                if (!ask[2]) null
                 else attempt { search(chatId, cursors.animation, SearchMessagesFilterAnimation(), query, chatProtected, pageSize, topicId) }
             }
 
+            // A photo whose caption names the title leads to its album's videos ([AlbumPosts]); only
+            // beside a query, and never failing the page: a photo search that fails is asked again.
+            val photos = async {
+                if (query.isBlank() || cursors.photoDone) null
+                else attempt { search(chatId, cursors.photo, SearchMessagesFilterPhoto(), query, chatProtected, pageSize, topicId) }
+            }
             val attempts = listOf(videos.await(), documents.await(), animations.await())
             // One of the three failing is not the page failing: whatever the others found is still
             // shown, and the failed one keeps its cursor to be asked again on the next page. Only
             // when every search asked for failed is it the chat that failed, and that is thrown.
             val asked = attempts.filterNotNull()
             if (asked.isNotEmpty() && asked.all { it.isFailure }) throw asked.first().exceptionOrNull()!!
-            val (videoResult, documentResult, animationResult) = attempts.map { it?.getOrNull() }
+            val results = attempts.map { it?.getOrNull() }
+            val documentResult = results[1]
 
-            val items = buildList {
-                videoResult?.let { addAll(it.items) }
-                documentResult?.let { addAll(it.items) }
-                animationResult?.let { addAll(it.items) }
-            }.distinctBy { it.messageId }.sortedByDescending { it.messageId }
+            val photoResult = photos.await()?.getOrNull()
+            val settled = PageHorizon.settle(
+                lanes,
+                ask,
+                results.map { result -> result?.let { PageHorizon.Read(it.items, it.next, it.done) } },
+            )
+            val found = settled.items
+            // One read of an album's neighbourhood, a few a page, never per item: a search reads its
+            // hits' albums, a listing only those of videos that would show as nothing (Q6: a
+            // captionless video posted under a captioned poster listed as "Video", with no picture).
+            val items = (
+                if (query.isBlank()) AlbumPosts.complete(found, albumReader, albumMemo, FileIdScope.token)
+                else AlbumPosts.enrich(found, photoResult?.photos.orEmpty(), albumReader)
+                )
+                .distinctBy { it.messageId }.sortedByDescending { it.messageId }
                 // An album's videos without a caption of their own read as the album's.
                 .let(MediaMapper::shareAlbumCaptions)
 
             val next = cursors.copy(
-                video = videoResult?.next ?: cursors.video,
-                document = documentResult?.next ?: cursors.document,
-                animation = animationResult?.next ?: cursors.animation,
-                videoDone = cursors.videoDone || videoResult?.done ?: (attempts[0] == null),
-                documentDone = cursors.documentDone || documentResult?.done ?: (attempts[1] == null),
-                animationDone = cursors.animationDone || animationResult?.done ?: (attempts[2] == null),
+                video = settled.lanes[0].next,
+                document = settled.lanes[1].next,
+                animation = settled.lanes[2].next,
+                videoDone = settled.lanes[0].done,
+                documentDone = settled.lanes[1].done,
+                animationDone = settled.lanes[2].done,
+                photo = photoResult?.next ?: cursors.photo,
+                photoDone = cursors.photoDone || photoResult?.done ?: false,
             )
-            val hidden = listOfNotNull(videoResult, documentResult, animationResult).sumOf { it.selfDestructing }
+            val hidden = results.withIndex().sumOf { (i, result) -> if (result == null || settled.again[i]) 0 else result.selfDestructing }
             // "More like this" offers only titles the viewer has; this is how it knows them.
             com.tmplayer.online.KnownMedia.note(items)
             MediaPage(items, next, next.allDone, hidden, documentResult?.archives.orEmpty())
         }
         }
+
+    /** Where a post link leads, through Telegram's read-only link lookup ([TelegramLinkActions.openPost]): nothing is joined or written. */
+    suspend fun openPost(link: TgLink.Post): PostOpen = TelegramLinkActions(td).openPost(link)
+
+    /**
+     * One page of [chatId]'s history, read back from [fromMessageId] (0 for the newest), for a
+     * search Telegram's word search could not answer ([ChatSearchRun]): the videos among the
+     * messages, how many messages were read, and where the next page starts (0 at the chat's
+     * start). [onlyLocal] reads only what TDLib keeps on this device, for a search offline.
+     */
+    suspend fun historyPage(chatId: Long, fromMessageId: Long, limit: Int, onlyLocal: Boolean): ChatHistoryPage =
+        withContext(Dispatchers.IO) {
+            val chatProtected = td.getChat(chatId).valueOrNull?.hasProtectedContent ?: false
+            val found = td.getChatHistory(chatId, fromMessageId, 0, limit.coerceIn(1, 100), onlyLocal).value()
+            // TDLib leaves a hole for a message it could not read: skipped, and counted as read.
+            val read = found.messages.size
+            val messages = found.messages.filterNotNull()
+            // The window's own photos are folded by screen; an album read by a listing before is folded too, with no read.
+            val items = AlbumPosts.complete(MediaMapper.screen(messages, chatProtected, ChatSensitivity.of(td, chatId)).items, albumReader, albumMemo, FileIdScope.token, maxReads = 0)
+                .let(MediaMapper::shareAlbumCaptions)
+            ChatHistoryPage(items, read, messages.minOfOrNull { it.id } ?: 0L, messages.mapNotNull(MediaMapper::albumPhotoOf))
+        }
+
+    /**
+     * A page of [chatId]'s videos around [anchorMessageId], for the player's next video in the
+     * chat's order ([ChatOrder.lookUp]): the older ones (the page a grid scrolls on to), or with
+     * [newer] the ones posted after it. The three searches of [mediaPage] (videos, silent clips and
+     * documents that look like videos) with the same screening, so the chat's grid and the player
+     * agree on what a video is. Throws when TDLib fails: the caller keeps what it had.
+     * [ChatOrder.Window.next] is where the page after this one starts, 0 at the chat's end on that
+     * side: nothing is passed over between two pages, and a search that ran out is left out of it.
+     */
+    suspend fun videoWindow(
+        chatId: Long,
+        anchorMessageId: Long,
+        newer: Boolean,
+        topicId: Int = 0,
+        pageSize: Int = PAGE_SIZE,
+    ): ChatOrder.Window = withContext(Dispatchers.IO) {
+        coroutineScope {
+            val chatProtected = td.getChat(chatId).valueOrNull?.hasProtectedContent ?: false
+            // A negative offset asks for the posts above the anchor as well: the page is the anchor
+            // and the pageSize - 1 posts after it.
+            val offset = if (newer) -(pageSize - 1) else 0
+            val filters = listOf<dev.g000sha256.tdl.dto.SearchMessagesFilter>(
+                SearchMessagesFilterVideo(), SearchMessagesFilterDocument(), SearchMessagesFilterAnimation(),
+            )
+            val answers = filters.map { filter ->
+                async {
+                    td.searchChatMessages(
+                        chatId = chatId,
+                        topicId = if (topicId != 0) MessageTopicForum(topicId) else null,
+                        query = "",
+                        senderId = null,
+                        fromMessageId = anchorMessageId,
+                        offset = offset,
+                        limit = pageSize,
+                        filter = filter,
+                    ).value().messages.toList()
+                }
+            }.awaitAll()
+            // Named as the grid names them where a listing read their album before; no read of its own.
+            val items = AlbumPosts.complete(MediaMapper.screen(answers.flatten(), chatProtected, ChatSensitivity.of(td, chatId)).items, albumReader, albumMemo, FileIdScope.token, maxReads = 0)
+            // Each search that still has posts on this side ends where it stopped; the page after
+            // starts where the first of them did, so none is passed over.
+            val edges = answers.mapNotNull { messages ->
+                if (messages.isEmpty()) return@mapNotNull null
+                if (newer) {
+                    if (messages.count { it.id > anchorMessageId } < pageSize - 1) null else messages.maxOf { it.id }
+                } else {
+                    if (messages.size < pageSize) null else messages.minOf { it.id }
+                }
+            }
+            ChatOrder.Window(items, (if (newer) edges.minOrNull() else edges.maxOrNull()) ?: 0L)
+        }
+    }
+
+    /**
+     * The album [anchorMessageId] is in, read from the messages around it: one `getChatHistory`
+     * window of [AlbumPosts.WINDOW] (a whole album ten long, wherever the hit falls in it), the
+     * videos among them with the album's photo folded in. Throws when TDLib fails, so the caller
+     * waits out a FLOOD_WAIT or leaves the album as the hit showed it.
+     */
+    private val albumReader = AlbumReader { chatId, anchorMessageId ->
+        withContext(Dispatchers.IO) {
+            val chatProtected = td.getChat(chatId).valueOrNull?.hasProtectedContent ?: false
+            val found = td.getChatHistory(chatId, anchorMessageId, -AlbumPosts.MAX_MEMBERS, AlbumPosts.WINDOW, false).value()
+            val messages = found.messages.filterNotNull()
+            val photos = AlbumPosts.pick(messages.mapNotNull(MediaMapper::albumPhotoOf))
+            // The anchor's own album: the window may hold the photos of the albums around it too.
+            val album = messages.firstOrNull { it.id == anchorMessageId }?.mediaAlbumId ?: 0L
+            AlbumWindow(MediaMapper.screen(messages, chatProtected, ChatSensitivity.of(td, chatId)).items, photos[album], photos)
+        }
+    }
 
     /**
      * The topics of [chatId] when it is a group with Telegram's topics turned on, in Telegram's own
@@ -257,6 +381,99 @@ class ChatRepository(private val td: TdlClient) {
         }
     }
 
+    /**
+     * What [chatId] (or one of its topics) holds besides videos, for the line under "No playable
+     * videos". Three counts at once, each TDLib's own figure first and the server only for what
+     * it cannot say (-1), each given [HOLDS_TIMEOUT_MS]; a kind that does not answer is left out.
+     * Asked once per chat and topic for [COUNT_TTL_MS], and only when an empty page is drawn.
+     */
+    suspend fun holds(chatId: Long, topicId: Int = 0): ChatHolds {
+        val key = "$chatId:$topicId"
+        heldCounts[key]?.takeIf { now() - it.first < COUNT_TTL_MS }?.let { return it.second }
+        val found = withContext(Dispatchers.IO) {
+            val topic = if (topicId != 0) MessageTopicForum(topicId) else null
+            suspend fun count(filter: dev.g000sha256.tdl.dto.SearchMessagesFilter): Int? =
+                kotlinx.coroutines.withTimeoutOrNull(HOLDS_TIMEOUT_MS) {
+                    ChatHolds.known(td.getChatMessageCount(chatId, topic, filter, true).valueOrNull?.count)
+                        ?: ChatHolds.known(td.getChatMessageCount(chatId, topic, filter, false).valueOrNull?.count)
+                }
+            coroutineScope {
+                val photos = async { count(dev.g000sha256.tdl.dto.SearchMessagesFilterPhoto()) }
+                val audio = async { count(dev.g000sha256.tdl.dto.SearchMessagesFilterAudio()) }
+                val files = async { count(SearchMessagesFilterDocument()) }
+                ChatHolds(photos.await(), audio.await(), files.await())
+            }
+        }
+        // Only a whole answer is kept, so a timeout is asked again next time; bounded, for a long session.
+        if (found.photos != null && found.audio != null && found.files != null) {
+            if (heldCounts.size >= HOLDS_KEPT) heldCounts.clear()
+            heldCounts[key] = now() to found
+        }
+        return found
+    }
+
+    /**
+     * Whether [chatId] is a group with Telegram's topics turned on, read from TDLib's memory alone
+     * (no server call), or null when TDLib does not hold the chat. Kept for the process: a group
+     * rarely turns topics on or off, and the search by topic name asks it of many chats (U14).
+     */
+    suspend fun isForum(chatId: Long): Boolean? = withContext(Dispatchers.IO) {
+        forumChats[chatId]?.let { return@withContext it }
+        val chat = td.getChat(chatId).valueOrNull ?: return@withContext null
+        val type = chat.type as? ChatTypeSupergroup
+        val answer = if (type == null || type.isChannel) {
+            false
+        } else {
+            td.getSupergroup(type.supergroupId).valueOrNull?.isForum ?: return@withContext null
+        }
+        forumChats[chatId] = answer
+        answer
+    }
+
+    /**
+     * The topics of forum [chatId] whose names answer [query], Telegram's matches, at most
+     * [limit]: one server call, the search by topic name (U14). Whether each holds videos comes
+     * from what [forumTopics] counted earlier or TDLib's local count, never a server count, so a
+     * search costs one call per group; a topic nothing is known of counts as holding videos.
+     *
+     * A FLOOD_WAIT is waited out here, by the call that got it, once and for at most
+     * [TOPIC_FLOOD_WAIT_S]; past that, or on any other refusal, it throws [TdlError].
+     */
+    suspend fun searchForumTopics(chatId: Long, query: String, limit: Int = TopicSearch.TOPICS_PER_CHAT): List<ForumTopicSummary> = withContext(Dispatchers.IO) {
+        var waited = false
+        var found: List<ForumTopicSummary>? = null
+        while (found == null) {
+            when (val answer = td.getForumTopics(chatId, query, 0, 0L, 0, limit)) {
+                is TdlResult.Success -> found = answer.result.topics.distinctBy { it.info.forumTopicId }.map { topic ->
+                    val id = topic.info.forumTopicId
+                    val known = countedTopics["$chatId:$id"]?.second
+                    val hasVideos = known ?: run {
+                        suspend fun local(filter: dev.g000sha256.tdl.dto.SearchMessagesFilter): Int? =
+                            td.getChatMessageCount(chatId, MessageTopicForum(id), filter, true).valueOrNull?.count?.takeIf { it >= 0 }
+                        val videos = local(SearchMessagesFilterVideo())
+                        val files = if (videos == 0) local(SearchMessagesFilterDocument()) else null
+                        !(videos == 0 && files == 0)
+                    }
+                    ForumTopicSummary(
+                        id = id,
+                        name = topic.info.name.ifBlank { L.gridTopicUntitled },
+                        isPinned = topic.isPinned,
+                        isClosed = topic.info.isClosed,
+                        unreadCount = topic.unreadCount,
+                        hasVideos = hasVideos,
+                    )
+                }
+                is TdlResult.Failure -> {
+                    val wait = Failures.floodWaitSeconds(answer.message)
+                    if (wait == null || waited || wait > TOPIC_FLOOD_WAIT_S) throw TdlError(answer.code, answer.message)
+                    waited = true
+                    kotlinx.coroutines.delay(wait * 1000L + 250L)
+                }
+            }
+        }
+        found.orEmpty()
+    }
+
     /** The forum topic [messageId] was posted in, or 0, for a player handed only the two ids. */
     suspend fun topicOf(chatId: Long, messageId: Long): Int = withContext(Dispatchers.IO) {
         val message = td.getMessage(chatId, messageId).valueOrNull ?: return@withContext 0
@@ -272,16 +489,27 @@ class ChatRepository(private val td: TdlClient) {
      * 1 GB television. Videos sent as files come in through the document search and are screened
      * by name like everywhere else. Each chat's "restrict saving content" is read from TDLib's
      * memory, as [mediaPage] does for one chat.
+     *
+     * [settled] lists only what both searches were read back past ([RecentHorizon]): the order Home
+     * draws chosen chats from. Without it the row that picks Home's own chats keeps every message
+     * either search found, which is all it needs to see which chats are busy.
      */
-    suspend fun recentMedia(limit: Int = RECENT_LIMIT): List<MediaItem> = withContext(Dispatchers.IO) {
+    suspend fun recentMedia(limit: Int = RECENT_LIMIT, settled: Boolean = false): List<MediaItem> = withContext(Dispatchers.IO) {
         coroutineScope {
             val filters = listOf(SearchMessagesFilterVideo(), SearchMessagesFilterDocument())
-            val found = filters.map { filter ->
-                async {
-                    td.searchMessages(ChatListMain(), "", "", limit, filter, null, 0, 0)
-                        .valueOrNull?.messages?.toList().orEmpty()
-                }
-            }.flatMap { it.await() }
+            val answers = filters.map { filter ->
+                async { td.searchMessages(ChatListMain(), "", "", limit, filter, null, 0, 0).valueOrNull }
+            }.map { it.await() }
+            val lists = answers.map { it?.messages?.toList().orEmpty() }
+            // The two answers reach back unevenly (forty videos of a busy account are the last hour,
+            // forty documents last week): with [settled] only what both were read back past is listed
+            // ([RecentHorizon]), so a chat's old documents never stand above its newer videos.
+            val horizon = if (settled) {
+                RecentHorizon.horizon(answers.mapIndexed { i, answer -> RecentHorizon.Answer(lists[i].map { it.date }, answer?.nextOffset?.isNotEmpty() == true) })
+            } else {
+                null
+            }
+            val found = lists.flatten().filter { RecentHorizon.settled(it.date, horizon) }
             // The kids lock (CP57) and the added chats (HX27): Telegram searches the whole account,
             // so the chats the gate leaves out are dropped here, before any of them costs a
             // getChat. Beware that this is a post-filter over ONE global search: a viewer with few
@@ -290,7 +518,7 @@ class ChatRepository(private val td: TdlClient) {
             val allowed = ChatGate.awaitBrowsing()
             found.filter { KidsLock.allows(allowed, it.chatId) }.groupBy { it.chatId }.flatMap { (chatId, messages) ->
                 val chatProtected = td.getChat(chatId).valueOrNull?.hasProtectedContent ?: false
-                MediaMapper.screen(messages, chatProtected).items
+                MediaMapper.screen(messages, chatProtected, ChatSensitivity.of(td, chatId)).items
             }.distinctBy { it.id }
                 .sortedWith(compareByDescending<MediaItem> { it.date }.thenByDescending { it.messageId })
                 .also { com.tmplayer.online.KnownMedia.note(it) }
@@ -310,12 +538,16 @@ class ChatRepository(private val td: TdlClient) {
      * (from TDLib's memory, for a chat it has seen), so a result names and pictures its chat even
      * when that chat is not in the list loaded on screen. A failure is thrown, so the caller can
      * say the search failed, or wait out a flood wait, rather than say nothing matched.
+     *
+     * With [everyChat] the answer is not narrowed to the added chats (HX62's one-off "Search my
+     * other chats"); the kids lock still applies. Never called with it unless the viewer asked.
      */
     suspend fun searchAllChats(
         query: String,
         cursor: AllChatsCursor = AllChatsCursor(),
         limit: Int = AllChatsSearch.PAGE_SIZE,
         filters: SearchFilters = SearchFilters(),
+        everyChat: Boolean = false,
     ): AllChatsPage = withContext(Dispatchers.IO) {
         coroutineScope {
             val list = if (filters.includeArchived) null else ChatListMain()
@@ -329,32 +561,50 @@ class ChatRepository(private val td: TdlClient) {
                 if (done) null else async { td.searchMessages(list, query, offset, limit, filter, chatType, 0, 0).value() }
             val videos = ask(SearchMessagesFilterVideo(), cursor.videoOffset, cursor.videoDone)
             val documents = ask(SearchMessagesFilterDocument(), cursor.documentOffset, cursor.documentDone)
+            // A photo whose caption names the title leads to its album's videos ([AlbumPosts]). Beside a
+            // query only, and a failure of this one search is not the page failing.
+            val photos = if (query.isBlank() || cursor.photoDone) null else async {
+                try {
+                    td.searchMessages(list, query, cursor.photoOffset, limit, SearchMessagesFilterPhoto(), chatType, 0, 0).value()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    null
+                }
+            }
             val videoFound = videos?.await()
             val documentFound = documents?.await()
-            val allowed = ChatGate.awaitBrowsing()
+            val photoFound = photos?.await()
+            // The viewer's own chats only (HX62): the added chats met with the kids lock. Only the
+            // one-off "Search my other chats" ([everyChat]) reads the kids lock alone.
+            val allowed = if (everyChat) ChatGate.awaitReady() else ChatGate.awaitBrowsing()
             val messages = listOfNotNull(videoFound, documentFound).flatMap { it.messages.toList() }
                 .filter { KidsLock.allows(allowed, it.chatId) }
-            val myId = if (messages.isEmpty()) 0L else Td.myId()
+            val photoHits = photoFound?.messages?.toList().orEmpty()
+                .filter { KidsLock.allows(allowed, it.chatId) }.mapNotNull(MediaMapper::albumPhotoOf)
+            val myId = if (messages.isEmpty() && photoHits.isEmpty()) 0L else Td.myId()
+            val screened = messages.groupBy { it.chatId }.flatMap { (chatId, inChat) ->
+                MediaMapper.screen(inChat, td.getChat(chatId).valueOrNull?.hasProtectedContent ?: false, ChatSensitivity.of(td, chatId)).items
+            }
+            // One read of each hit's album, a few a page, never one per item.
+            val items = (if (query.isBlank()) screened else AlbumPosts.enrich(screened, photoHits, albumReader)).distinctBy { it.id }
             val briefs = ArrayList<ChatBrief>()
-            val items = messages.groupBy { it.chatId }.flatMap { (chatId, inChat) ->
-                val chat = td.getChat(chatId).valueOrNull
-                val screened = MediaMapper.screen(inChat, chat?.hasProtectedContent ?: false).items
-                if (chat != null && screened.isNotEmpty()) {
-                    val summary = summarise(chat, myId)
-                    briefs += ChatBrief(summary.id, summary.title, summary.kind, summary.photoFileId, summary.miniThumbnail)
-                }
-                screened
+            for (chatId in items.map { it.chatId }.distinct()) {
+                val chat = td.getChat(chatId).valueOrNull ?: continue
+                val summary = summarise(chat, myId)
+                briefs += ChatBrief(summary.id, summary.title, summary.kind, summary.photoFileId, summary.miniThumbnail)
             }
             fun finished(found: dev.g000sha256.tdl.dto.FoundMessages?, was: Boolean) =
                 was || found == null || found.messages.isEmpty() || found.nextOffset.isEmpty()
             AllChatsPage(
-                items = items.distinctBy { it.id }
-                    .sortedWith(compareByDescending<MediaItem> { it.date }.thenByDescending { it.messageId }),
+                items = items.sortedWith(compareByDescending<MediaItem> { it.date }.thenByDescending { it.messageId }),
                 cursor = AllChatsCursor(
                     videoOffset = videoFound?.nextOffset ?: cursor.videoOffset,
                     documentOffset = documentFound?.nextOffset ?: cursor.documentOffset,
                     videoDone = finished(videoFound, cursor.videoDone),
                     documentDone = finished(documentFound, cursor.documentDone),
+                    photoOffset = photoFound?.nextOffset ?: cursor.photoOffset,
+                    photoDone = finished(photoFound, cursor.photoDone),
                 ),
                 chats = briefs,
             )
@@ -371,8 +621,8 @@ class ChatRepository(private val td: TdlClient) {
      * searched on its own instead.
      *
      * The cost is kept to a page: [AllChatsSearch.CHATS_PER_PAGE] chats per page,
-     * [CHATS_AT_ONCE] of them in flight, two calls each (videos, and documents for the ones sent
-     * as files). Load more reaches the next chats rather than deeper into the ones already read,
+     * [CHATS_AT_ONCE] of them in flight, three calls each (videos, documents for the ones sent
+     * as files, and photos, whose captions lead to an album's videos; none for a blank query). Load more reaches the next chats rather than deeper into the ones already read,
      * so a chat with hundreds of matches offers its newest here and the rest in the chat itself.
      * [added] is in the order the viewer added the chats, which is the order they are searched.
      */
@@ -389,39 +639,63 @@ class ChatRepository(private val td: TdlClient) {
         val reached = (cursor.chatsSearched + window.size).coerceAtMost(order.size)
         val ran = cursor.copy(chatsSearched = reached, videoDone = reached >= order.size, documentDone = reached >= order.size)
         if (window.isEmpty()) return@withContext AllChatsPage(emptyList(), ran)
-        val myId = Td.myId()
-        val briefs = ArrayList<ChatBrief>()
-        val items = ArrayList<MediaItem>()
-        for (chunk in window.chunked(CHATS_AT_ONCE)) {
-            val pages = coroutineScope {
-                chunk.map { chatId ->
-                    async {
-                        // A chat that has gone, or that the type and archive filters leave out,
-                        // costs one getChat and nothing more.
-                        val chat = td.getChat(chatId).valueOrNull ?: return@async null
-                        val summary = summarise(chat, myId)
-                        if (!filters.includeArchived && summary.isArchived) return@async null
-                        if (!matchesType(filters.chatType, summary.kind)) return@async null
-                        val protected = chat.hasProtectedContent
-                        val found = coroutineScope {
-                            val videos = async { search(chatId, 0, SearchMessagesFilterVideo(), query, protected, limit) }
-                            val documents = async { search(chatId, 0, SearchMessagesFilterDocument(), query, protected, limit) }
-                            videos.await().items + documents.await().items
-                        }
-                        if (found.isEmpty()) null else Pair(summary, found)
-                    }
-                }.awaitAll()
-            }
-            for ((summary, found) in pages.filterNotNull()) {
-                briefs += ChatBrief(summary.id, summary.title, summary.kind, summary.photoFileId, summary.miniThumbnail)
-                items += found
-            }
+        // One chat that cannot be searched (refused, a flood wait too long to wait out) does not
+        // fail the page the others answered; only every chat failing does ([AddedChatsSearch.read]).
+        val reading = AddedChatsSearch.read(window, CHATS_AT_ONCE) { chatId ->
+            searchAddedChat(query, chatId, limit, filters, waitFloods = true)
         }
+        val items = reading.answers.flatMap { it.items }.distinctBy { it.id }
+        val inItems = items.mapTo(HashSet()) { it.chatId }
         AllChatsPage(
-            items = items.distinctBy { it.id }
-                .sortedWith(compareByDescending<MediaItem> { it.date }.thenByDescending { it.messageId }),
+            items = items.sortedWith(compareByDescending<MediaItem> { it.date }.thenByDescending { it.messageId }),
             cursor = ran,
-            chats = briefs,
+            chats = reading.answers.flatMap { it.chats }.filter { it.id in inItems },
+            failedChats = reading.failed,
+        )
+    }
+
+    /**
+     * One added chat's videos for [query] (HX27), the unit [searchAddedChats] reads and the search
+     * screen streams chat by chat ([AddedChatsSearch.stream]): its videos and documents, and the
+     * videos of albums whose photo caption names the title. Null when the chat has gone, the kids
+     * lock keeps it out, or the type and archive filters leave it out, which costs one `getChat`.
+     * Throws when both its video and document searches were refused. With [waitFloods] a short
+     * FLOOD_WAIT is sat out here; without it the wait is thrown for the caller's shared pause.
+     * The cursor of the page is unused (a chat is read once, its newest [limit] matches).
+     */
+    suspend fun searchAddedChat(
+        query: String,
+        chatId: Long,
+        limit: Int = AllChatsSearch.PAGE_SIZE,
+        filters: SearchFilters = SearchFilters(),
+        waitFloods: Boolean = false,
+    ): AllChatsPage? = withContext(Dispatchers.IO) {
+        if (!KidsLock.allows(ChatGate.allowed.value, chatId)) return@withContext null
+        val chat = td.getChat(chatId).valueOrNull ?: return@withContext null
+        val summary = summarise(chat, Td.myId())
+        if (!filters.includeArchived && summary.isArchived) return@withContext null
+        if (!matchesType(filters.chatType, summary.kind)) return@withContext null
+        val protected = chat.hasProtectedContent
+        suspend fun <T> maybeWaited(block: suspend () -> T): T = if (waitFloods) floodWaited(block) else block()
+        val (found, photoHits) = coroutineScope {
+            // A chat whose videos or documents search was refused still gives the other's answer.
+            val videos = async { attempt { maybeWaited { search(chatId, 0, SearchMessagesFilterVideo(), query, protected, limit) } } }
+            val documents = async { attempt { maybeWaited { search(chatId, 0, SearchMessagesFilterDocument(), query, protected, limit) } } }
+            // A photo whose caption names the title leads to its album's videos; a failed
+            // photo search leaves the others' answer standing.
+            val photos = async { if (query.isBlank()) null else attempt { search(chatId, 0, SearchMessagesFilterPhoto(), query, protected, limit) }.getOrNull() }
+            val v = videos.await()
+            val d = documents.await()
+            val p = photos.await()
+            if (v.isFailure && d.isFailure) throw v.exceptionOrNull()!!
+            (v.getOrNull()?.items.orEmpty() + d.getOrNull()?.items.orEmpty()) to p?.photos.orEmpty()
+        }
+        // One read of each hit's album, a few a chat, never one per item.
+        val items = (if (query.isBlank()) found else AlbumPosts.enrich(found, photoHits, albumReader)).distinctBy { it.id }
+        AllChatsPage(
+            items = items.sortedWith(compareByDescending<MediaItem> { it.date }.thenByDescending { it.messageId }),
+            cursor = AllChatsCursor(),
+            chats = if (items.isEmpty()) emptyList() else listOf(ChatBrief(summary.id, summary.title, summary.kind, summary.photoFileId, summary.miniThumbnail)),
         )
     }
 
@@ -459,7 +733,7 @@ class ChatRepository(private val td: TdlClient) {
                     MediaMapper.selfDestructs(message) ||
                     !message.restrictionInfo?.restrictionReason.isNullOrEmpty() ||
                     message.schedulingState != null || message.sendingState != null
-                MediaMapper.fromMessage(message, chatProtected)?.let { MessageLookup.Found(it) }
+                MediaMapper.fromMessage(message, chatProtected, ChatSensitivity.of(td, chatId))?.let { MessageLookup.Found(it) }
                     ?: if (heldBack) MessageLookup.Unreachable else MessageLookup.Gone(GoneReason.NotVideo)
             }
         }
@@ -471,6 +745,9 @@ class ChatRepository(private val td: TdlClient) {
      * The chat a public @username names, as the chat list would show it, or null when no such
      * username exists, it is not a chat (a sticker set, say), or the kids lock keeps it out. It is
      * looked up on Telegram's servers, so it finds a channel or a person that is not in the list.
+     *
+     * For a t.me link the viewer opened or pasted ([LinkFlow], HX30), never for Search: HX62 keeps
+     * search inside the viewer's own chats, so nothing typed in it is looked up by username.
      */
     suspend fun findByUsername(text: String): ChatSummary? = withContext(Dispatchers.IO) {
         val name = Usernames.clean(text) ?: return@withContext null
@@ -554,6 +831,21 @@ class ChatRepository(private val td: TdlClient) {
         else -> ChatKind.Direct
     }
 
+    /**
+     * [block], and once more after Telegram's FLOOD_WAIT when it asked for [TOPIC_FLOOD_WAIT_S]
+     * seconds or fewer. A longer wait, a second one or any other refusal is thrown as it came.
+     */
+    private suspend fun <T> floodWaited(block: suspend () -> T): T {
+        try {
+            return block()
+        } catch (e: TdlError) {
+            val wait = Failures.floodWaitSeconds(e.message)
+            if (wait == null || wait > TOPIC_FLOOD_WAIT_S) throw e
+            kotlinx.coroutines.delay(wait * 1000L + 250L)
+            return block()
+        }
+    }
+
     private suspend fun <T> attempt(block: suspend () -> T): Result<T> =
         try {
             Result.success(block())
@@ -569,6 +861,8 @@ class ChatRepository(private val td: TdlClient) {
         val done: Boolean,
         val selfDestructing: Int,
         val archives: List<ArchiveFile> = emptyList(),
+        /** The photos of albums among the hits (a search with the photo filter), for [AlbumPosts.enrich]. */
+        val photos: List<AlbumPhoto> = emptyList(),
     )
 
     private suspend fun search(
@@ -593,7 +887,7 @@ class ChatRepository(private val td: TdlClient) {
             filter = filter,
         ).value()
 
-        val screened = MediaMapper.screen(found.messages.toList(), chatProtected)
+        val screened = MediaMapper.screen(found.messages.toList(), chatProtected, ChatSensitivity.of(td, chatId))
         // nextFromMessageId is 0 once the chat has no older matches left.
         val done = found.messages.isEmpty() || found.nextFromMessageId == 0L
         // A document search also meets the chat's archives, which are kept for the listing's foot.
@@ -604,13 +898,34 @@ class ChatRepository(private val td: TdlClient) {
         } else {
             emptyList()
         }
-        return SearchResult(screened.items, found.nextFromMessageId, done, screened.selfDestructing, archives)
+        val photos = if (filter is SearchMessagesFilterPhoto) found.messages.mapNotNull(MediaMapper::albumPhotoOf) else emptyList()
+        return SearchResult(screened.items, found.nextFromMessageId, done, screened.selfDestructing, archives, photos)
     }
 
     companion object {
         const val PAGE_SIZE = 40
 
-        /** Added chats searched side by side in [searchAddedChats]: two calls each, so six in flight. */
+        internal suspend fun chatOrder(
+            main: suspend () -> List<Long>?,
+            archived: suspend () -> List<Long>?,
+        ): List<Long> = coroutineScope {
+            val mainDeferred = async { main() }
+            val archivedDeferred = async { archived() }
+            val mainIds = mainDeferred.await()
+            if (mainIds == null) {
+                archivedDeferred.cancel()
+                return@coroutineScope emptyList()
+            }
+            // The archive belongs in the answer even though nothing reorders within it. The caller
+            // matches this against every row it holds and gives up if any of them is missing, so a
+            // main-list-only answer would silently stop the whole screen from ever reordering.
+            (mainIds + archivedDeferred.await().orEmpty()).distinct()
+        }
+
+        /** What listings learned of albums, shared by every repository (each screen makes its own) of the live client. */
+        private val albumMemo = AlbumMemo()
+
+        /** Added chats searched side by side in [searchAddedChats]: three calls each, so nine in flight. */
         const val CHATS_AT_ONCE = 3
 
         /** Per filter, for [recentMedia]: enough to fill a row of ten after screening and dedupe. */
@@ -649,6 +964,17 @@ class ChatRepository(private val td: TdlClient) {
          */
         private val countedTopics = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean>>()
         private const val COUNT_TTL_MS = 10 * 60 * 1000L
+
+        /** What [holds] learnt, by `chatId:topicId`, at most [HOLDS_KEPT] of them. */
+        private val heldCounts = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, ChatHolds>>()
+        private const val HOLDS_KEPT = 64
+        private const val HOLDS_TIMEOUT_MS = 6_000L
+
+        /** Whether each chat is a group with topics, by id, as [isForum] learnt it. For the process. */
+        private val forumChats = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+
+        /** The longest FLOOD_WAIT a topic search sits out before it says it failed. */
+        const val TOPIC_FLOOD_WAIT_S = 30
         private fun now() = System.currentTimeMillis()
     }
 }

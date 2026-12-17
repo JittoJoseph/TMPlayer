@@ -18,17 +18,19 @@ class MetaExtrasTest {
 
     private class FakeHttp : HttpTransport {
         val requests = mutableListOf<HttpRequest>()
-        val rules = mutableListOf<Pair<String, String>>()
+        val rules = mutableListOf<Triple<String, Map<String, String>, String>>()
 
-        fun on(part: String, body: () -> String) {
-            rules += part to body()
+        fun on(part: String, headers: Map<String, String> = emptyMap(), body: () -> String) {
+            rules += Triple(part, headers, body())
         }
+
+        fun count(part: String): Int = requests.count { part in it.url || it.body?.contains(part) == true }
 
         override suspend fun send(request: HttpRequest): HttpResponse {
             requests += request
-            val body = rules.firstOrNull { (part, _) -> part in request.url || request.body?.contains(part) == true }?.second
+            val rule = rules.firstOrNull { (part, _, _) -> part in request.url || request.body?.contains(part) == true }
                 ?: return HttpResponse(404, body = "{}".toByteArray())
-            return HttpResponse(200, body = body.toByteArray())
+            return HttpResponse(200, headers = rule.second, body = rule.third.toByteArray())
         }
     }
 
@@ -46,6 +48,8 @@ class MetaExtrasTest {
         sleep = { clock += it },
         language = { lang },
         region = { region },
+        // The APIs' own answers here; MetaProxyTest covers the cache in front of them.
+        metaProxy = "",
     )
 
     private val film = MetaInfo(MetaProvider.Tmdb, "10378", MetaKind.Film, "Big Buck Bunny", 2008)
@@ -56,10 +60,10 @@ class MetaExtrasTest {
         "credits":{"cast":[{"name":"Second","character":"B","profile_path":"/b.jpg","order":1},{"name":"First","character":"A","profile_path":"/a.jpg","order":0},{"name":"Nobody","character":"","profile_path":null,"order":2}],
           "crew":[{"name":"Sacha Goedegebure","job":"Director"},{"name":"Someone","job":"Writer"}]},
         "videos":{"results":[
-          {"site":"YouTube","key":"clip","type":"Clip","official":true,"iso_639_1":"en","published_at":"2020-01-01"},
-          {"site":"Vimeo","key":"vimeo","type":"Trailer","official":true,"iso_639_1":"en","published_at":"2020-01-01"},
-          {"site":"YouTube","key":"fan","type":"Trailer","official":false,"iso_639_1":"en","published_at":"2021-01-01"},
-          {"site":"YouTube","key":"official","type":"Trailer","official":true,"iso_639_1":"en","published_at":"2009-01-01"}]},
+          {"site":"YouTube","key":"clipClip001","type":"Clip","official":true,"iso_639_1":"en","published_at":"2020-01-01"},
+          {"site":"Vimeo","key":"vimeoVimeo1","type":"Trailer","official":true,"iso_639_1":"en","published_at":"2020-01-01"},
+          {"site":"YouTube","key":"fanFanFan01","type":"Trailer","official":false,"iso_639_1":"en","published_at":"2021-01-01"},
+          {"site":"YouTube","key":"officialOK1","type":"Trailer","official":true,"iso_639_1":"en","published_at":"2009-01-01"}]},
         "release_dates":{"results":[
           {"iso_3166_1":"US","release_dates":[{"certification":"PG","type":3}]},
           {"iso_3166_1":"GB","release_dates":[{"certification":"","type":1},{"certification":"12A","type":4},{"certification":"U","type":3}]}]},
@@ -75,7 +79,7 @@ class MetaExtrasTest {
           {"name":"Aaron Paul","total_episode_count":62,"profile_path":"/ap.jpg","roles":[{"character":"Jesse Pinkman","episode_count":62}]},
           {"name":"Bryan Cranston","total_episode_count":63,"profile_path":"/bc.jpg","roles":[{"character":"Cameo","episode_count":1},{"character":"Walter White","episode_count":62}]}]},
         "content_ratings":{"results":[{"iso_3166_1":"DE","rating":"16"},{"iso_3166_1":"US","rating":"TV-MA"}]},
-        "videos":{"results":[{"site":"YouTube","key":"bb","type":"Trailer","official":false,"iso_639_1":"en","published_at":"2024-09-17"}]},
+        "videos":{"results":[{"site":"YouTube","key":"bbTrailer01","type":"Trailer","official":false,"iso_639_1":"en","published_at":"2024-09-17"}]},
         "recommendations":{"results":[]},
         "similar":{"results":[{"id":60059,"name":"Better Call Saul"}]}}"""
 
@@ -153,9 +157,9 @@ class MetaExtrasTest {
         assertEquals("https://image.tmdb.org/t/p/w185/a.jpg", extras.cast[0].photoUrl)
         assertEquals("A", extras.cast[0].role)
         assertNull(extras.cast[2].photoUrl)
-        assertEquals("official", extras.trailer?.key)
-        assertEquals("vnd.youtube:official", extras.trailer?.appUri)
-        assertEquals("https://www.youtube.com/watch?v=official", extras.trailer?.watchUrl)
+        assertEquals("officialOK1", extras.trailer?.key)
+        assertEquals("vnd.youtube:officialOK1", extras.trailer?.appUri)
+        assertEquals("https://www.youtube.com/watch?v=officialOK1", extras.trailer?.watchUrl)
         assertEquals(listOf("1", "2"), extras.similar.map { it.id })
     }
 
@@ -174,7 +178,7 @@ class MetaExtrasTest {
         assertEquals(listOf("Bryan Cranston", "Aaron Paul"), extras.cast.map { it.name })
         assertEquals("Walter White", extras.cast[0].role)
         assertEquals(listOf(MetaRef(MetaProvider.Tmdb, MetaKind.Show, "60059", "Better Call Saul")), extras.similar)
-        assertEquals("bb", extras.trailer?.key)
+        assertEquals("bbTrailer01", extras.trailer?.key)
     }
 
     @Test
@@ -239,7 +243,8 @@ class MetaExtrasTest {
     @Test
     fun theTrailerIsOfficialFirstThenTheUiLanguageThenEnglish() {
         fun v(key: String, official: Boolean, lang: String, type: String = "Trailer", site: String = "YouTube", at: String = "2020") =
-            MetaVideo(site, key, type, official, lang, at)
+            MetaVideo(site, key.padEnd(11, '_'), type, official, lang, at)
+        fun pick(list: List<MetaVideo>, ui: String) = MetaRules.trailer(list, ui)?.key?.trimEnd('_')
         val videos = listOf(
             v("teaser-es", true, "es", type = "Teaser"),
             v("fan-es", false, "es"),
@@ -248,12 +253,15 @@ class MetaExtrasTest {
             v("official-es", true, "es"),
             v("vimeo-es", true, "es", site = "Vimeo"),
         )
-        assertEquals("official-es", MetaRules.trailer(videos, "es-ES")?.key)
-        assertEquals("official-en", MetaRules.trailer(videos, "de-DE")?.key)
-        assertEquals("unofficial only: the UI language", "fan-es", MetaRules.trailer(listOf(v("fan-en", false, "en"), v("fan-es", false, "es")), "es")?.key)
-        assertEquals("the newest of equals", "new", MetaRules.trailer(listOf(v("old", true, "en", at = "2010"), v("new", true, "en", at = "2024")), "en")?.key)
-        assertEquals("a teaser when there is no trailer", "teaser-es", MetaRules.trailer(listOf(videos[0], videos[5]), "es")?.key)
+        assertEquals("official-es", pick(videos, "es-ES"))
+        assertEquals("official-en", pick(videos, "de-DE"))
+        assertEquals("unofficial only: the UI language", "fan-es", pick(listOf(v("fan-en", false, "en"), v("fan-es", false, "es")), "es"))
+        assertEquals("the newest of equals", "new", pick(listOf(v("old", true, "en", at = "2010"), v("new", true, "en", at = "2024")), "en"))
+        assertEquals("a teaser when there is no trailer", "teaser-es", pick(listOf(videos[0], videos[5]), "es"))
         assertNull(MetaRules.trailer(listOf(v("clip", true, "en", type = "Clip"), videos[5]), "en"))
+        val bad = listOf("x\"><b>bad</b>", "short", "toolongkey123", "ab cd efghi", "١٢٣٤٥٦٧٨٩٠١").map { MetaVideo("YouTube", it, "Trailer", true, "es") }
+        assertEquals("a key that is no YouTube id is passed over", "fan-es", pick(bad + v("fan-es", false, "es"), "es"))
+        assertNull(MetaRules.trailer(bad, "es"))
     }
 
     @Test
@@ -347,7 +355,7 @@ class MetaExtrasTest {
         val extras = MetaExtras(
             genres = listOf("Drama"), runtimeMin = 50, seasons = 2, rating = 8.1, certification = "15",
             directors = listOf("A"), creators = listOf("B"), cast = listOf(MetaPerson("C", "D", "https://image.tmdb.org/t/p/w185/c.jpg"), MetaPerson("E")),
-            trailer = MetaTrailer("k"), similar = listOf(MetaRef(MetaProvider.AniList, MetaKind.Film, "3", "F")),
+            trailer = MetaTrailer("kkkkkkkkkkk"), similar = listOf(MetaRef(MetaProvider.AniList, MetaKind.Film, "3", "F")),
         )
         assertEquals(extras, MetaExtras.fromJson(extras.toJson()))
         assertEquals(MetaExtras(), MetaExtras.fromJson(MetaExtras().toJson()))
@@ -372,5 +380,263 @@ class MetaExtrasTest {
         assertNull(online.peekMatched(longer, name, film))
         assertNull(online.matched(longer, name, film))
         assertEquals(1, http.requests.size)
+    }
+
+    private fun logoJson(path: String, lang: String?) =
+        """{"file_path":"$path","iso_639_1":${if (lang == null) "null" else "\"$lang\""},"width":500,"height":200,"aspect_ratio":2.5,"vote_average":5.0,"vote_count":3}"""
+
+    @Test
+    fun theLogoRequestNamesAtMostFiveLanguagesAndABoumaMalayalamLogoIsFound() = runBlocking {
+        val bouma = MetaInfo(MetaProvider.Tmdb, "1733518", MetaKind.Show, "Bouma", 2025, originalLanguage = "ml")
+        http.on("tv/1733518/images") { """{"logos":[${logoJson("/ml.png", "ml")}]}""" }
+        assertEquals("https://image.tmdb.org/t/p/w500/ml.png", metadata().logo(bouma))
+        val asked = http.requests.single().url.substringAfter("include_image_language=").substringBefore("&").split(",")
+        assertEquals(listOf("en", "null", "ml", "ta"), asked)
+        assertEquals(1, http.requests.size)
+    }
+
+    @Test
+    fun aTitleWithNoLogoInTheFiveLanguagesIsAskedOnceMoreWithoutTheFilter() = runBlocking {
+        val show = MetaInfo(MetaProvider.Tmdb, "9", MetaKind.Show, "Seoul Nights", 2024, originalLanguage = "ml")
+        http.on("tv/9/images") { """{"logos":[]}""" }
+        assertNull(metadata().logo(show))
+        assertEquals(2, http.requests.size)
+        assertTrue(http.requests[0].url.contains("include_image_language="))
+        assertTrue(http.requests[1].url, !http.requests[1].url.contains("include_image_language"))
+    }
+
+    @Test
+    fun aKoreanOnlyLogoIsFoundByTheUnfilteredCall() = runBlocking {
+        val show = MetaInfo(MetaProvider.Tmdb, "10", MetaKind.Show, "Seoul Nights", 2024, originalLanguage = "ml")
+        val ko = """{"logos":[${logoJson("/ko.png", "ko")}]}"""
+        val local = object : HttpTransport {
+            val urls = mutableListOf<String>()
+            override suspend fun send(request: HttpRequest): HttpResponse {
+                urls += request.url
+                val body = if ("include_image_language" in request.url) """{"logos":[]}""" else ko
+                return HttpResponse(200, body = body.toByteArray())
+            }
+        }
+        val online = OnlineMetadata(
+            buildKey = "build-key",
+            store = MetadataStore(File(dir, "m2.properties")).also { s -> s.update { it.copy(enabled = true) } },
+            cache = MetadataCache(File(dir, "cache2"), now = { clock }),
+            appVersion = "test",
+            http = local,
+            now = { clock },
+            sleep = { clock += it },
+            language = { "en" },
+            metaProxy = "",
+        )
+        assertEquals("https://image.tmdb.org/t/p/w500/ko.png", online.logo(show))
+        assertEquals(2, local.urls.size)
+    }
+
+    @Test
+    fun theLogoLanguageListSurvivesGarbageOriginals() {
+        for (original in listOf(null, "", " ", "x", "ml-IN", "MALAYALAM", "\u0000", "null", "en", "zh-CN")) {
+            val asked = MetaRules.logoLanguages("ml-IN", original)
+            assertTrue("$original $asked", asked.size <= 5 && asked.size == asked.distinct().size && asked.all { Regex("^([a-z]{2,3}|null)$").matches(it) })
+        }
+    }
+
+    @Test
+    fun unfilteredRetryRunsWhenFilteredCandidatesHaveOnlyUnusableLogosAndSvgIsRasterizedAsPng() = runBlocking {
+        val show = MetaInfo(MetaProvider.Tmdb, "12", MetaKind.Show, "Arcane Nights", 2024, originalLanguage = "ml")
+        val tinyOnly = """{"logos":[{"file_path":"/tiny.png","iso_639_1":"en","width":90,"height":30,"aspect_ratio":3.0,"vote_average":8.0,"vote_count":5}]}"""
+        val unfilteredSvg = """{"logos":[{"file_path":"/ko_vec.svg","iso_639_1":"ko","width":500,"height":200,"aspect_ratio":2.5,"vote_average":7.0,"vote_count":4}]}"""
+        val local = object : HttpTransport {
+            val urls = mutableListOf<String>()
+            override suspend fun send(request: HttpRequest): HttpResponse {
+                urls += request.url
+                val body = if ("include_image_language" in request.url) tinyOnly else unfilteredSvg
+                return HttpResponse(200, body = body.toByteArray())
+            }
+        }
+        val online = OnlineMetadata(
+            buildKey = "build-key",
+            store = MetadataStore(File(dir, "m3.properties")).also { s -> s.update { it.copy(enabled = true) } },
+            cache = MetadataCache(File(dir, "cache3"), now = { clock }),
+            appVersion = "test",
+            http = local,
+            now = { clock },
+            sleep = { clock += it },
+            language = { "en" },
+            metaProxy = "",
+        )
+        assertEquals("https://image.tmdb.org/t/p/w500/ko_vec.png", online.logo(show))
+        assertEquals(2, local.urls.size)
+    }
+
+    @Test
+    fun anilistMatchesBridgeToTmdbForClearlogosViaSearchOrIdMap() = runBlocking {
+        val frieren = MetaInfo(MetaProvider.AniList, "154587", MetaKind.Show, "Sousou no Frieren", 2023, aliases = listOf("Frieren: Beyond Journey's End"))
+        http.on("search/tv") {
+            """{"results":[{"id":209867,"name":"Frieren: Beyond Journey's End","original_name":"葬送のフリーレン","first_air_date":"2023-09-29","original_language":"ja"}]}"""
+        }
+        http.on("tv/209867/images") { """{"logos":[${logoJson("/frieren.svg", "en")}]}""" }
+        val online = metadata()
+        assertEquals("https://image.tmdb.org/t/p/w500/frieren.png", online.logo(frieren))
+        assertEquals("https://image.tmdb.org/t/p/w500/frieren.png", online.peekLogo(frieren)?.url)
+
+        // When TMDB search finds nothing under the AniList spelling, IdMapApi bridges the id.
+        val odd = MetaInfo(MetaProvider.AniList, "99901", MetaKind.Show, "Unmapped Romaji Title", 2024)
+        val idMapHttp = FakeHttp().apply {
+            on("search/tv") { """{"results":[]}""" }
+            on("arm.haglund.dev/api/v2/ids?source=anilist&id=99901") { """{"themoviedb":77701,"myanimelist":55}""" }
+            on("tv/77701/images") { """{"logos":[${logoJson("/mapped_ja.png", "ja")}]}""" }
+        }
+        val mappedOnline = OnlineMetadata(
+            buildKey = "build-key",
+            store = MetadataStore(File(dir, "m4.properties")).also { s -> s.update { it.copy(enabled = true) } },
+            cache = MetadataCache(File(dir, "cache4"), now = { clock }),
+            appVersion = "test",
+            http = idMapHttp,
+            now = { clock },
+            sleep = { clock += it },
+            language = { "en" },
+            metaProxy = "",
+        )
+        assertEquals("https://image.tmdb.org/t/p/w500/mapped_ja.png", mappedOnline.logo(odd))
+    }
+
+    @Test
+    fun wikidataP154PiggybacksOnScoreQueryAndStandsInWhenTmdbHasNoLogo() = runBlocking {
+        assertTrue("commons.wikimedia.org" in OnlineMetadata.IMAGE_HOSTS)
+        assertTrue("upload.wikimedia.org" in OnlineMetadata.IMAGE_HOSTS)
+        val sparql = WikidataApi.query("tt0133093")
+        assertTrue("SPARQL deduplicates P154 via SAMPLE + GROUP BY: $sparql", "SAMPLE(?l) AS ?logo" in sparql && "GROUP BY ?item" in sparql)
+        assertEquals(
+            "https://commons.wikimedia.org/wiki/Special:FilePath/The_Matrix_logo.svg?width=500",
+            WikidataApi.commonsLogoUrl("http://commons.wikimedia.org/wiki/Special:FilePath/The%20Matrix%20logo.svg"),
+        )
+        assertEquals(
+            "https://commons.wikimedia.org/wiki/Special:FilePath/RRR_Title_Logo.png?width=500",
+            WikidataApi.commonsLogoUrl("File:RRR Title Logo.png"),
+        )
+        for (bad in listOf("", "https://evil.example/wiki/Special:FilePath/a.svg", "../../etc/passwd.png", "File:photo.jpg", "http://commons.wikimedia.org/wiki/Special:FilePath/%ZZ.svg")) {
+            assertNull(bad, WikidataApi.commonsLogoUrl(bad))
+        }
+
+        val matrix = MetaInfo(MetaProvider.Tmdb, "603", MetaKind.Film, "The Matrix", 1999)
+        http.on("movie/603/images") { """{"logos":[]}""" }
+        http.on("movie/603") { """{"id":603,"imdb_id":"tt0133093","runtime":136,"genres":[{"name":"Sci-Fi"}]}""" }
+        http.on("query.wikidata.org") {
+            """{"results":{"bindings":[{"logo":{"type":"uri","value":"http://commons.wikimedia.org/wiki/Special:FilePath/The%20Matrix%20logo.svg"}}]}}"""
+        }
+        val online = metadata()
+        val extras = online.extras(matrix)
+        assertEquals("https://commons.wikimedia.org/wiki/Special:FilePath/The_Matrix_logo.svg?width=500", extras?.wikidataLogo)
+        // Logo lookup hits TMDB (none), then uses the piggybacked Wikidata P154 logo with 0 extra Wikidata calls.
+        assertEquals("https://commons.wikimedia.org/wiki/Special:FilePath/The_Matrix_logo.svg?width=500", online.logo(matrix))
+        assertEquals(1, http.requests.count { "query.wikidata.org" in it.url })
+    }
+
+    @Test
+    fun fanartProxyResolvesClearlogosBehindWebRouteWorksKeylessAndDegradesWhenUnconfigured() = runBlocking {
+        assertTrue("assets.fanart.tv" in OnlineMetadata.IMAGE_HOSTS)
+        val proxyHttp = FakeHttp().apply {
+            on("movie/603/images") { """{"logos":[]}""" }
+            on("web.tmplayer.org/tmdb/fanart?k=film&id=603&lang=en", headers = mapOf(TmdbRoute.ROUTE_HEADER to "1")) {
+                """{"url":"https://assets.fanart.tv/fanart/movies/603/hdmovielogo/matrix-hd.png","configured":true}"""
+            }
+            on("assets.fanart.tv/fanart/movies/603/hdmovielogo/matrix-hd.png") { "png-data" }
+        }
+        val online = OnlineMetadata(
+            buildKey = "build-key",
+            store = MetadataStore(File(dir, "fa1.properties")).also { s -> s.update { it.copy(enabled = true) } },
+            cache = MetadataCache(File(dir, "cache-fa1"), now = { clock }),
+            appVersion = "test",
+            http = proxyHttp,
+            now = { clock },
+            sleep = { clock += it },
+            language = { "en" },
+            metaProxy = TmdbApi.ROUTE,
+        )
+        val filmInfo = MetaInfo(MetaProvider.Tmdb, "603", MetaKind.Film, "Matrix Sample", 1999)
+        val logoUrl = online.logo(filmInfo)
+        assertEquals("https://assets.fanart.tv/fanart/movies/603/hdmovielogo/matrix-hd.png", logoUrl)
+        assertEquals("png-data", online.image(logoUrl!!)?.readText())
+
+        // Keyless F-Droid build (buildKey = "") resolves AniList show clearlogos via IdMapApi + /tmdb/fanart.
+        val fdroidHttp = FakeHttp().apply {
+            on("arm.haglund.dev/api/v2/ids?source=anilist&id=154587") { """{"themoviedb":209867}""" }
+            on("web.tmplayer.org/tmdb/fanart?k=show&id=209867&lang=en", headers = mapOf(TmdbRoute.ROUTE_HEADER to "1")) {
+                """{"url":"https://assets.fanart.tv/fanart/tv/424536/hdtvlogo/frieren-hd.png","configured":true}"""
+            }
+        }
+        val fdroid = OnlineMetadata(
+            buildKey = "",
+            store = MetadataStore(File(dir, "fa-fdroid.properties")).also { s -> s.update { it.copy(enabled = true) } },
+            cache = MetadataCache(File(dir, "cache-fdroid"), now = { clock }),
+            appVersion = "test",
+            http = fdroidHttp,
+            now = { clock },
+            sleep = { clock += it },
+            language = { "en" },
+            metaProxy = TmdbApi.ROUTE,
+        )
+        val aniInfo = MetaInfo(MetaProvider.AniList, "154587", MetaKind.Show, "Sample Anime", 2023)
+        assertEquals("https://assets.fanart.tv/fanart/tv/424536/hdtvlogo/frieren-hd.png", fdroid.logo(aniInfo))
+
+        // Unconfigured FANART_API_KEY on server pauses fanart asks and degrades cleanly to null without crashing.
+        val unconfHttp = FakeHttp().apply {
+            on("movie/99/images") { """{"logos":[]}""" }
+            on("movie/100/images") { """{"logos":[]}""" }
+            on("web.tmplayer.org/tmdb/fanart", headers = mapOf(TmdbRoute.ROUTE_HEADER to "1")) {
+                """{"url":null,"configured":false}"""
+            }
+        }
+        val unconf = OnlineMetadata(
+            buildKey = "build-key",
+            store = MetadataStore(File(dir, "fa-unconf.properties")).also { s -> s.update { it.copy(enabled = true) } },
+            cache = MetadataCache(File(dir, "cache-unconf"), now = { clock }),
+            appVersion = "test",
+            http = unconfHttp,
+            now = { clock },
+            sleep = { clock += it },
+            language = { "en" },
+            metaProxy = TmdbApi.ROUTE,
+        )
+        assertNull(unconf.logo(MetaInfo(MetaProvider.Tmdb, "99", MetaKind.Film, "No Logo One", 2024)))
+        assertNull(unconf.logo(MetaInfo(MetaProvider.Tmdb, "100", MetaKind.Film, "No Logo Two", 2024)))
+        assertEquals("second title skips /tmdb/fanart while paused", 1, unconfHttp.count("web.tmplayer.org/tmdb/fanart"))
+    }
+
+    @Test
+    fun metaRulesArtRanksTextlessFirstThenVoteCountBeforeAverageAndRejectsBadShapes() {
+        // Textless (null / xx) beats a higher-voted English poster.
+        val posters = listOf(
+            MetaPoster("/en.jpg", "en", aspect = 0.667, width = 2000, voteAverage = 9.8, voteCount = 50),
+            MetaPoster("/textless.jpg", null, aspect = 0.667, width = 1000, voteAverage = 5.0, voteCount = 1),
+            MetaPoster("/xx.jpg", "xx", aspect = 0.667, width = 1200, voteAverage = 6.0, voteCount = 5),
+        )
+        assertEquals("/xx.jpg", MetaRules.art(posters, "en-US", "fr", MetaRules.ArtKind.Poster)?.path)
+
+        // 1 vote at 10.0 loses to 40 votes at 6.0; averages under 3 votes ignored on vote-count tie.
+        val voted = listOf(
+            MetaPoster("/one.jpg", null, aspect = 0.667, width = 2000, voteAverage = 10.0, voteCount = 1),
+            MetaPoster("/forty.jpg", null, aspect = 0.667, width = 1000, voteAverage = 6.0, voteCount = 40),
+        )
+        assertEquals("/forty.jpg", MetaRules.poster(voted, "en-US", "en")?.path)
+
+        val underThree = listOf(
+            MetaPoster("/small.jpg", null, aspect = 0.667, width = 1000, voteAverage = 10.0, voteCount = 2),
+            MetaPoster("/wider.jpg", null, aspect = 0.667, width = 2000, voteAverage = 2.0, voteCount = 2),
+        )
+        assertEquals("/wider.jpg", MetaRules.poster(underThree, "en-US", "en")?.path)
+
+        // Backdrops reject banner shapes and 150px thumbnails; empty and 500-entry lists work cleanly.
+        val badBackdrops = listOf(
+            MetaPoster("/banner.jpg", null, aspect = 3.5, width = 1920, voteAverage = 9.0, voteCount = 10),
+            MetaPoster("/tiny.jpg", null, aspect = 1.778, width = 150, voteAverage = 9.0, voteCount = 10),
+        )
+        assertNull(MetaRules.backdrop(badBackdrops, "en-US", "en"))
+        assertNull(MetaRules.backdrop(emptyList(), "en-US", "en"))
+
+        val large = (1..500).map { i ->
+            MetaPoster("/b$i.jpg", if (i == 350) null else "en", aspect = 1.778, width = 1280, voteAverage = 7.0, voteCount = i)
+        }
+        assertEquals("/b350.jpg", MetaRules.backdrop(large, "en-US", "en")?.path)
     }
 }

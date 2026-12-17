@@ -16,7 +16,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.gestures.detectTapGestures
+import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.pointer.pointerInput
+import com.tmplayer.ui.theme.focusRing
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -29,7 +34,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalWindowInfo
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,13 +76,19 @@ class PopoverChoice<T>(val value: T, val label: String, val icon: ImageVector? =
 
 /**
  * Where a [ChoicePopover] grows from: the bounds of the button that opens it, in the window.
- * Put [modifier] on that button; [bounds] is read when the popover opens.
+ * Put [modifier] on that button; [bounds] is read when the popover opens. A button that is a
+ * View outside the popover's composition (the player's engine chip) is placed with [pin].
  */
 class PopoverAnchor {
     var bounds by mutableStateOf<Rect?>(null)
         private set
 
     val modifier: Modifier = Modifier.onGloballyPositioned { bounds = it.boundsInWindow() }
+
+    /** The button's bounds, measured by the caller in the popover's window. */
+    fun pin(rect: Rect) {
+        bounds = rect
+    }
 }
 
 @Composable
@@ -93,11 +112,29 @@ fun <T> ChoicePopover(
     onPick: (T) -> Unit,
     onDismiss: () -> Unit,
     title: String? = null,
+    /** Put the focus on the chosen line as the card opens: a remote starts where the choice is. */
+    focusChosen: Boolean = false,
 ) {
+    val window = LocalWindowInfo.current
     PopoverCard(open, anchor, onDismiss) {
         if (title != null) PopoverHeading(title)
         choices.forEach { choice ->
-            ChoiceRow(choice.label, choice.icon, chosen = choice.value == selected) { onPick(choice.value) }
+            val takesFocus = focusChosen && choice.value == selected
+            val focus = remember { FocusRequester() }
+            ChoiceRow(
+                choice.label,
+                choice.icon,
+                chosen = choice.value == selected,
+                modifier = if (takesFocus) Modifier.focusRequester(focus) else Modifier,
+            ) { onPick(choice.value) }
+            LaunchedEffect(takesFocus) {
+                if (!takesFocus) return@LaunchedEffect
+                // A window that gains focus puts it on its first line: wait for that, then a frame
+                // so the line is placed, then move it to the chosen one.
+                withTimeoutOrNull(WINDOW_FOCUS_WAIT_MS) { snapshotFlow { window.isWindowFocused }.first { it } }
+                withFrameNanos { }
+                val _ = runCatching { focus.requestFocus() }
+            }
         }
     }
 }
@@ -157,7 +194,8 @@ private fun PopoverCard(
             Modifier
                 .fillMaxSize()
                 .background(FloatingTone.scrim)
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onDismiss),
+                // Pointer only (see [scrimDismiss]): Esc and Back are the keyboard's way.
+                .scrimDismiss(onDismiss),
         )
     }
     var here by remember { mutableStateOf<LayoutCoordinates?>(null) }
@@ -200,12 +238,13 @@ private fun PopoverCard(
             Column(
                 Modifier
                     .widthIn(min = POPOVER_MIN, max = POPOVER_MAX)
-                    .shadow(8.dp, POPOVER_SHAPE)
+                    .shadow(com.tmplayer.ui.theme.Floating.Shadow, POPOVER_SHAPE)
                     .clip(POPOVER_SHAPE)
                     .background(FloatingTone.dialog)
                     .border(floatingBorder(), POPOVER_SHAPE)
-                    // Taps inside the card stay inside it rather than reaching the scrim.
-                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {}
+                    // Taps inside the card stay inside it rather than reaching the scrim. A tap
+                    // handler, not a clickable: no Tab stop and no button a reader hears that does nothing.
+                    .pointerInput(Unit) { detectTapGestures { } }
                     .verticalScroll(rememberScrollState())
                     .padding(4.dp),
                 content = content,
@@ -222,6 +261,7 @@ private fun PopoverCard(
 @Composable
 fun ChoiceRow(label: String, icon: ImageVector?, chosen: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val press = remember { MutableInteractionSource() }
+    val focused by press.collectIsFocusVisibleAsState()
     // A new choice taken is one tick; the one already chosen pressed again is not news.
     val tick = rememberStepTick()
     val back by animateColorAsState(if (chosen) Tone.accent.copy(alpha = 0.14f) else Color.Transparent, Motion.standard(Motion.Fast), label = "choiceBack")
@@ -229,16 +269,18 @@ fun ChoiceRow(label: String, icon: ImageVector?, chosen: Boolean, modifier: Modi
     Row(
         modifier
             .fillMaxWidth()
-            .height(ROW_HEIGHT)
+            // At least 44 dp, and taller when a big font wraps the words to a second line.
+            .heightIn(min = ROW_HEIGHT)
             .clip(ROW_SHAPE)
             .background(back)
+            .focusRing(focused, ROW_SHAPE)
             .selectable(selected = chosen, interactionSource = press, indication = ripple(), role = Role.Button, onClick = { if (!chosen) tick(); onClick() })
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 12.dp, vertical = 4.dp),
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (icon != null) Icon(icon, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp).pressScale(press))
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = ink, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
         AnimatedVisibility(visible = chosen, enter = fadeIn(Motion.standard(Motion.Fast)) + scaleIn(Motion.standard(Motion.Fast), initialScale = 0.6f), exit = fadeOut(Motion.standard(Motion.Fast))) {
             Icon(TmIcons.Check, contentDescription = null, tint = Tone.accent, modifier = Modifier.size(18.dp))
         }
@@ -277,3 +319,6 @@ private val POPOVER_MAX = 280.dp
 private val POPOVER_SHAPE = RoundedCornerShape(20.dp)
 private val ROW_HEIGHT = 44.dp
 private val ROW_SHAPE = RoundedCornerShape(14.dp)
+
+/** How long a popover waits for its window to take the focus before it places its own. */
+private const val WINDOW_FOCUS_WAIT_MS = 600L

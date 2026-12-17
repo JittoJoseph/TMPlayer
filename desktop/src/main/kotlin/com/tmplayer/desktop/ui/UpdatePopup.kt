@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.material3.Button
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -35,6 +34,7 @@ import com.tmplayer.platform.Background
 import com.tmplayer.player.StreamStats
 import com.tmplayer.ui.components.UpdateCard
 import com.tmplayer.ui.components.UpdateCardProgress
+import com.tmplayer.ui.components.PressButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.floatingSurface
@@ -72,7 +72,7 @@ fun rememberNavUpdate(state: ShellState): NavUpdate? {
 @Composable
 fun UpdatePopupTrigger(state: ShellState, item: NavUpdate?) {
     val scheduler = state.extras.updates ?: return
-    val playing = state.nowPlaying != null
+    val playing = state.playerUp
     val version = item?.version?.takeIf { Updates.state.value.release?.version == it }
     LaunchedEffect(version, playing) {
         if (version == null || playing) return@LaunchedEffect
@@ -87,7 +87,7 @@ fun UpdatePopupTrigger(state: ShellState, item: NavUpdate?) {
 /** The popup, wired to the live update state. Closed by setting [ShellState.updatePopup] to false. */
 @Composable
 fun UpdatePopupHost(state: ShellState) {
-    if (!state.updatePopup || state.nowPlaying != null) return
+    if (!state.updatePopup || state.playerUp) return
     val update by Updates.state.collectAsState()
     val selfUpdate = state.extras.selfUpdate
     val progress = selfUpdate?.progress?.collectAsState()?.value ?: UpdateProgress.Idle
@@ -170,7 +170,7 @@ fun UpdatePopup(
                         Spacer(Modifier.weight(1f))
                         TextButton(onClick = onClose) { Text(s.updateLaterShort) }
                         Spacer(Modifier.width(8.dp))
-                        Button(onClick = onRestart) { Text(s.updateRestartNow) }
+                        PressButton(onClick = onRestart) { Text(s.updateRestartNow) }
                     }
                     // The download goes on with the popup closed; the item reopens it.
                     busy -> {
@@ -183,11 +183,11 @@ fun UpdatePopup(
                         TextButton(onClick = onLater) { Text(UpdateWords.LATER) }
                         Spacer(Modifier.width(8.dp))
                         if (canUpdate) {
-                            Button(onClick = onUpdate) {
+                            PressButton(onClick = onUpdate) {
                                 Text(if (progress is UpdateProgress.Failed) UpdateWords.TRY_AGAIN else UpdateWords.UPDATE_NOW)
                             }
                         } else {
-                            Button(onClick = onOpenPage) { Text(UpdateWords.OPEN_RELEASE_PAGE) }
+                            PressButton(onClick = onOpenPage) { Text(UpdateWords.OPEN_RELEASE_PAGE) }
                         }
                     }
                 }

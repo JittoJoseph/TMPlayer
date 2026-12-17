@@ -23,11 +23,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.tmplayer.ui.i18n.LocalStrings
-import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Tone
 
 enum class ConnectionNotice {
@@ -39,12 +37,17 @@ enum class ConnectionNotice {
     Connecting,
 }
 
-/** A passive status only. It never takes focus or blocks saved content and playback. */
+/**
+ * A status that never takes focus or blocks saved content and playback: "Reconnecting" and
+ * "Connecting", a spinner and a few words. Offline is not drawn here: it is the Connect banner's
+ * card ([com.tmplayer.ui.connect.OfflineBanner]) with Try again, placed by the host clear of the
+ * tab bar (R4), so there is one thing that says offline and never a passive pill that duplicates it.
+ */
 @Composable
 fun ConnectionStatus(notice: ConnectionNotice, modifier: Modifier = Modifier) {
     val s = LocalStrings.current
     AnimatedVisibility(
-        visible = notice != ConnectionNotice.Hidden,
+        visible = notice == ConnectionNotice.Reconnecting || notice == ConnectionNotice.Connecting,
         modifier = modifier,
         enter = fadeIn(),
         exit = fadeOut(),
@@ -56,7 +59,9 @@ fun ConnectionStatus(notice: ConnectionNotice, modifier: Modifier = Modifier) {
         val container = if (touch) SnackbarDefaults.color else Tone.surfaceHigh.copy(alpha = 0.96f)
         val onContainer = if (touch) SnackbarDefaults.contentColor else Tone.text
         Row(
+            // Heard when it appears: "Reconnecting" is news a screen reader would otherwise miss.
             Modifier
+                .liveMessage()
                 .background(container, if (touch) M3.shapes.extraSmall else CircleShape)
                 .padding(
                     horizontal = if (touch) 12.dp else 16.dp,
@@ -65,28 +70,14 @@ fun ConnectionStatus(notice: ConnectionNotice, modifier: Modifier = Modifier) {
             horizontalArrangement = Arrangement.spacedBy(if (touch) 8.dp else 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            when (notice) {
-                ConnectionNotice.Offline -> Icon(
-                    TmIcons.WifiOff,
-                    contentDescription = null,
-                    tint = onContainer,
-                    modifier = Modifier.size(20.dp),
-                )
-                ConnectionNotice.Reconnecting, ConnectionNotice.Connecting -> Spinner(
-                    size = 20.dp,
-                    // The television's spinner keeps its accent colour.
-                    color = if (touch) onContainer else Color.Unspecified,
-                    strokeWidth = 2.dp,
-                )
-                ConnectionNotice.Hidden -> Unit
-            }
+            Spinner(
+                size = 20.dp,
+                // The television's spinner keeps its accent colour.
+                color = if (touch) onContainer else Color.Unspecified,
+                strokeWidth = 2.dp,
+            )
             Text(
-                text = when (notice) {
-                    ConnectionNotice.Offline -> s.stateOffline
-                    ConnectionNotice.Reconnecting -> s.stateReconnecting
-                    ConnectionNotice.Connecting -> s.stateConnectingShort
-                    ConnectionNotice.Hidden -> ""
-                },
+                text = if (notice == ConnectionNotice.Reconnecting) s.stateReconnecting else s.stateConnectingShort,
                 // A phone screen is narrower than this sentence at TV size, and the pill would run
                 // off both edges rather than sit in a corner of the screen.
                 style = if (touch) {
@@ -126,7 +117,9 @@ fun StartingStatus(modifier: Modifier = Modifier) {
         val container = if (touch) SnackbarDefaults.color else Tone.surfaceHigh.copy(alpha = 0.96f)
         val onContainer = if (touch) SnackbarDefaults.contentColor else Tone.text
         Row(
+            // Heard when it appears: "Reconnecting" is news a screen reader would otherwise miss.
             Modifier
+                .liveMessage()
                 .background(container, if (touch) M3.shapes.extraSmall else CircleShape)
                 .padding(horizontal = if (touch) 12.dp else 16.dp, vertical = if (touch) 8.dp else 10.dp),
             horizontalArrangement = Arrangement.spacedBy(if (touch) 8.dp else 10.dp),

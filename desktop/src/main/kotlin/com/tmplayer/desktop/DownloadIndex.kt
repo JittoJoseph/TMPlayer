@@ -87,6 +87,7 @@ object DownloadIndex {
      *   then the record is kept, so the bytes stay accounted for.
      */
     suspend fun delete(settings: SettingsStore, record: ResumeRecord): Boolean = withContext(Dispatchers.IO) {
+        val owner = kotlinx.coroutines.currentCoroutineContext()[com.tmplayer.data.AccountOwner]?.stamp ?: com.tmplayer.data.Accounts.stamp
         val path = record.localPath
         if (path != null) {
             val file = File(path)
@@ -96,9 +97,9 @@ object DownloadIndex {
             }
         } else {
             val id = runCatching { Td.currentFileId(record.chatId, record.messageId, record.fileId) }.getOrDefault(record.fileId)
-            runCatching { Td.deleteFile(id) }
+            val _ = runCatching { Td.deleteFile(id) }
         }
-        runCatching { settings.forgetDownload(record.chatId, record.messageId) }
+        val _ = runCatching { settings.forgetDownload(record.chatId, record.messageId, owner = owner) }
         true
     }
 
@@ -115,6 +116,16 @@ object DownloadIndex {
         records.sumOf { r -> r.localPath?.let(::File)?.takeIf { it.isFile }?.length() ?: 0L }
 
     /**
+     * What one download holds on the disk now: its file in the folder, or, from before the folder,
+     * what TDLib has of it. Not the size Telegram gives, which a part file or a file gone is not.
+     */
+    suspend fun bytesHeld(record: ResumeRecord): Long = withContext(Dispatchers.IO) {
+        record.localPath?.let { path -> return@withContext File(path).takeIf { it.isFile }?.length() ?: 0L }
+        val id = runCatching { Td.currentFileId(record.chatId, record.messageId, record.fileId) }.getOrDefault(record.fileId)
+        runCatching { Td.localDownloadedBytes(id) }.getOrDefault(0L)
+    }
+
+    /**
      * Where a legacy record's file is in TDLib's cache: complete, part way, or not there. Asked per
      * row, since only TDLib knows.
      */
@@ -127,6 +138,11 @@ object DownloadIndex {
 
     private val _unlisted = MutableStateFlow<List<File>>(emptyList())
 
+    init {
+        // The last scan was of the profile left's folder (HX88): nothing of it is offered to the next.
+        com.tmplayer.data.Accounts.onSwitch { _unlisted.value = emptyList() }
+    }
+
     /**
      * Files in the Downloads folder that no record names, from the last [scan]: left by an earlier
      * install, dropped in by hand, or adopted with a storage location TMPlayer used before.
@@ -134,7 +150,7 @@ object DownloadIndex {
     val unlisted: StateFlow<List<File>> = _unlisted.asStateFlow()
 
     /** Looks through [dir] for files the index does not name, and publishes them to [unlisted]. */
-    suspend fun scan(settings: SettingsStore, dir: File = DesktopPaths.downloadsDir): List<File> = withContext(Dispatchers.IO) {
+    suspend fun scan(settings: SettingsStore, dir: File = DesktopPaths.profileDownloadsDir): List<File> = withContext(Dispatchers.IO) {
         val records = runCatching { settings.downloadsNow() }.getOrDefault(emptyList())
         unlistedIn(dir, records).also { _unlisted.value = it }
     }

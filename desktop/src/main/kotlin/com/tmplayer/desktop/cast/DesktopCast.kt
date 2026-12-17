@@ -51,6 +51,18 @@ object DesktopCast {
     val state: StateFlow<State> = _state.asStateFlow()
     private var watching: Job? = null
 
+    init {
+        // A switch, sign out or remove ends a cast (HX88): the video on the TV is the last profile's.
+        com.tmplayer.data.Accounts.onSwitch { disconnectForSwitch() }
+    }
+
+    internal fun disconnectForSwitch() {
+        watching?.cancel()
+        val receiver = (_state.value as? State.Connected)?.receiver
+        _state.value = State.Idle
+        if (receiver != null) scope.launch { val _ = runCatching { receiver.stopReceiver() } }
+    }
+
     fun connect(device: CastTarget) {
         (state.value as? State.Connected)?.let { if (it.device.id == device.id) return else it.receiver.stopReceiver() }
         watching?.cancel()
@@ -61,7 +73,7 @@ object DesktopCast {
                 receiver.connect()
             } catch (e: Exception) {
                 Logger.w(TAG, "Could not connect to ${device.name}", e)
-                runCatching { receiver.close() }
+                val _ = runCatching { receiver.close() }
                 if ((state.value as? State.Connecting)?.device == device) _state.value = State.Failed(device, L.castConnectFailed(device.name))
                 return@launch
             }
@@ -73,7 +85,7 @@ object DesktopCast {
             watching = scope.launch {
                 receiver.lost.first { it }
                 if ((state.value as? State.Connected)?.receiver === receiver) _state.value = State.Lost(device)
-                runCatching { receiver.close() }
+                val _ = runCatching { receiver.close() }
             }
         }
     }
@@ -133,8 +145,8 @@ class SwitchingEngine(val local: PlaybackEngine) : PlaybackEngine {
         val old = _active.value
         if (old === engine) return
         when {
-            old === local -> runCatching { local.stop() }
-            old is CastPlaybackEngine -> runCatching { if (tellReceiver) old.close() else old.abandon() }
+            old === local -> { val _ = runCatching { local.stop() } }
+            old is CastPlaybackEngine -> { val _ = runCatching { if (tellReceiver) old.close() else old.abandon() } }
         }
         _active.value = engine
     }
@@ -156,6 +168,8 @@ class SwitchingEngine(val local: PlaybackEngine) : PlaybackEngine {
     override fun setScale(scale: VideoScale) = active.setScale(scale)
     override fun setZoom(zoom: Double, panX: Double, panY: Double) = active.setZoom(zoom, panX, panY)
     override fun setDownmix(stereo: Boolean) = active.setDownmix(stereo)
+    override fun setSoftwareDecoding(on: Boolean) = active.setSoftwareDecoding(on)
+    override fun stutterFacts(appVersion: String) = active.stutterFacts(appVersion)
     override fun setVolumeBoost(on: Boolean) = active.setVolumeBoost(on)
     override fun setNightMode(on: Boolean) = active.setNightMode(on)
     override fun setStereo3d(stereo: com.tmplayer.player.Stereo3d) = active.setStereo3d(stereo)

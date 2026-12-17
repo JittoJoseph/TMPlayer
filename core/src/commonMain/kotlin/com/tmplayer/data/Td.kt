@@ -3,6 +3,7 @@ package com.tmplayer.data
 import com.tmplayer.i18n.L
 import com.tmplayer.platform.Credentials
 import com.tmplayer.platform.DeviceInfo
+import com.tmplayer.platform.KeptLog
 import com.tmplayer.platform.Logger
 import com.tmplayer.platform.Paths
 import dev.g000sha256.tdl.TdlClient
@@ -11,6 +12,8 @@ import dev.g000sha256.tdl.dto.AuthorizationState
 import dev.g000sha256.tdl.dto.AuthorizationStateClosed
 import dev.g000sha256.tdl.dto.AuthorizationStateClosing
 import dev.g000sha256.tdl.dto.AuthorizationStateLoggingOut
+import dev.g000sha256.tdl.dto.AuthorizationStateWaitCode
+import dev.g000sha256.tdl.dto.LogStreamFile
 import dev.g000sha256.tdl.dto.AuthorizationStateReady
 import dev.g000sha256.tdl.dto.AuthorizationStateWaitPhoneNumber
 import dev.g000sha256.tdl.dto.CountryInfo
@@ -39,7 +42,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -51,6 +56,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
@@ -132,6 +138,16 @@ object Td {
     val sessionEnded: StateFlow<Boolean> = _sessionEnded.asStateFlow()
 
     /**
+     * Whether TDLib's database was on the disk when this run handed TDLib its folder, null before.
+     * An app that finds itself signed out logs it ([handleSessionEnd]), so the log tells a session
+     * Telegram ended (the database there, its key refused) from one whose files were gone (none),
+     * which the sign in screen cannot (an iPad, 2026-11-15).
+     */
+    @Volatile
+    var databaseAtStart: Boolean? = null
+        private set
+
+    /**
      * Set by [logOut] and [restartSignIn], so the logout that follows is the viewer's own and not
      * Telegram's. Kept until the next sign in question, past any client a hung logout replaces.
      */
@@ -156,7 +172,7 @@ object Td {
     /**
      * True once a signed in session has had no line to Telegram for [UNREACHABLE_MS] while the
      * network itself is up: Telegram is blocked or out of reach, and a banner offers Retry and a
-     * proxy. Cleared the moment the line is back, or by a Retry ([retryConnecting]).
+     * proxy. Cleared once the line has held for UNREACHABLE_CLEAR_MS (a blink does not clear it), or by a Retry ([retryConnecting]).
      */
     private val _unreachable = MutableStateFlow(false)
     val unreachable: StateFlow<Boolean> = _unreachable.asStateFlow()
@@ -202,6 +218,10 @@ object Td {
     private val _link = MutableStateFlow(TelegramLink.Starting)
     val link: StateFlow<TelegramLink> = _link.asStateFlow()
 
+    /** Whether the line has been up in this run, so coming up again is a reconnect and not the first connect. */
+    @Volatile
+    private var linkWasUp = false
+
     /** What the platform last said about its network ([onNetworkChanged]); unknown on a desktop. */
     private val _network = MutableStateFlow(NetworkFacts())
     val network: StateFlow<NetworkFacts> = _network.asStateFlow()
@@ -209,6 +229,14 @@ object Td {
     /** Whether the signed in account has Telegram Premium (the `is_premium` option). */
     private val _premium = MutableStateFlow(false)
     val premium: StateFlow<Boolean> = _premium.asStateFlow()
+
+    /**
+     * The account's own 18+ choice, read from TDLib's options and never set by this app (LG6):
+     * `ignore_sensitive_content_restrictions` and `can_ignore_sensitive_content_restrictions`.
+     * Both read off until Telegram says otherwise, so a blur is the default.
+     */
+    private val _sensitiveOption = MutableStateFlow(AccountSensitive.BLURRED)
+    val accountSensitive: StateFlow<AccountSensitive> = _sensitiveOption.asStateFlow()
 
     /**
      * When Telegram last said it is capping this account's download speed
@@ -270,14 +298,14 @@ object Td {
             watched[chatId] = count + 1
             count == 0
         }
-        if (first) current?.let { runCatching { it.openChat(chatId) } }
+        if (first) { val _ = current?.let { runCatching { it.openChat(chatId) } } }
         return AutoCloseable {
             val last = synchronized(watched) {
                 val count = watched.getOrDefault(chatId, 0) - 1
                 if (count <= 0) watched.remove(chatId) else watched[chatId] = count
                 count <= 0
             }
-            if (last) current?.let { client -> scope.launch { runCatching { client.closeChat(chatId) } } }
+            if (last) current?.let { client -> scope.launch { val _ = runCatching { client.closeChat(chatId) } } }
         }
     }
 
@@ -291,14 +319,198 @@ object Td {
      */
     @Volatile
     private var currentPaths: Paths? = null
+
+    /**
+     * The platform's own folders, as [start] or [restart] had them. [currentPaths] is the open
+     * profile's view of them ([AccountDirs.pathsFor], HX88), which is these same folders for the
+     * profile adopted in place.
+     */
+    @Volatile
+    private var basePaths: Paths? = null
+
+    /**
+     * The other profiles' TDLib caches, measured at the last switch: what the open profile's cache
+     * must leave room for, since every profile shares one budget ([cacheCeilingBytes]).
+     */
+    @Volatile
+    var sleepingCacheBytes: Long = 0L
+        internal set
     private lateinit var device: DeviceInfo
     private lateinit var credentials: Credentials
 
-    /** The API id this app signs in with, or 0 before [start]: how TMPlayer's own sessions are told apart. */
-    val apiId: Int get() = if (::credentials.isInitialized) credentials.apiId else 0
+    /**
+     * The API id this app signs in with, or 0 before [start]: how TMPlayer's own sessions are told
+     * apart. The viewer's own id (HX112) once a client runs with it.
+     */
+    val apiId: Int get() = ownPairInUse?.id ?: if (::credentials.isInitialized) credentials.apiId else 0
 
-    /** The directories the running client was given, or null before [start]. */
+    /** The viewer's own pair the live client was given (HX112), or null for the built in one. */
+    @Volatile
+    private var ownPairInUse: ApiPair? = null
+
+    private val _apiPair = MutableStateFlow(ApiPairStatus())
+
+    /** The open profile's API pair (HX112): the one its database uses and the one asked for. */
+    val apiPair: StateFlow<ApiPairStatus> = _apiPair.asStateFlow()
+
+    /** The open profile's pair file, beside its database, or null before [start]. */
+    private fun apiPairFile(): File? = currentPaths?.let { ApiPairStore.file(it.databaseDir) }
+
+    /**
+     * The pair file whose damage stopped the sign in ([ApiPairTrouble.Damaged]): TDLib was given no
+     * parameters, so the client waits for the pair to be entered again ([chooseApiPair]) or for
+     * [startOverApiPair]. Null otherwise; a new client clears it ([sendParameters]).
+     */
+    @Volatile
+    private var pairHeldFor: File? = null
+
+    /** Reads the open profile's pair file into [apiPair]: when the screen opens, and after a switch. */
+    suspend fun refreshApiPair() {
+        val file = apiPairFile() ?: return
+        val record = withContext(Dispatchers.IO) { ApiPairStore.read(file) }
+        _apiPair.value = record?.let { ApiPairStatus(inUse = it.bound, wanted = it.wanted) } ?: ApiPairStatus(damaged = true)
+    }
+
+    /**
+     * Asks for [pair] (null: the built in one) on the open profile (HX112). TDLib ties a database to
+     * the api_id it was made with, so the pair is saved as wanted and taken up by the next new
+     * database: at once when nobody is signed in (the sign in starts over, its database destroyed,
+     * which holds no account), after a sign out when somebody is ([ApiPairOutcome.NeedsSignOut]; the
+     * screen offers the app's own sign out). Never logs the hash.
+     *
+     * Over a damaged file the database's pair is not known. While the sign in is held for it, the
+     * pair entered is the viewer's word for the one this account signed in with: it is recorded as
+     * the database's, and the held client starts with it. With a client running, the pair it was
+     * given is the database's.
+     */
+    suspend fun chooseApiPair(pair: ApiPair?): ApiPairOutcome {
+        val file = apiPairFile() ?: return ApiPairOutcome.Failed
+        val held = pairHeldFor == file
+        val databaseDir = currentPaths?.databaseDir
+        val running = ownPairInUse
+        val next = withContext(Dispatchers.IO) {
+            val onDisk = databaseDir != null && runCatching { File(databaseDir, "td.binlog").isFile }.getOrDefault(false)
+            ApiPairStore.change(file) { record ->
+                when {
+                    record != null -> record.copy(wanted = pair)
+                    held -> ApiPairRecord(wanted = pair, bound = if (onDisk) pair else null)
+                    else -> ApiPairRecord(wanted = pair, bound = running)
+                }
+            }
+        } ?: return ApiPairOutcome.Failed
+        _apiPair.value = ApiPairStatus(inUse = next.bound, wanted = next.wanted)
+        if (held) {
+            Logger.i(TAG, "API pair entered again over a damaged file: ${if (pair == null) "built in" else "own"}; starting")
+            pairHeldFor = null
+            restartSignIn()
+            return ApiPairOutcome.Restarting
+        }
+        val state = gate.withLock { lastHandled }?.let(AuthReducer::neutral)
+        val outcome = ApiPairChoice.outcome(state, next.pending)
+        Logger.i(TAG, "API pair chosen: ${if (pair == null) "built in" else "own"}, $outcome")
+        if (outcome == ApiPairOutcome.Restarting) startWithNewDatabase()
+        return outcome
+    }
+
+    /**
+     * The way out of a damaged pair file when the pair is not known any more (HX112): this profile's
+     * TDLib database and files are deleted, with its pair file, and the sign in starts afresh with
+     * the built in pair. Only while the sign in is held for that file, so TDLib never had the
+     * database open; the downloads, the other profiles and the settings stay. The screen confirms first.
+     */
+    suspend fun startOverApiPair() {
+        val paths = currentPaths ?: return
+        val file = ApiPairStore.file(paths.databaseDir)
+        if (pairHeldFor != file) return
+        Logger.i(TAG, "starting over: the API pair file could not be read")
+        withContext(NonCancellable + Dispatchers.IO) {
+            AccountDirs.clearTdlib(paths)
+            ApiPairStore.forget(paths.databaseDir)
+            runCatching { renewDatabaseMarker() }
+        }
+        pairHeldFor = null
+        refreshApiPair()
+        restartSignIn()
+    }
+
+    /**
+     * The open profile is signing out (Forget account, HX112): its own pair goes with it, unless
+     * [keepPending] and the sign out is how a newly chosen pair is taken up, which then waits for the
+     * new database. A profile that is being removed passes false: nothing of it should stay.
+     */
+    suspend fun forgetApiPair(keepPending: Boolean = true) {
+        val paths = currentPaths ?: return
+        val file = ApiPairStore.file(paths.databaseDir)
+        withContext(Dispatchers.IO) {
+            if (keepPending) ApiPairStore.afterSignOut(file) else ApiPairStore.forget(paths.databaseDir)
+        }
+        refreshApiPair()
+    }
+
+    /**
+     * A new client over a new database, from a sign in step (nobody signed in): TDLib's destroy,
+     * which needs no line to Telegram, unlike a log out. The sign in method chosen is kept.
+     */
+    private suspend fun startWithNewDatabase() {
+        methodAfterRestart = method
+        logOutAsked = true
+        _auth.value = AuthState.Connecting
+        clientRetry?.let {
+            it.complete(Unit)
+            return
+        }
+        withContext(NonCancellable) {
+            runCatching { current?.destroy() }
+            runCatching { renewDatabaseMarker() }
+        }
+    }
+
+    /** The directories the running client was given (the open profile's), or null before [start]. */
     val paths: Paths? get() = currentPaths
+
+    /**
+     * The marker ([DatabaseMarker]) of the database of the profile on [folder] (null: the adopted
+     * one), from that profile's own folder, never from the folder a switch points at first; null
+     * before [start].
+     */
+    fun databaseMarkerFor(folder: String?): String? = databaseDirOf(folder)?.let(DatabaseMarker::ensure)
+
+    /** Whether the database of the profile on [folder] is one from before markers, marked [marker] ([DatabaseMarker.fromBeforeMarkers]). */
+    fun databaseFromBeforeMarkers(folder: String?, marker: String): Boolean =
+        databaseDirOf(folder)?.let { DatabaseMarker.fromBeforeMarkers(it, marker) } == true
+
+    /**
+     * The open profile's database is a new one now (a sign out, an ended session): the download
+     * rows of the old one dropped, and a new marker.
+     *
+     * In that order (review LOW): a persist that took its rows before the drop and reads the marker
+     * after the renew would tag the old database's rows with the new database's marker. With the
+     * drop first, that persist finds the rows gone when it re-checks them ([SettingsStore.saveDownloadQueue]),
+     * and one that read the marker before the renew writes the old marker, which is the truth. The
+     * rows are dropped again after the renew, so a restore that began between the two (and read the
+     * old marker) finds its rows gone and is dropped, not merged.
+     */
+    fun renewDatabaseMarker(): String? {
+        OfflineDownloads.newDatabase()
+        betweenDropAndRenew?.invoke()
+        val marker = databaseDirOf(Accounts.active.folder)?.let(DatabaseMarker::renew)
+        OfflineDownloads.dropRowsQuietly()
+        return marker
+    }
+
+    /** For tests: runs in [renewDatabaseMarker] between the drop of the rows and the renewal of the marker, where a restore can land. */
+    internal var betweenDropAndRenew: (() -> Unit)? = null
+
+    private fun databaseDirOf(folder: String?): java.io.File? =
+        basePaths?.let { AccountDirs.pathsFor(it, Profile(id = "db", folder = folder)).databaseDir }
+
+    /** The platform's own folders, which every profile's are found beside, or null before [start]. */
+    val platformPaths: Paths? get() = basePaths
+
+    /** For tests: the platform's folders without a client, so the database markers can be read. */
+    internal fun platformPathsForTest(paths: Paths?) {
+        basePaths = paths
+    }
 
     /**
      * Starts the client once per process; later calls are ignored. Each app supplies where TDLib
@@ -309,8 +521,14 @@ object Td {
             if (currentPaths != null) return
             this.device = device
             this.credentials = credentials
-            this.currentPaths = paths
+            this.basePaths = paths
+            this.currentPaths = AccountDirs.pathsFor(paths, Accounts.active)
         }
+        // Folders of profiles removed or half made before the last stop: never the open one's.
+        // Once the platform's stores and caches are registered, so their copies go too (LOW 1).
+        Accounts.book?.let { book -> scope.launch { Accounts.sweepOnceRegistered(book, paths) } }
+        // Who each profile signed in as, for the picker and the same account refused twice.
+        AccountSwitcher.current()?.attach(scope)
         scope.launch { keepClientRunning() }
         scope.launch {
             // Held up on Telegram (ConnectAdvice.waiting), counted afresh by a retry but not by a
@@ -328,10 +546,10 @@ object Td {
             // Only while the app is on view, and counted from its return: a phone that was in a
             // pocket comes back with its line down, and that is a reconnect, not a blocked network.
             val held = combine(_auth, _link, _network, connectAttempt, combine(foreground, foregroundEpoch, ::Pair)) { auth, link, network, attempt, (shown, epoch) ->
-                val up = network.status != NetworkStatus.Offline && link != TelegramLink.WaitingForNetwork
-                (shown && auth is AuthState.Ready && !link.isUp && up) to (attempt to epoch)
+                ConnectAdvice.unreachable(auth, link, network, shown) to (attempt to epoch)
             }.distinctUntilChanged().map { it.first }
-            AuthStall.watchWaiting(held, _unreachable, UNREACHABLE_MS)
+            // On a flapping line the banner stays once shown, until the line has held for UNREACHABLE_CLEAR_MS.
+            AuthStall.watchWaiting(held, _unreachable, UNREACHABLE_MS, UNREACHABLE_CLEAR_MS)
         }
         scope.launch {
             // A wait that went on too long is looked into rather than guessed at (HX23): TDLib is
@@ -374,22 +592,19 @@ object Td {
                 _connected.value = false
                 // A class whose static set up failed once answers every later use with a bare
                 // NoClassDefFoundError; the first failure is the one that says what went wrong.
-                val reason = startFailure.takeIf { e is NoClassDefFoundError } ?: describe(e)
+                // The sentence is chosen in one place, StartFailures: Windows blocking the DLL, a
+                // Linux older than the library, or the raw reason for anything not known yet.
+                val reason = startFailure.takeIf { e is NoClassDefFoundError } ?: StartFailures.describe(e)
                 if (startFailure == null) startFailure = reason
                 val retry = CompletableDeferred<Unit>()
                 clientRetry = retry
-                _auth.value = AuthState.Failed(L.errorsTdlibUnavailable(reason))
+                _auth.value = AuthState.Failed(reason)
                 retry.await()
                 clientRetry = null
                 _auth.value = AuthState.Connecting
             }
         }
     }
-
-    /** The first message in [error]'s chain of causes, or its class name when none has one. */
-    private fun describe(error: Throwable): String =
-        generateSequence(error) { it.cause }.firstNotNullOfOrNull { it.message?.takeIf(String::isNotBlank) }
-            ?: error::class.simpleName.orEmpty()
 
     /**
      * Closes the client and starts a new one over [newPaths], keeping the viewer signed in.
@@ -406,7 +621,8 @@ object Td {
      */
     suspend fun restart(newPaths: Paths, timeoutMs: Long = RESTART_TIMEOUT_MS) {
         check(currentPaths != null) { "Td.start has not been called" }
-        currentPaths = newPaths
+        basePaths = newPaths
+        currentPaths = AccountDirs.pathsFor(newPaths, Accounts.active)
         val before = _session.value?.generation
         val signal = closedSignal
         val td = current
@@ -423,20 +639,101 @@ object Td {
         }
     }
 
+    /** The live client's generation, or null between two clients. For [AccountSwitcher]'s host. */
+    internal val sessionGeneration: Long? get() = _session.value?.generation
+
+    /** How many clients have been made so far: the next one's generation is one more. */
+    internal val generationsMade: Long get() = generation.get()
+
+    /** The live client, or null between two. */
+    internal val sessions: StateFlow<TdSession?> get() = _session
+
+    /** Waits for a client of a generation other than [before]. */
+    internal suspend fun awaitSessionAfter(before: Long?) {
+        _session.first { it != null && it.generation != before }
+    }
+
+    /**
+     * Points the next client at [paths] and closes the live one (HX88's switch). Unlike
+     * [restart] it never gives up on a client that is slow to close: the client loop opens the
+     * next one only once the old one has said Closed, so two clients never hold one folder and a
+     * weak TV never has two live. A client that could not start at all is tried again over [paths].
+     *
+     * [onClosed] runs once the old client has let go and before the next one exists: the moment
+     * the stores may become the next profile's, with nothing of the old one still running.
+     */
+    internal suspend fun reopenFor(paths: Paths, onClosed: () -> Unit) {
+        val before = currentPaths ?: return
+        val td = synchronized(nextClientLock) {
+            currentPaths = paths
+            beforeNextClient = onClosed
+            current
+        }
+        try {
+            _sessionEnded.value = false
+            logOutAsked = false
+            databaseAtStart = null
+            methodAfterRestart = SignInMethod.Undecided
+            clientRetry?.let {
+                it.complete(Unit)
+                return
+            }
+            val close = closeRequest()
+            if (td != null) gate.withLock { perform(td, close) }
+        } catch (e: Throwable) {
+            // The live client was never asked to close (HX88 review, LOW 4): the next client it
+            // makes one day, after a restart or a lost connection, must open the profile still
+            // open, and must not run the switch's hook, which would move the stores to the target.
+            undoReopen(before, onClosed)
+            throw e
+        }
+    }
+
+    /** What [reopenFor] sends to close the live client; a test makes it fail. */
+    @Volatile
+    internal var closeRequest: () -> AuthStep = { AuthReducer.close() }
+
+    /** Points the next client back at [before] and drops [hook], when the hook is still the one asked for. */
+    internal fun undoReopen(before: Paths, hook: () -> Unit) {
+        synchronized(nextClientLock) {
+            if (beforeNextClient === hook) {
+                beforeNextClient = null
+                currentPaths = before
+            }
+        }
+    }
+
+    /** For tests: the hook a switch left for the next client, or null. */
+    internal val pendingSwitchHook: (() -> Unit)? get() = synchronized(nextClientLock) { beforeNextClient }
+
+    private val nextClientLock = Any()
+
+    /** What [reopenFor] asked to run between the old client's close and the next client. */
+    private var beforeNextClient: (() -> Unit)? = null
+
     private suspend fun clientLoop() = coroutineScope {
         while (isActive) {
             val closed = CompletableDeferred<Unit>()
-            val td = TdlClient.create()
-            current = td
+            // Run with the client made, under one lock, so a switch asked for meanwhile is either
+            // run here, before the next client exists, or finds this client to close.
+            val td = synchronized(nextClientLock) {
+                beforeNextClient?.let { hook ->
+                    beforeNextClient = null
+                    runCatching(hook).onFailure { e -> Logger.w(TAG, "switching the stores to the next profile failed", e) }
+                }
+                TdlClient.create().also { current = it }
+            }
             retiring = null
-            _session.value = TdSession(td, generation.incrementAndGet())
+            _session.value = TdSession(td, generation.incrementAndGet().also(FileIdScope::started))
             lastHandled = null
             method = methodAfterRestart
             methodAfterRestart = SignInMethod.Undecided
             closedSignal = closed
 
+            // Through AuthUpdates: the library can end this flow on the client's Closed without
+            // handing it on, and a Closed never heard left the next client never started.
             val updates = launch {
-                td.authorizationStateUpdates.collect { apply(td, it.authorizationState) }
+                AuthUpdates.follow(td.authorizationStateUpdates.map { it.authorizationState }) { apply(td, it) }
             }
             val folders = launch {
                 td.chatFoldersUpdates.collect { update ->
@@ -459,7 +756,7 @@ object Td {
                     // Only what a chat's grid lists: a round video or a link preview's video is
                     // found through its own entry (CP81), never added to the grid live.
                     if (!MediaMapper.isVideoContent(update.message.content)) return@collect
-                    MediaMapper.fromMessage(update.message)?.let { item ->
+                    MediaMapper.fromMessage(update.message, chatProtected = false, chatSensitive = ChatSensitivity.of(td, update.message.chatId))?.let { item ->
                         _videoChanges.tryEmit(VideoChange.Added(update.message.chatId, item))
                     }
                 }
@@ -481,12 +778,19 @@ object Td {
                     // fromCache is TDLib tidying its own storage, not anything the chat did.
                     if (update.isPermanent && !update.fromCache && update.messageIds.isNotEmpty()) {
                         _videoChanges.tryEmit(VideoChange.Removed(update.chatId, update.messageIds.toSet()))
+                        // The seek bar's own frames of a deleted video go with it (TP1).
+                        val _ = runCatching { PreviewStore.forgetMessages(update.chatId, update.messageIds.toList()) }
                     }
                 }
             }
             val options = launch {
                 td.optionUpdates.collect { update ->
                     if (update.name == "is_premium") _premium.value = (update.value as? OptionValueBoolean)?.value == true
+                    val flag = (update.value as? OptionValueBoolean)?.value == true
+                    when (update.name) {
+                        AccountSensitive.IGNORE_OPTION -> _sensitiveOption.value = _sensitiveOption.value.copy(ignores = flag)
+                        AccountSensitive.CAN_IGNORE_OPTION -> _sensitiveOption.value = _sensitiveOption.value.copy(canIgnore = flag)
+                    }
                 }
             }
             val speedLimit = launch {
@@ -504,6 +808,10 @@ object Td {
                     // for it to finish would hold the chat list back on a large account.
                     val now = TelegramLink.of(update.state)
                     if (now != _link.value) Logger.i(TAG, "connection: $now")
+                    // Back after being down: where nothing else watches the network (the desktop,
+                    // iOS), the posters that could not be fetched are asked for again (2026-12-07).
+                    if (now.isUp && !_link.value.isUp && linkWasUp) com.tmplayer.online.OnlineMetadata.current?.telegramReconnected()
+                    if (now.isUp) linkWasUp = true
                     _link.value = now
                     _connected.value = now.isUp
                     // A line is the end of any wait: what was found out about it is history.
@@ -513,7 +821,12 @@ object Td {
             // The first update may already have been emitted before we subscribed, so ask
             // once directly. Both paths go through the same mutex-guarded handler.
             val primer = launch {
-                runCatching { td.setLogVerbosityLevel(1) }
+                // TDLib's own log: logcat on Android, where it writes by itself; a file the app
+                // keeps on iOS ([KeptLog]), which has no log an app may read back.
+                val _ = KeptLog.tdlibLogPath?.let { path ->
+                    runCatching { td.setLogStream(LogStreamFile(path, KeptLog.tdlibMaxBytes, false)) }
+                }
+                val _ = runCatching { td.setLogVerbosityLevel(KeptLog.tdlibVerbosity) }
                 when (val now = td.getAuthorizationState()) {
                     is TdlResult.Success -> apply(td, now.result)
                     // Not fatal: the update flow still delivers the state. Logged because it is
@@ -532,6 +845,7 @@ object Td {
             options.cancel()
             speedLimit.cancel()
             _premium.value = false
+            _sensitiveOption.value = AccountSensitive.BLURRED
             speedLimitedAt = 0L
             folders.cancel()
             _folders.value = emptyList()
@@ -556,8 +870,24 @@ object Td {
         if (state == lastHandled) return@withLock
         lastHandled = state
 
+        // A code still awaited when the app starts is the phone route's (AuthFlow.reduce): it is
+        // kept, so a wrong number or a cancel goes back to the number, not to the choice.
+        if (state is AuthorizationStateWaitCode && method == SignInMethod.Undecided) {
+            method = SignInMethod.Phone
+            Logger.i(TAG, "a code was still awaited when the app started: back on the code step")
+        }
         val step = AuthReducer.reduce(state, method)
         Logger.i(TAG, "auth: ${state::class.simpleName} -> ${step.state::class.simpleName}")
+        // Where Telegram says it sent a code, and to which number, masked to its country code and
+        // last digits: a code that never comes is either Telegram's or a wrong number, and the log
+        // could tell neither (an iPad, 2026-11-16).
+        (step.state as? AuthState.Code)?.let { code ->
+            Logger.i(
+                TAG,
+                "code: ${code.delivery}, ${code.length} digits, next ${code.next ?: "none"}, " +
+                    "wait ${code.timeout} s, to ${PhoneMask.mask(code.phoneNumber)}",
+            )
+        }
         val ending = state is AuthorizationStateLoggingOut || state is AuthorizationStateClosing || state is AuthorizationStateClosed
         if (state is AuthorizationStateLoggingOut && !_endingSession.value) scope.launch { watchLogOut(td) }
         _endingSession.value = ending
@@ -664,7 +994,7 @@ object Td {
         delay(LOG_OUT_NUDGE_MS)
         if (td !== current || !_endingSession.value) return
         Logger.i(TAG, "logging out is slow; reopening connections")
-        runCatching { tellNetworkType(td, force = true) }
+        val _ = runCatching { tellNetworkType(td, force = true) }
         delay(LOG_OUT_GIVE_UP_MS)
         if (td !== current || !_endingSession.value) return
         Logger.i(TAG, "logging out did not finish; starting a new client")
@@ -685,16 +1015,31 @@ object Td {
             // neither a retry nor a restart could replace it. The link itself arrives as an update.
             AuthAction.RequestQrCode -> {
                 scope.launch {
-                    val result = td.requestQrCodeAuthentication(longArrayOf())
-                    // A client being replaced answers its open requests with an error; that is the
-                    // retry working, not the sign in failing.
-                    if (result is TdlResult.Failure && td === current && td !== retiring) {
+                    val retry = TransientRetry()
+                    while (true) {
+                        val result = td.requestQrCodeAuthentication(longArrayOf())
+                        // A client being replaced answers its open requests with an error; that is the
+                        // retry working, not the sign in failing.
+                        if (result !is TdlResult.Failure || td !== current || td === retiring) break
+                        // A temporary failure ("Request aborted", a timeout, a short flood wait) is
+                        // tried again quietly: the screen keeps its connecting state, never an error.
+                        val error = RuntimeException(result.message)
+                        val flood = Failures.floodWaitSeconds(result.message) ?: 0
+                        // Past the tries it keeps waiting at the cap while the failure stays temporary.
+                        val wait = retry.nextWaitMs(error)
+                            ?: TransientRetry.CAP_MS.takeIf { TransientRetry.isTransient(error) && flood <= TransientRetry.MAX_FLOOD_WAIT_S }
+                        if (wait != null) {
+                            delay(wait)
+                            if (td !== current || td === retiring) break
+                            continue
+                        }
                         // A flood wait carries its length, which the screen counts down before it
                         // offers the code again, rather than a Try again that fails the same way.
                         _auth.value = AuthState.Failed(
                             Failures.humanise(result.message),
                             Failures.floodWaitSeconds(result.message) ?: 0,
                         )
+                        break
                     }
                 }
             }
@@ -703,7 +1048,7 @@ object Td {
             // TDLib answers with Closing and then Closed, and Closed is reduced to RecreateClient
             // above: the replacement is started there, once the old client has let go of the
             // database, rather than here, where it would find the database still locked.
-            AuthAction.Close -> runCatching { td.close() }
+            AuthAction.Close -> { val _ = runCatching { td.close() } }
             AuthAction.None -> Unit
         }
     }
@@ -735,6 +1080,25 @@ object Td {
     }
 
     /**
+     * Runs a sign-in request and waits for TDLib's answer, however long it takes (no timeout, no
+     * error): with no line the request stays queued in TDLib and the screen stays in its sending
+     * state until TDLib moves on, either answering this request or moving the sign-in to its
+     * next step. Null when the step moved on before an answer; the caller then has nothing to say.
+     */
+    private suspend fun <T> submitting(block: suspend () -> TdlResult<T>): TdlResult<T>? = coroutineScope {
+        val from = _auth.value::class
+        val call = async { block() }
+        val moved = async { _auth.first { it::class != from } }
+        val answer = select<TdlResult<T>?> {
+            call.onAwait { it }
+            moved.onAwait { null }
+        }
+        call.cancel()
+        moved.cancel()
+        answer
+    }
+
+    /**
      * Sends the phone number Telegram should text. Returns null on success, an error otherwise.
      *
      * The settings argument is left at TDLib's own default: flash calls and the SMS retriever both
@@ -745,14 +1109,14 @@ object Td {
         // With no line to Telegram the request waits for one, and the button waited with it. The
         // request stays with TDLib, so if the line comes back the code is still sent and the code
         // screen follows; the viewer is told now, rather than never.
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) { td.setAuthenticationPhoneNumber(phoneNumber) }
-            ?: return L.errorsNoAnswer
+        val result = submitting { td.setAuthenticationPhoneNumber(phoneNumber) }
+            ?: return null
         return when (result) {
             is TdlResult.Success -> null
             is TdlResult.Failure -> {
                 _auth.value = AuthState.Phone(wrong = true)
                 if (result.message.contains("PHONE_NUMBER_INVALID")) {
-                    L.errorsPhoneInvalid
+                    L.errorsPhoneCheck
                 } else {
                     Failures.humanise(result.message)
                 }
@@ -771,7 +1135,7 @@ object Td {
             is TdlResult.Failure -> {
                 _auth.value = current.copy(wrong = true)
                 when {
-                    result.message.contains("PHONE_CODE_INVALID") -> L.errorsWrongCode
+                    result.message.contains("PHONE_CODE_INVALID") -> L.errorsCodeCheck
                     result.message.contains("PHONE_CODE_EXPIRED") ->
                         L.errorsCodeExpired
                     else -> Failures.humanise(result.message)
@@ -786,8 +1150,8 @@ object Td {
      */
     suspend fun submitEmailAddress(address: String): String? {
         val td = current ?: return L.errorsNotConnected
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) { td.setAuthenticationEmailAddress(address.trim()) }
-            ?: return L.errorsNoAnswer
+        val result = submitting { td.setAuthenticationEmailAddress(address.trim()) }
+            ?: return null
         return when (result) {
             is TdlResult.Success -> null
             is TdlResult.Failure -> {
@@ -801,15 +1165,15 @@ object Td {
     suspend fun submitEmailCode(code: String): String? {
         val td = current ?: return L.errorsNotConnected
         val asked = _auth.value as? AuthState.EmailCode ?: AuthState.EmailCode("")
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) {
+        val result = submitting {
             td.checkAuthenticationEmailCode(EmailAddressAuthenticationCode(code.trim()))
-        } ?: return L.errorsNoAnswer
+        } ?: return null
         return when (result) {
             is TdlResult.Success -> null
             is TdlResult.Failure -> {
                 _auth.value = asked.copy(wrong = true)
                 when {
-                    result.message.contains("CODE_INVALID") -> L.errorsWrongCode
+                    result.message.contains("CODE_INVALID") -> L.errorsCodeCheck
                     result.message.contains("CODE_EXPIRED") -> L.errorsCodeExpired
                     else -> Failures.humanise(result.message)
                 }
@@ -850,12 +1214,45 @@ object Td {
 
     private suspend fun sendParameters(td: TdlClient) {
         val paths = currentPaths ?: return
-        if (!credentials.present) {
+        val binlog = File(paths.databaseDir, "td.binlog")
+        val onDisk = runCatching { binlog.isFile }.getOrDefault(false)
+        // The viewer's own API pair (HX112): the one this database was made with, or for a new
+        // database the one asked for, which the database is bound to from then on.
+        // Read and recorded in one step under the store's lock ([ApiPairStore.forClient]). Nothing
+        // starts over a file that could not be read or a new database whose pair could not be
+        // recorded: either way the next client could open the database with the wrong api_id.
+        val pairFile = ApiPairStore.file(paths.databaseDir)
+        val pick = when (val start = withContext(Dispatchers.IO) { ApiPairStore.forClient(pairFile, credentials, onDisk) }) {
+            is ApiPairStart.Start -> start.pick
+            ApiPairStart.Damaged -> {
+                Logger.w(TAG, "the API pair file could not be read; the sign in waits for it (database on the disk: $onDisk)")
+                ownPairInUse = null
+                pairHeldFor = pairFile
+                _apiPair.value = ApiPairStatus(damaged = true)
+                _auth.value = AuthState.Failed(L.apiidDamaged, apiPair = ApiPairTrouble.Damaged)
+                return
+            }
+            ApiPairStart.Unsaved -> {
+                Logger.w(TAG, "the API pair for the new database could not be saved; not starting")
+                ownPairInUse = null
+                pairHeldFor = null
+                _auth.value = AuthState.Failed(L.apiidUnsaved, apiPair = ApiPairTrouble.Unsaved)
+                return
+            }
+        }
+        pairHeldFor = null
+        ownPairInUse = pick.own
+        _apiPair.value = ApiPairStatus(inUse = pick.record.bound, wanted = pick.record.wanted)
+        val chosen = pick.credentials
+        if (!chosen.present) {
             _auth.value = AuthState.Failed(
-                L.errorsNoApiCredentials,
+                L.errorsNoCredentials,
             )
             return
         }
+        databaseAtStart = onDisk
+        Logger.i(TAG, if (onDisk) "TDLib's database is on the disk (${binlog.length() / 1024} KB)" else "TDLib's database is not on the disk")
+        if (pick.own != null) Logger.i(TAG, "signing in with the viewer's own API ID")
         val result = td.setTdlibParameters(
             useTestDc = false,
             databaseDirectory = paths.databaseDir.absolutePath,
@@ -865,15 +1262,16 @@ object Td {
             useChatInfoDatabase = true,
             useMessageDatabase = true,
             useSecretChats = false,
-            apiId = credentials.apiId,
-            apiHash = credentials.apiHash,
+            apiId = chosen.apiId,
+            apiHash = chosen.apiHash,
             systemLanguageCode = "en",
             deviceModel = device.model,
             systemVersion = device.systemVersion,
             applicationVersion = device.appVersion,
         )
         if (result is TdlResult.Failure) {
-            _auth.value = AuthState.Failed(L.errorsTdlibParameters(result.message))
+            Logger.w(TAG, "TDLib refused its parameters: ${result.message}")
+            _auth.value = AuthState.Failed(StartFailures.describeRejected(result.message))
             return
         }
         // Both are answered from TDLib's own database, so they work with no line to Telegram:
@@ -883,12 +1281,17 @@ object Td {
     }
 
     private suspend fun onReady(td: TdlClient) {
-        // Cheap wins on a 1 GB stick: no animated stickers or presence chatter we never render.
-        runCatching {
-            td.setOption("ignore_inline_thumbnails", OptionValueBoolean(false))
-            td.setOption("disable_animated_emoji", OptionValueBoolean(true))
-            td.setOption("ignore_background_updates", OptionValueBoolean(true))
-            td.setOption("message_unload_delay", OptionValueInteger(300))
+        // TdStartOptions says why each is set; every one stays on this device.
+        val _ = runCatching {
+            for ((name, value) in TdStartOptions.ON_READY) {
+                val option = when (value) {
+                    is Boolean -> OptionValueBoolean(value)
+                    is Int -> OptionValueInteger(value.toLong())
+                    else -> continue
+                }
+                val result = td.setOption(name, option)
+                if (result is TdlResult.Failure) Logger.w(TAG, "setOption $name failed: ${result.message}")
+            }
         }
     }
 
@@ -896,8 +1299,8 @@ object Td {
     suspend fun submitPassword(password: String): String? {
         val td = current ?: return L.errorsNotConnected
         val asked = _auth.value as? AuthState.Password ?: AuthState.Password("")
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) { td.checkAuthenticationPassword(password) }
-            ?: return L.errorsNoAnswer
+        val result = submitting { td.checkAuthenticationPassword(password) }
+            ?: return null
         return when (result) {
             is TdlResult.Success -> null
             is TdlResult.Failure -> {
@@ -916,8 +1319,8 @@ object Td {
         val td = current ?: return L.errorsNotConnected
         val asked = _auth.value as? AuthState.Password ?: return null
         val pattern = asked.recoveryEmail ?: return L.loginRecoveryNoEmail
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) { td.requestAuthenticationPasswordRecovery() }
-            ?: return L.errorsNoAnswer
+        val result = submitting { td.requestAuthenticationPasswordRecovery() }
+            ?: return null
         return when (result) {
             is TdlResult.Success -> {
                 _auth.value = AuthState.PasswordRecovery(pattern)
@@ -932,8 +1335,8 @@ object Td {
         val td = current ?: return L.errorsNotConnected
         val asked = _auth.value as? AuthState.PasswordRecovery ?: return null
         val clean = code.trim()
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) { td.checkAuthenticationPasswordRecoveryCode(clean) }
-            ?: return L.errorsNoAnswer
+        val result = submitting { td.checkAuthenticationPasswordRecoveryCode(clean) }
+            ?: return null
         return when (result) {
             is TdlResult.Success -> {
                 _auth.value = asked.copy(code = clean, wrong = false)
@@ -941,7 +1344,7 @@ object Td {
             }
             is TdlResult.Failure -> {
                 _auth.value = asked.copy(wrong = true)
-                if (result.message.contains("CODE_INVALID")) L.errorsWrongCode else Failures.humanise(result.message)
+                if (result.message.contains("CODE_INVALID")) L.errorsCodeCheck else Failures.humanise(result.message)
             }
         }
     }
@@ -954,9 +1357,9 @@ object Td {
         val td = current ?: return L.errorsNotConnected
         val asked = _auth.value as? AuthState.PasswordRecovery ?: return null
         val code = asked.code ?: return null
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) {
+        val result = submitting {
             td.recoverAuthenticationPassword(code, newPassword, if (newPassword.isEmpty()) "" else hint.trim())
-        } ?: return L.errorsNoAnswer
+        } ?: return null
         return when (result) {
             is TdlResult.Success -> null
             is TdlResult.Failure -> Failures.humanise(result.message)
@@ -970,33 +1373,13 @@ object Td {
     }
 
     /**
-     * The last way in for somebody with neither the password nor a recovery email: Telegram's own
-     * account reset, which deletes the account's messages and chats. Only ever called after the
-     * screen has said exactly that and the viewer has confirmed it. A recently used account is
-     * reset only after a waiting period; Telegram then refuses with `2FA_CONFIRM_WAIT_<seconds>`,
-     * which comes back here as the sentence saying how long.
-     */
-    suspend fun resetAccount(): String? {
-        val td = current ?: return L.errorsNotConnected
-        if (_auth.value !is AuthState.Password) return null
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) { td.deleteAccount("Forgot password", "") }
-            ?: return L.errorsNoAnswer
-        return when (result) {
-            is TdlResult.Success -> null
-            is TdlResult.Failure -> SignInWaits.resetWaitSeconds(result.message)
-                ?.let { L.loginResetAccountWait(Failures.waitPhrase(it)) }
-                ?: Failures.humanise(result.message)
-        }
-    }
-
-    /**
      * Asks Telegram to reset the login email of an account it signs in by email
      * ([EmailReset.Available]). TDLib answers with a new email code state that carries the wait.
      */
     suspend fun resetEmailAddress(): String? {
         val td = current ?: return L.errorsNotConnected
-        val result = withTimeoutOrNull(SUBMIT_TIMEOUT_MS) { td.resetAuthenticationEmailAddress() }
-            ?: return L.errorsNoAnswer
+        val result = submitting { td.resetAuthenticationEmailAddress() }
+            ?: return null
         return when (result) {
             is TdlResult.Success -> null
             is TdlResult.Failure -> Failures.humanise(result.message)
@@ -1028,13 +1411,46 @@ object Td {
         return td.getPhoneNumberInfo("+$digits").valueOrNull?.country?.countryCode.orEmpty()
     }
 
-    suspend fun logOut() {
+    /**
+     * Logs the live client out of Telegram, and always comes back (GitHub #25): the answer is waited
+     * for [timeoutMs] at most, or until [skipLogOut]. Anything but [LogOutEnd.Done] means Telegram
+     * did not confirm: the account may still be signed in on its side (Devices ends it), and the
+     * caller goes on signing out on this device only. With no connection to Telegram as it is sent,
+     * the wait is the short offline one (D23), so a sign out with no network never hangs.
+     */
+    suspend fun logOut(timeoutMs: Long = LogOutWait.answerMs(offline = !_connected.value)): LogOutEnd {
         logOutAsked = true
         _auth.value = AuthState.Connecting
+        val skip = CompletableDeferred<Unit>()
+        logOutSkip = skip
+        _logOutWaiting.value = true
         // Sent whatever happens to the caller: a cancelled caller (a closing dialog's scope) left
         // the window on Connecting with TDLib still signed in, the request never sent.
-        withContext(NonCancellable) { runCatching { current?.logOut() } }
+        return try {
+            withContext(NonCancellable) {
+                LogOutWait.run(timeoutMs, skip) { current?.logOut()?.let { it is TdlResult.Success } ?: true }
+            }.also { end ->
+                // No account, number or name in it: only how the wait ended.
+                if (end != LogOutEnd.Done) Logger.w(TAG, "log out did not finish ($end); signing out on this device only")
+            }
+        } finally {
+            if (logOutSkip === skip) logOutSkip = null
+            _logOutWaiting.value = false
+        }
     }
+
+    /** "Sign out here anyway": ends the wait of a [logOut] under way. Nothing under way, nothing happens. */
+    fun skipLogOut() {
+        logOutSkip?.complete(Unit)
+    }
+
+    @Volatile
+    private var logOutSkip: CompletableDeferred<Unit>? = null
+
+    private val _logOutWaiting = MutableStateFlow(false)
+
+    /** A [logOut] is waiting for Telegram: the screens offer [skipLogOut] once it has gone on a while. */
+    val logOutWaiting: StateFlow<Boolean> = _logOutWaiting.asStateFlow()
 
     /**
      * Abandons a half-finished sign-in and goes back to the choice of method, or straight to [next].
@@ -1044,11 +1460,26 @@ object Td {
      * an attempt rather than an account, since nobody is signed in yet.
      */
     /**
-     * A new QR code on request ("Get a new code"). TDLib takes requestQrCodeAuthentication only
-     * from its first question, not while a code is up, so the sign in starts over with the QR
-     * method kept, which asks for a fresh code at once.
+     * A new QR code on request ("Get a new code"), or the QR route from the code step ("Scan a QR
+     * code instead"). TDLib takes requestQrCodeAuthentication at its first question and, with no
+     * request pending, while it waits for a sign in code, but not while a QR code is up: there the
+     * sign in starts over with the QR method kept, which asks for a fresh code at once. From the
+     * code step the request goes straight in, since starting over is a logout, and with Telegram
+     * slow to answer that held a spinner for half a minute (an iPad, 2026-11-16).
      */
-    suspend fun refreshQrCode() = restartSignIn(SignInMethod.Qr)
+    suspend fun refreshQrCode() {
+        val td = current
+        if (td != null && _auth.value is AuthState.Code) {
+            method = SignInMethod.Qr
+            methodAfterRestart = SignInMethod.Qr
+            _auth.value = AuthState.Connecting
+            when (val result = td.requestQrCodeAuthentication(longArrayOf())) {
+                is TdlResult.Success -> return
+                is TdlResult.Failure -> Logger.w(TAG, "a QR code from the code step was refused (${result.message}); starting over")
+            }
+        }
+        restartSignIn(SignInMethod.Qr)
+    }
 
     suspend fun restartSignIn(next: SignInMethod = SignInMethod.Undecided) {
         method = next
@@ -1060,7 +1491,13 @@ object Td {
             it.complete(Unit)
             return
         }
-        runCatching { current?.logOut() }
+        // TDLib never took its parameters (a refusal, or the own API pair held the start, HX112):
+        // there is no session to log out of, so the parameters are sent again instead.
+        if (gate.withLock { lastHandled }?.let(AuthReducer::neutral) == TdAuthorization.WaitParameters) {
+            replay()
+            return
+        }
+        val _ = runCatching { current?.logOut() }
     }
 
     /**
@@ -1086,7 +1523,8 @@ object Td {
         if (_auth.value !is AuthState.Connecting) {
             // On a sign in screen with no line: the client is fine, its sockets are not. Telling
             // it the network again reopens every connection at once instead of after its backoff.
-            Logger.i(TAG, "no line to Telegram; reopening connections")
+            // A stalled video's nudge comes here too, often on a line that is up: the log says which.
+            Logger.i(TAG, OpeningStall.reopenLine(_link.value))
             tellNetworkType(td, force = true)
             return
         }
@@ -1098,10 +1536,82 @@ object Td {
      * A video's bytes stopped coming ([OpeningStall.nudgeDue]): the connections reopened once, as
      * the stall sheet's Try again does, before the sheet is shown at all. TDLib's download carries
      * on over the new connections by itself.
+     *
+     * Nothing the player is reading is cancelled here: no read, and no download that is still
+     * bringing bytes. With [fileId], TDLib's count of the file's bytes is watched for
+     * [OpeningStall.ARRIVING_SAMPLE_MS] first and written to the log (what a report from a slow
+     * line needs to tell a cap from a block), and the download is dropped ([dropStalledDownload])
+     * only when [dropDownload] and nothing arrived ([OpeningStall.stillArriving]). The desktop's
+     * reads re-aim the download themselves ([com.tmplayer.player.TdByteWindow.awaitBytesAt]), so it
+     * passes false and gets the log line alone.
      */
-    fun nudgeForStream() {
-        Logger.i(TAG, "a video's bytes stopped; reopening connections")
-        scope.launch { runCatching { retryConnecting() } }
+    fun nudgeForStream(fileId: Int = 0, dropDownload: Boolean = true) {
+        Logger.i(TAG, "a video's bytes stopped${if (fileId > 0) " (file $fileId)" else ""}; reopening connections")
+        scope.launch {
+            // What TDLib says of the file first, so the log tells a dead download from a slow line.
+            if (fileId > 0) {
+                runCatching { current?.getFile(fileId) }.getOrNull()?.valueOrNull?.let { f ->
+                    Logger.i(
+                        TAG,
+                        OpeningStall.downloadStateLine(
+                            fileId = fileId,
+                            active = f.local.isDownloadingActive,
+                            completed = f.local.isDownloadingCompleted,
+                            offset = f.local.downloadOffset,
+                            prefix = f.local.downloadedPrefixSize,
+                            downloaded = f.local.downloadedSize,
+                            size = if (f.size > 0) f.size else f.expectedSize,
+                        ),
+                    )
+                }
+            }
+            // Then whether its bytes still come, however slowly: such a download is kept (HX111).
+            val arriving = if (fileId > 0) runCatching { sampleArriving(fileId) }.getOrDefault(false) else false
+            val _ = runCatching { retryConnecting() }
+            if (dropDownload && !arriving) {
+                val _ = runCatching { dropStalledDownload(fileId) }
+            }
+        }
+    }
+
+    /**
+     * Whether [fileId]'s download brings bytes over [OpeningStall.ARRIVING_SAMPLE_MS], logged with
+     * TDLib's own figures. False when there is no client or TDLib cannot say.
+     */
+    private suspend fun sampleArriving(fileId: Int): Boolean {
+        val td = current ?: return false
+        val before = td.getFile(fileId).valueOrNull ?: return false
+        delay(OpeningStall.ARRIVING_SAMPLE_MS)
+        val after = td.getFile(fileId).valueOrNull ?: return false
+        val arriving = OpeningStall.stillArriving(
+            active = after.local.isDownloadingActive,
+            before = before.local.downloadedSize,
+            after = after.local.downloadedSize,
+        )
+        val size = if (after.size > 0) after.size else after.expectedSize
+        val moved = (after.local.downloadedSize - before.local.downloadedSize).coerceAtLeast(0)
+        Logger.i(
+            TAG,
+            "file $fileId: ${after.local.downloadedSize / 1024} of ${size / 1024} KB on the disk, " +
+                "${moved / 1024} KB in ${OpeningStall.ARRIVING_SAMPLE_MS} ms, " +
+                "downloading ${after.local.isDownloadingActive}, line ${_link.value}, " +
+                "speed limited ${speedLimitedNow()}" + if (arriving) "; still arriving, so the download is kept" else "",
+        )
+        return arriving
+    }
+
+    /**
+     * Drops TDLib's download of [fileId], so that the next open asks for the bytes afresh. A
+     * download TDLib still calls active but that sends nothing (a video left part way, opened
+     * again later: "This video hasn't started", and Try again, which only reopened the connections,
+     * did the same until another video was watched) is taken by the stream's open as running, and
+     * never asked for again. A file the viewer is downloading is not ours to cancel.
+     */
+    suspend fun dropStalledDownload(fileId: Int) {
+        if (fileId <= 0 || OfflineDownloads.isDownloading(fileId)) return
+        val td = current ?: return
+        Logger.i(TAG, "dropping the stalled download of file $fileId")
+        td.cancelDownloadFile(fileId, onlyIfPending = false)
     }
 
     /**
@@ -1113,7 +1623,7 @@ object Td {
         retiring = td
         val before = _session.value?.generation
         val signal = closedSignal
-        runCatching { td.close() }
+        val _ = runCatching { td.close() }
         val replaced = withTimeoutOrNull(RESTART_TIMEOUT_MS) {
             _session.first { it != null && it.generation != before }
         }
@@ -1259,6 +1769,12 @@ object Td {
         _proxyOn.value = list.any { it.isEnabled }
     }
 
+    /**
+     * The running client, signed in or not. The iOS player plays a downloaded video from its file
+     * without waiting for the sign in (iosPlayer in gradle/ios-apple-variant.gradle.kts).
+     */
+    suspend fun awaitAnySession(): TdSession = _session.filterNotNull().first()
+
     /** Waits for an authorized client and returns the generation it belongs to. */
     suspend fun awaitAuthorizedSession(): TdSession =
         combine(_auth, _session) { auth, session ->
@@ -1285,6 +1801,17 @@ object Td {
         withTimeoutOrNull(timeoutMs) { awaitConnectedSession() }
 
     /**
+     * The live client of [owner]'s account (HX88), connected, or null: null while a switch is
+     * under way, once another profile is open, and when the client that came up meanwhile is the
+     * next profile's. Every job that writes to Telegram takes its session here, never through
+     * [awaitConnectedSessionOrNull], so a run of one profile never sends into another's account.
+     */
+    suspend fun sessionFor(owner: AccountStamp, timeoutMs: Long = CONNECT_TIMEOUT_MS): TdSession? =
+        OwnedSessions.await(owner, mayAct = { OwnedSessions.mayAct(owner) }, ownerOf = { it.owner }, timeoutMs = timeoutMs) {
+            awaitConnectedSession()
+        }
+
+    /**
      * When Telegram's flood wait expires, as a wall-clock stamp, or zero when nothing is waiting.
      *
      * Recorded rather than only humanised, so a manual Refresh can decline to make things worse.
@@ -1293,10 +1820,19 @@ object Td {
     @Volatile
     private var floodWaitUntilMs = 0L
 
+    private val _floodWaitUntil = MutableStateFlow(0L)
+
+    /**
+     * The same stamp as a flow, for the status corner that counts down to it (WP-100): zero for
+     * none. It is not cleared when the wait ends; the reader subtracts the clock.
+     */
+    val floodWaitUntil: StateFlow<Long> = _floodWaitUntil.asStateFlow()
+
     /** Records a flood wait if [message] carries one. Returns the seconds Telegram named. */
     fun noteFailure(message: String?): Int? {
         val seconds = Failures.floodWaitSeconds(message) ?: return null
         floodWaitUntilMs = System.currentTimeMillis() + seconds * 1000L
+        _floodWaitUntil.value = floodWaitUntilMs
         return seconds
     }
 
@@ -1345,11 +1881,33 @@ object Td {
     }
 
     /**
-     * Whether the video's chat still allows keeping a copy, asked again at the moment a copy would
-     * be made: a channel can turn "restrict saving content" on after a download was queued. True
-     * when Telegram cannot be reached, because the download was allowed when it was asked for.
+     * Whether Telegram lets this video leave TMPlayer's own player: kept as a copy, exported,
+     * shared, cast or opened in another app. True only when Telegram says its chat lets it be
+     * saved; fails closed, so a message that cannot be looked up, a session that is not up, a
+     * timeout and an error all answer false. A video with no message (a file on the device) is
+     * not Telegram's to restrict, so it answers true. In-app downloads use [mayKeepDownload].
      */
     suspend fun maySave(chatId: Long, messageId: Long): Boolean {
+        if (chatId == 0L || messageId == 0L) return true
+        return (lookupMedia(chatId, messageId) as? MessageLookup.Found)?.item?.canBeSaved ?: false
+    }
+
+    /**
+     * True only when Telegram answers that the video's chat now restricts saving. Unlike [maySave]
+     * an unanswered question is false here, so a flaky link never ends a cast that was allowed.
+     */
+    suspend fun restrictsSaving(chatId: Long, messageId: Long): Boolean {
+        if (chatId == 0L || messageId == 0L) return false
+        return (lookupMedia(chatId, messageId) as? MessageLookup.Found)?.item?.canBeSaved == false
+    }
+
+    /**
+     * Whether a finished in-app download may be moved into Downloads, asked at the last moment: a
+     * channel can turn "restrict saving content" on after a download was queued. True when Telegram
+     * cannot be reached, because the download was allowed when it was asked for and must not be
+     * lost to a dropped connection. Not for sharing or handing out: that is [maySave].
+     */
+    suspend fun mayKeepDownload(chatId: Long, messageId: Long): Boolean {
         if (chatId == 0L || messageId == 0L) return true
         return runCatching { refreshMedia(chatId, messageId) }.getOrNull()?.canBeSaved ?: true
     }
@@ -1411,6 +1969,17 @@ object Td {
     }
 
     /**
+     * The Telegram datacenter [fileId] is kept in (1 to 5), for the playback details (EG-F61), or
+     * null when TDLib has no remote id for it or the id does not say. TDLib exposes no datacenter
+     * field; it is read from the remote id ([com.tmplayer.player.FileDatacenter]). A local call,
+     * no network.
+     */
+    suspend fun remoteDatacenter(fileId: Int): Int? {
+        val td = current ?: return null
+        return com.tmplayer.player.FileDatacenter.of(td.getFile(fileId).valueOrNull?.remote?.id)
+    }
+
+    /**
      * Deletes one downloaded file and leaves the rest of the cache alone.
      *
      * This is what the Downloads screen removes a row with. `deleteFile` only touches the copy on
@@ -1419,7 +1988,7 @@ object Td {
      */
     suspend fun deleteFile(fileId: Int) {
         val td = current ?: return
-        runCatching { td.deleteFile(fileId) }
+        val _ = runCatching { td.deleteFile(fileId) }
     }
 
     /**
@@ -1481,7 +2050,7 @@ object Td {
      */
     suspend fun clearPicturesAndPreviews() {
         val td = current ?: return
-        runCatching {
+        val _ = runCatching {
             td.optimizeStorage(
                 size = 0,
                 ttl = Int.MAX_VALUE,
@@ -1553,7 +2122,7 @@ object Td {
      */
     suspend fun trimStorage(maxBytes: Long = cacheCeilingBytes()) {
         val td = current ?: return
-        runCatching {
+        val _ = runCatching {
             td.optimizeStorage(
                 size = maxBytes,
                 ttl = CACHE_TTL_SECONDS,
@@ -1576,7 +2145,7 @@ object Td {
      */
     suspend fun cancelDownload(fileId: Int) {
         val td = current ?: return
-        runCatching { td.cancelDownloadFile(fileId, onlyIfPending = false) }
+        val _ = runCatching { td.cancelDownloadFile(fileId, onlyIfPending = false) }
     }
 
     /**
@@ -1602,7 +2171,11 @@ object Td {
 
     suspend fun myId(): Long {
         cachedMyId.takeIf { it != 0L }?.let { return it }
-        val id = client.getMe().valueOrNull?.id ?: return 0L
+        val session = _session.value ?: return 0L
+        val id = session.client.getMe().valueOrNull?.id ?: return 0L
+        // Kept only while that client is still the live one (HX88): an answer of the client that
+        // was closing for a switch never becomes the next profile's id.
+        if (!session.isCurrent()) return 0L
         cachedMyId = id
         return id
     }
@@ -1611,15 +2184,12 @@ object Td {
     suspend fun me(session: TdSession): Account? {
         val user = session.client.getMe().valueOrNull ?: return null
         if (!session.isCurrent()) return null
-        val name = listOf(user.firstName, user.lastName)
-            .filter { it.isNotBlank() }
-            .joinToString(" ")
-            .ifBlank { "Telegram" }
-        return Account(
-            name = name,
+        return Account.of(
+            firstName = user.firstName,
+            lastName = user.lastName,
             username = user.usernames?.activeUsernames?.firstOrNull().orEmpty(),
-            miniThumbnail = user.profilePhoto?.minithumbnail?.data,
-            photoFileId = user.profilePhoto?.small?.id ?: 0,
+            phoneNumber = user.phoneNumber,
+            photo = user.profilePhoto,
         )
     }
 
@@ -1656,8 +2226,9 @@ object Td {
     /** How long a signed in session goes without a line before [unreachable] says so. */
     private const val UNREACHABLE_MS = 20_000L
 
-    /** How long a typed answer (a number, an email) waits for Telegram before the screen says so. */
-    private const val SUBMIT_TIMEOUT_MS = 20_000L
+    /** How long the line must stay up before the "can't reach Telegram" banner goes: a blink does not clear it. */
+    private const val UNREACHABLE_CLEAR_MS = 3_000L
+
 
     /** Past this a proxy is not answering, whatever TDLib is still doing about it. */
     private const val PING_TIMEOUT_MS = 15_000L
@@ -1667,10 +2238,13 @@ object Td {
 
     /**
      * What TMPlayer is allowed to keep on disk before the oldest of it starts going, measured
-     * against the disk it is actually installed on. See [CacheShelf.ceiling].
+     * against the disk it is actually installed on. See [CacheShelf.ceiling]. Every profile shares
+     * it: the open one gets what the sleeping ones' caches leave ([AccountRules.sharedCeiling]).
      */
-    fun cacheCeilingBytes(): Long = currentPaths?.let { CacheShelf.ceiling(it.disk().totalBytes) }
-        ?: CacheShelf.MAX_CEILING_BYTES
+    fun cacheCeilingBytes(): Long = AccountRules.sharedCeiling(
+        currentPaths?.let { CacheShelf.ceiling(it.disk().totalBytes) } ?: CacheShelf.MAX_CEILING_BYTES,
+        sleepingCacheBytes,
+    )
 
     /** A month. Anything untouched for longer is not a cache, it is a leak. */
     private const val CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
@@ -1704,6 +2278,8 @@ object Td {
 class TdSession internal constructor(
     val client: TdlClient,
     val generation: Long,
+    /** The profile open when this client was made (HX88): the one whose account it is. */
+    val owner: AccountStamp = Accounts.stamp,
 ) {
     fun isCurrent(): Boolean = Td.isCurrent(this)
 }
@@ -1714,9 +2290,32 @@ data class Account(
     val username: String,
     val miniThumbnail: ByteArray?,
     val photoFileId: Int,
+    /** TDLib's big profile photo (640 px), 0 with none: the Settings header draws this one, never [photoFileId] scaled up. */
+    val bigPhotoFileId: Int = 0,
+    /** The number as TDLib gives it (digits, no plus), empty when Telegram hides it. */
+    val phoneNumber: String = "",
 ) {
     override fun equals(other: Any?) = other is Account && other.name == name &&
-        other.username == username && other.photoFileId == photoFileId
+        other.username == username && other.photoFileId == photoFileId &&
+        other.bigPhotoFileId == bigPhotoFileId && other.phoneNumber == phoneNumber
 
-    override fun hashCode() = name.hashCode() * 31 + photoFileId
+    override fun hashCode() = (name.hashCode() * 31 + photoFileId) * 31 + bigPhotoFileId
+
+    companion object {
+        /** The account of a TDLib user's fields; the file ids are 0 when the user has no profile photo. */
+        fun of(
+            firstName: String,
+            lastName: String,
+            username: String,
+            phoneNumber: String,
+            photo: dev.g000sha256.tdl.dto.ProfilePhoto?,
+        ): Account = Account(
+            name = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "Telegram" },
+            username = username,
+            miniThumbnail = photo?.minithumbnail?.data,
+            photoFileId = photo?.small?.id ?: 0,
+            bigPhotoFileId = photo?.big?.id ?: 0,
+            phoneNumber = phoneNumber,
+        )
+    }
 }

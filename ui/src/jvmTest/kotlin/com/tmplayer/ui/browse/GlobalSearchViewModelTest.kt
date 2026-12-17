@@ -1,5 +1,7 @@
 package com.tmplayer.ui.browse
 
+import com.tmplayer.data.AddedChats
+import com.tmplayer.data.AddedChoice
 import com.tmplayer.data.AllChatsCursor
 import com.tmplayer.data.AllChatsPage
 import com.tmplayer.data.ChatGate
@@ -29,6 +31,8 @@ class GlobalSearchViewModelTest {
 
     @Before fun setUp() {
         Dispatchers.setMain(dispatcher)
+        // Process wide, and another test class may have left a choice of chats behind.
+        AddedChats.set(AddedChoice())
         ChatGate.set(null)
     }
 
@@ -154,6 +158,36 @@ class GlobalSearchViewModelTest {
         assertEquals(listOf(40L), model.state.value.groups.map { it.lead.messageId })
     }
 
+    /**
+     * HX98 (2026-12-03): "harbour notes" found the small captioned copy, and the large file named
+     * as a release (one word to Telegram) answers only "harbour.notes". The release spellings were
+     * asked only when the first answer was empty, so the big file never showed.
+     */
+    @Test
+    fun `the release spellings are asked beside a first answer, so the big release-named file shows`() = runTest(dispatcher) {
+        val small = video(10, "Harbour Notes 720p.mp4").copy(sizeBytes = 300L * 1024 * 1024)
+        val big = video(11, "Harbour.Notes.2023.2160p.mkv").copy(sizeBytes = 9L * 1024 * 1024 * 1024)
+        val spelledSource = VideoSearchSource { query, cursor, filters ->
+            asked += query to filters
+            when {
+                cursor.videoOffset == "w2" -> AllChatsPage(emptyList(), done)
+                query == "harbour notes" -> AllChatsPage(listOf(small), AllChatsCursor(videoOffset = "w2", documentDone = true))
+                query == "harbour.notes" -> AllChatsPage(listOf(big), done)
+                query == "harbour_notes" -> throw IllegalStateException("spelling failed")
+                else -> AllChatsPage(emptyList(), done)
+            }
+        }
+        val model = GlobalSearchViewModel(spelledSource, known = { emptyList() }, work = dispatcher, settleMs = 0)
+        model.type("harbour notes")
+        advanceUntilIdle()
+        val shown = model.state.value.shown.flatMap { g -> g.copies.map { it.messageId } }.toSet()
+        assertTrue("the big file shows: $shown", 11L in shown)
+        assertTrue("the small copy stays: $shown", 10L in shown)
+        // A failed spelling is not the search failing, and the next pages are the words' own.
+        assertEquals(null, model.state.value.error)
+        assertEquals(listOf("harbour notes", "harbour_notes", "harbour.notes", "harbour notes"), asked.map { it.first })
+    }
+
     @Test
     fun `a quality or a sort never asks again, a chat type does`() = runTest(dispatcher) {
         val model = GlobalSearchViewModel(source, known = { emptyList() }, work = dispatcher, settleMs = 0)
@@ -232,5 +266,123 @@ class GlobalSearchViewModelTest {
         val first = model.state.value.groups.first().lead
         assertFalse(model.check(first))
         assertFalse(model.state.value.groups.any { g -> g.copies.any { it.messageId == 1L } })
+    }
+    private fun withLookup(answer: suspend (MediaItem) -> com.tmplayer.data.MessageLookup?) = object : VideoSearchSource {
+        override suspend fun page(query: String, cursor: AllChatsCursor, filters: SearchFilters) = source.page(query, cursor, filters)
+        override suspend fun lookup(item: MediaItem) = answer(item)
+    }
+
+    @Test
+    fun `an unreachable lookup opens the page and keeps the card`() = runTest(dispatcher) {
+        val model = GlobalSearchViewModel(
+            withLookup { com.tmplayer.data.MessageLookup.Unreachable },
+            known = { emptyList() }, work = dispatcher, settleMs = 0,
+        )
+        model.type("harbour")
+        advanceUntilIdle()
+        val before = model.state.value.groups.size
+        assertTrue(before > 0)
+        assertTrue(model.check(model.state.value.groups.first().lead))
+        assertEquals(before, model.state.value.groups.size)
+    }
+
+    @Test
+    fun `a gone lookup still removes the card and a found one keeps it`() = runTest(dispatcher) {
+        val model = GlobalSearchViewModel(
+            withLookup { item ->
+                if (item.messageId == 1L) com.tmplayer.data.MessageLookup.Gone(com.tmplayer.data.GoneReason.Deleted)
+                else com.tmplayer.data.MessageLookup.Found(item)
+            },
+            known = { emptyList() }, work = dispatcher, settleMs = 0,
+        )
+        model.type("harbour")
+        advanceUntilIdle()
+        val groups = model.state.value.groups
+        val first = groups.first { g -> g.copies.any { it.messageId == 1L } }.lead
+        val other = groups.first { g -> g.copies.none { it.messageId == 1L } }.lead
+        assertTrue(model.check(other))
+        assertFalse(model.check(first))
+        assertFalse(model.state.value.groups.any { g -> g.copies.any { it.messageId == 1L } })
+    }
+
+    @Test
+    fun `a lookup that does not answer in time opens the page after the bound`() = runTest(dispatcher) {
+        val model = GlobalSearchViewModel(
+            withLookup { kotlinx.coroutines.awaitCancellation() },
+            known = { emptyList() }, work = dispatcher, settleMs = 0,
+        )
+        model.type("harbour")
+        advanceUntilIdle()
+        val before = model.state.value.groups.size
+        assertTrue(model.check(model.state.value.groups.first().lead))
+        assertEquals(before, model.state.value.groups.size)
+        assertTrue(testScheduler.currentTime >= VideoSearchSource.CHECK_MS)
+    }
+    @Test
+    fun `a page that fails to load says so, is not asked again by scrolling, and Try again asks once more`() = runTest(dispatcher) {
+        var failSecond = true
+        var calls = 0
+        val twoPages = VideoSearchSource { query, cursor, _ ->
+            calls++
+            when {
+                cursor.videoOffset.isEmpty() ->
+                    AllChatsPage((1L..14L).map { video(it, "Harbour.Part.$it.2019.1080p.mkv") }, AllChatsCursor(videoOffset = "2", documentDone = true))
+                failSecond -> throw java.io.IOException("down")
+                else -> AllChatsPage(listOf(video(50, "Harbour.End.2021.1080p.mkv")), done)
+            }
+        }
+        val model = GlobalSearchViewModel(twoPages, known = { emptyList() }, work = dispatcher, settleMs = 0)
+        model.type("harbour")
+        advanceUntilIdle()
+        assertFalse(model.state.value.moreFailed)
+        model.loadMore()
+        advanceUntilIdle()
+        assertTrue(model.state.value.moreFailed)
+        assertFalse(model.state.value.loadingMore)
+        assertEquals(14, model.state.value.groups.size)
+        // Scrolling to the end again does not loop on a dead line.
+        val asked = calls
+        model.loadMore()
+        advanceUntilIdle()
+        assertEquals(asked, calls)
+        failSecond = false
+        model.retryMore()
+        advanceUntilIdle()
+        assertFalse(model.state.value.moreFailed)
+        assertEquals(15, model.state.value.groups.size)
+        assertTrue(model.state.value.endReached)
+    }
+
+    @Test
+    fun `temporary Chats scope restores prior chatType and does not persist unless a filter chip is tapped`() = runTest(dispatcher) {
+        val persistedWrites = mutableListOf<SearchFilters>()
+        val model = GlobalSearchViewModel(
+            source = { _, cursor, _ -> AllChatsPage(emptyList(), cursor.copy(videoDone = true, documentDone = true)) },
+            known = { emptyList() },
+            settleMs = 0,
+            work = dispatcher,
+        )
+        model.restoreFilters(SearchFilters(chatType = SearchChatType.People))
+        model.onFiltersChanged = { persistedWrites += it }
+
+        // Temporary scope to Channels from the Chats top bar: active state changes, nothing written to disk.
+        model.setChatsFirst(true, SearchChatType.Channels)
+        assertTrue(model.state.value.chatsFirst)
+        assertEquals(SearchChatType.Channels, model.state.value.filters.chatType)
+        assertEquals(SearchChatType.People, model.persistedFilters.chatType)
+        assertTrue(persistedWrites.isEmpty())
+
+        // Leaving Chats scope for global search restores the viewer's prior People filter without disk churn.
+        model.setChatsFirst(false)
+        assertFalse(model.state.value.chatsFirst)
+        assertEquals(SearchChatType.People, model.state.value.filters.chatType)
+        assertTrue(persistedWrites.isEmpty())
+
+        // Explicitly changing chatType inside search persists the viewer's choice and keeps it after leaving scope.
+        model.setChatsFirst(true, SearchChatType.Channels)
+        model.setFilters(model.state.value.filters.copy(chatType = SearchChatType.Groups))
+        assertEquals(listOf(SearchFilters(chatType = SearchChatType.Groups)), persistedWrites)
+        model.setChatsFirst(false)
+        assertEquals(SearchChatType.Groups, model.state.value.filters.chatType)
     }
 }

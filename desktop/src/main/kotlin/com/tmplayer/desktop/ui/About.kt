@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.ui
 
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -12,9 +13,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -28,7 +27,10 @@ import androidx.compose.ui.unit.dp
 import com.tmplayer.desktop.os.OpenExternal
 import com.tmplayer.i18n.L
 import com.tmplayer.ui.about.About
-import com.tmplayer.ui.components.SettingsDividerStart
+import com.tmplayer.ui.components.liveMessage
+import com.tmplayer.ui.components.PressOutlinedButton
+import com.tmplayer.ui.components.PressIconButton
+import androidx.compose.ui.platform.testTag
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Tone
@@ -61,7 +63,7 @@ internal fun SubPageTitle(title: String, backLabel: String, onBack: () -> Unit) 
     ) {
         val interactions = remember { MutableInteractionSource() }
         BarTooltip(backLabel, "Esc", below = true) {
-            IconButton(
+            PressIconButton(
                 onClick = onBack,
                 interactionSource = interactions,
                 modifier = Modifier.keyboardRing(interactions, CircleShape),
@@ -78,9 +80,9 @@ internal fun SubPageTitle(title: String, backLabel: String, onBack: () -> Unit) 
  * read the same offline.
  */
 @Composable
-internal fun AboutContent(view: AboutView, version: String, supporter: Boolean, onRead: () -> Unit) {
+internal fun AboutContent(view: AboutView, version: String, supporter: Boolean, onRead: () -> Unit, supporterSince: Long = 0L) {
     when (view) {
-        AboutView.Links -> Links(version, supporter, onRead)
+        AboutView.Links -> Links(version, supporter, supporterSince, onRead)
         AboutView.Notices -> Notices()
     }
 }
@@ -95,10 +97,12 @@ internal fun AboutPage(version: String, supporter: Boolean = false, onBack: () -
 }
 
 @Composable
-private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
+private fun Links(version: String, supporter: Boolean, supporterSince: Long, onRead: () -> Unit) {
     val s = LocalStrings.current
     var supporting by remember { mutableStateOf(false) }
-    if (supporting) SupportPopup(from = "about", onClose = { supporting = false })
+    if (supporting) SupportPopup(onClose = { supporting = false })
+    val sponsor = com.tmplayer.ui.sponsor.LocalSponsor.current
+    val supportShown = com.tmplayer.ui.about.rememberSupportGroupShown()
 
     // The mark and the name, then the version and the licence under them, in line with the rows.
     Column(
@@ -108,22 +112,38 @@ private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
         com.tmplayer.ui.components.BrandLockup(size = com.tmplayer.ui.components.BrandSize.Large)
         Spacer(Modifier.size(4.dp))
         // Clicked seven times, it shows the developer rows in Settings (see DevOptions).
+        val info = rememberDesktopVersion()
+        val copier = com.tmplayer.ui.components.rememberVersionCopier(info)
         Text(
-            "${s.settingsVersion} $version",
+            if (copier.copied) s.aboutVersionCopied else "${s.settingsVersion} $version",
             style = MaterialTheme.typography.titleMedium,
             color = Tone.text,
-            modifier = Modifier.clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = DevOptions::tap,
-            ),
+            // A pointer-only easter egg: no Tab stop, which would sit there with no mark on it.
+            // A click also copies the version details for support (WP-104); the popover's footer is
+            // the keyboard's way to the same text.
+            modifier = Modifier.focusProperties { canFocus = false }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { DevOptions.tap(); copier.copy() },
+                )
+                .liveMessage()
+                .testTag(com.tmplayer.ui.components.VERSION_FOOTER_TAG),
         )
+        val state = com.tmplayer.ui.components.rememberVersionState()
+        com.tmplayer.ui.components.versionStateText(state)?.let { words ->
+            Text(
+                words,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (state is com.tmplayer.data.VersionState.Available) Tone.caution else Tone.muted,
+                modifier = Modifier.testTag(com.tmplayer.ui.components.VERSION_NOTE_TAG),
+            )
+        }
         Text(About.LICENCE, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
         Text(About.WARRANTY, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
     }
-
-    SettingsColumn(Modifier.padding(vertical = 4.dp), dividerStart = SettingsDividerStart) {
-        About.groups(version, supporter = supporter).forEachIndexed { index, group ->
+    SettingsColumn(Modifier.padding(vertical = 4.dp)) {
+        About.groups(version, support = supportShown, supporter = supporter).forEachIndexed { index, group ->
             Group(group.title)
             // TMDB's logo with its notice, smaller than TMPlayer's own mark; the support group's
             // note says it is voluntary. Both sit over the group's card, in line with its words.
@@ -144,7 +164,7 @@ private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CoffeeButton(onClick = { OpenExternal.browse(About.COFFEE) })
-                    OutlinedButton(onClick = { OpenExternal.browse(About.SPONSORS) }) { Text(s.supportSponsorGithub) }
+                    PressOutlinedButton(onClick = { OpenExternal.browse(About.SPONSORS) }) { Text(s.supportSponsorGithub) }
                 }
             }
             // The notices lead the first group: they are read here, not in a browser.
@@ -152,7 +172,17 @@ private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
                 Action(s.aboutNoticesTitle, s.aboutNoticesDetail, TmIcons.List, onClick = onRead)
             }
             if (group.support) {
-                Action(s.aboutShowQr, s.aboutShowQrDetail, TmIcons.Favorite) { supporting = true }
+                // The sponsor sheet (S4a, its code for a phone is a press away); the old window
+                // where no shell host is drawn. Nothing that pays under the kids lock or a PIN.
+                if (sponsor == null) {
+                    Action(s.aboutShowQr, s.aboutShowQrDetail, TmIcons.Favorite) { supporting = true }
+                } else if (sponsor.available) {
+                    Action(
+                        if (supporter) About.SUPPORT_THANKS_TITLE else About.SUPPORT_TITLE,
+                        s.supportPlaceCard,
+                        TmIcons.Favorite,
+                    ) { sponsor.openFromSettings() }
+                }
             }
             group.links.forEach { link ->
                 Action(
@@ -160,6 +190,7 @@ private fun Links(version: String, supporter: Boolean, onRead: () -> Unit) {
                     if (link.url == About.PRIVACY) s.settingsPrivacyComputer else link.detail,
                     iconFor(link, group),
                     end = RowEnd.External,
+                    service = link.service,
                 ) { OpenExternal.browse(link.url) }
             }
         }
@@ -173,7 +204,7 @@ private fun iconFor(link: About.Link, group: About.Group): ImageVector = when {
     link.url == About.LEGAL -> TmIcons.Gavel
     link.url.startsWith("mailto:") -> TmIcons.Email
     link.url.endsWith("/discussions") -> TmIcons.ChatsMany
-    link.url.contains("t.me/tmplayerapp") -> TmIcons.Channel
+    link.url.contains("t.me/tmplayer_chat") -> TmIcons.Channel
     link.url.contains("t.me/") -> TmIcons.Group
     link.url == com.tmplayer.ui.onboarding.Onboarding.TRANSLATE_URL -> TmIcons.Language
     group.support -> TmIcons.Favorite

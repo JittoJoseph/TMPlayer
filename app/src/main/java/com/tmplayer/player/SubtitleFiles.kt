@@ -1,5 +1,10 @@
 package com.tmplayer.player
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,12 +19,20 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import com.tmplayer.data.ChatSubtitleLoad
+import com.tmplayer.data.ChatSubtitleLoaded
 import com.tmplayer.i18n.L
+import com.tmplayer.online.SubtitleSwap
 import com.tmplayer.online.SubtitleText
+import com.tmplayer.player.browse.SubtitleBrowser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InputStream
 import java.util.Locale
 
 /**
@@ -53,11 +66,63 @@ class SubtitleFiles(
      */
     var onCastFile: ((file: File, mimeType: String, label: String) -> Boolean)? = null
 
+    /** Told when the viewer chose a file of their own or one from the chat, not an online one: any remembered online pick ends (HX25). */
+    var onViewerChose: (() -> Unit)? = null
+
+    /** Told of each file put over the video (loaded from the phone or fetched online), for its handover to another player. */
+    var onAttached: ((File) -> Unit)? = null
+
+    /** True while the viewer drags the scrub bar or swipes to scrub: a growing subtitle's swap waits ([SubtitleSwap]). */
+    var isScrubbing: () -> Boolean = { false }
+
+    private var lastSwapAt = 0L
+    private var swapWaiting: Job? = null
+
     /** The id of the file just loaded, until its track shows up and is selected. */
     private var pending: Pair<String, String>? = null
 
+    /** Told of each file the viewer loaded from the device (the phone's picker or the browser): the copy as UTF-8 and the name shown, for remembering it for the video. */
+    var onFilePicked: ((File, String) -> Unit)? = null
+
+    /** The names of the files laid over this video that came from the device, for the picker's marker. */
+    private val fromDevice = mutableSetOf<String>()
+
+    /** Whether the track called [label] is a file loaded from the device (or one remembered from before). */
+    fun isFromDevice(label: String?): Boolean = label != null && label in fromDevice
+
     private val picker = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) load(uri)
+    }
+
+    private var permissionDone: ((Boolean) -> Unit)? = null
+
+    private val storagePermission = activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        permissionDone?.invoke(granted)
+        permissionDone = null
+    }
+
+    /**
+     * Asks for the read permission the file browser needs on Android 12 and earlier; [done] runs
+     * with whether it is held. Never asked on Android 13 and later, where it does nothing, and never
+     * for all files access (`MANAGE_EXTERNAL_STORAGE`, which Google Play keeps for file managers).
+     */
+    fun requestStorageAccess(done: (Boolean) -> Unit) {
+        val access = com.tmplayer.player.browse.StorageRoots.access(activity)
+        if (access.granted || !access.askable) {
+            done(access.granted)
+            return
+        }
+        permissionDone = done
+        runCatching { storagePermission.launch(android.Manifest.permission.READ_EXTERNAL_STORAGE) }
+            .onFailure {
+                permissionDone = null
+                done(false)
+            }
+    }
+
+    /** Loads a file the browser listed, checked again just now ([SubtitleBrowser.resolveFile]). */
+    fun loadPath(file: SubtitleBrowser.Resolved) {
+        loadFrom({ file.name }, { SubtitleBrowser.openChecked(file.path) })
     }
 
     /** Opens the document picker. Every file is offered; the extension is checked on the way back. */
@@ -76,6 +141,7 @@ class SubtitleFiles(
     fun item(video: Uri): Media3Item = Media3Item.Builder()
         .setUri(video)
         .setSubtitleConfigurations(loaded.toList())
+        // profile-notifications: the player's sessionMetadata(), private while the profile is hidden
         .setMediaMetadata(metadata)
         .build()
 
@@ -100,18 +166,111 @@ class SubtitleFiles(
     }
 
     /** A subtitle already on the disk as UTF-8, such as one downloaded from online, loaded as is. */
-    fun attachFile(file: File, label: String) {
+    fun attachFile(file: File, label: String, fromDevice: Boolean = false) {
         val mime = ExternalSubtitle.mimeTypeOf(ExternalSubtitle.extensionOf(file.name))
         if (mime == null) {
             say(L.onlineNoticeUnreadable)
             return
         }
+        if (fromDevice) this.fromDevice += label
         attach(Copy.Done(file, mime), label)
     }
 
+    /**
+     * A subtitle that grows (SubMaker's translation): the file loaded under [label] before is
+     * swapped for [file] in place, so the track list keeps one entry, and the item is rebuilt at
+     * the current position as for any loaded file. Loaded like [attachFile] when there is none yet.
+     */
+    fun replaceFile(file: File, label: String) {
+        val mime = ExternalSubtitle.mimeTypeOf(ExternalSubtitle.extensionOf(file.name))
+        if (mime == null) {
+            say(L.onlineNoticeUnreadable)
+            return
+        }
+        val at = loaded.indexOfFirst { it.label == label }
+        if (at < 0) {
+            attach(Copy.Done(file, mime), label)
+            return
+        }
+        val exo = player() ?: return
+        val video = exo.currentMediaItem?.localConfiguration?.uri ?: return
+        val id = loaded[at].id ?: "external-${at + 1}"
+        loaded[at] = Media3Item.SubtitleConfiguration.Builder(Uri.fromFile(file))
+            .setMimeType(mime)
+            .setLabel(label)
+            .setId(id)
+            .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+            .build()
+        if (onCastFile?.invoke(file, mime, label) == true) return
+        pending = id to label
+        // The swap rebuilds the item, which rebuffers a streamed video: it waits for a quiet moment
+        // (not buffering, not scrubbing, or paused), and is made at most once a minute. A newer file
+        // that arrives meanwhile is already in [loaded], so the one swap carries the latest.
+        if (swapWaiting?.isActive == true) return
+        if (quietNow()) {
+            swapIn()
+        } else {
+            swapWaiting = activity.lifecycleScope.launch {
+                while (isActive) {
+                    delay(SubtitleSwap.RECHECK_MS)
+                    if (player() == null) return@launch
+                    if (quietNow()) {
+                        swapIn()
+                        return@launch
+                    }
+                }
+            }
+        }
+    }
+
+    /** Whether the player may be rebuilt now, by [SubtitleSwap]. */
+    private fun quietNow(): Boolean {
+        val exo = player() ?: return false
+        return SubtitleSwap.swapNow(
+            nowMs = android.os.SystemClock.elapsedRealtime(),
+            lastSwapMs = lastSwapAt,
+            buffering = exo.playbackState == Player.STATE_BUFFERING,
+            scrubbing = isScrubbing(),
+            paused = !exo.playWhenReady && exo.playbackState == Player.STATE_READY,
+        )
+    }
+
+    private fun swapIn() {
+        val exo = player() ?: return
+        val video = exo.currentMediaItem?.localConfiguration?.uri ?: return
+        lastSwapAt = android.os.SystemClock.elapsedRealtime()
+        exo.setMediaItem(item(video), exo.currentPosition)
+        if (exo.playbackState == Player.STATE_IDLE) exo.prepare()
+    }
+
+    /**
+     * A subtitle file posted in the video's chat, already downloaded and read ([ChatSubtitleLoad]):
+     * written under the cache as UTF-8 (a MicroDVD `.sub` as SubRip) and laid over the video like a
+     * picked one. [handover] is false for a chat or message that withholds saving: the file plays
+     * here and is never remembered for another app. Returns false when it could not be written.
+     */
+    fun attachChat(loaded: ChatSubtitleLoaded.Ready, chatId: Long, hit: ChatSubtitles.Hit, handover: Boolean): Boolean {
+        var extension = loaded.extension
+        var text = loaded.text
+        if (extension == "sub") {
+            val fps = player()?.videoFormat?.frameRate?.let { FrameRates.plausible(it).toDouble() }?.takeIf { it > 0 } ?: ExternalSubtitle.DEFAULT_FPS
+            text = ExternalSubtitle.microDvdToSrt(text, fps)
+            extension = "srt"
+        }
+        val mime = ExternalSubtitle.mimeTypeOf(extension) ?: return false
+        val file = ChatSubtitleLoad.write(File(activity.cacheDir, "subtitles"), chatId, hit, loaded, text, extension) ?: return false
+        val _ = runCatching { onViewerChose?.invoke() }
+        attach(Copy.Done(file, mime), loaded.label, handover)
+        return true
+    }
+
     private fun load(uri: Uri) {
+        loadFrom({ displayName(uri) }, { activity.contentResolver.openInputStream(uri) })
+    }
+
+    private fun loadFrom(nameOf: () -> String?, open: () -> InputStream?) {
         activity.lifecycleScope.launch {
-            val name = withContext(Dispatchers.IO) { displayName(uri) } ?: L.tracksFileFallbackName
+            val name = withContext(Dispatchers.IO) { nameOf() } ?: L.tracksFileFallbackName
             val extension = ExternalSubtitle.extensionOf(name)
             if (!ExternalSubtitle.accepts(name)) {
                 say(L.tracksChooseFile)
@@ -119,16 +278,21 @@ class SubtitleFiles(
             }
             // Read on the main thread before the copy: the player belongs to it.
             val fps = player()?.videoFormat?.frameRate?.let { FrameRates.plausible(it).toDouble() }?.takeIf { it > 0 } ?: ExternalSubtitle.DEFAULT_FPS
-            val copied = withContext(Dispatchers.IO) { runCatching { copy(uri, name, extension, fps) }.getOrNull() }
+            val copied = withContext(Dispatchers.IO) { runCatching { copy(open, name, extension, fps) }.getOrNull() }
             when (copied) {
                 null -> say(L.tracksFileUnreadable(name))
                 is Copy.Refused -> say(copied.reason)
-                is Copy.Done -> attach(copied, name)
+                is Copy.Done -> {
+                    val _ = runCatching { onViewerChose?.invoke() }
+                    fromDevice += name
+                    attach(copied, name)
+                    val _ = runCatching { onFilePicked?.invoke(copied.file, name) }
+                }
             }
         }
     }
 
-    private fun attach(copy: Copy.Done, name: String) {
+    private fun attach(copy: Copy.Done, name: String, handover: Boolean = true) {
         val exo = player() ?: return
         val video = exo.currentMediaItem?.localConfiguration?.uri ?: return
         val id = "external-${loaded.size + 1}"
@@ -140,9 +304,11 @@ class SubtitleFiles(
             .build()
         if (onCastFile?.invoke(copy.file, copy.mimeType, name) == true) {
             // Kept in [loaded] for when the video comes back here; the cast shows it now.
+            if (handover) { val _ = runCatching { onAttached?.invoke(copy.file) } }
             say(L.tracksFileLoaded(name))
             return
         }
+        if (handover) { val _ = runCatching { onAttached?.invoke(copy.file) } }
         pending = id to name
         exo.setMediaItem(item(video), exo.currentPosition)
         if (exo.playbackState == Player.STATE_IDLE) exo.prepare()
@@ -154,8 +320,8 @@ class SubtitleFiles(
         data class Refused(val reason: String) : Copy
     }
 
-    private fun copy(uri: Uri, name: String, extension: String, fps: Double): Copy {
-        val bytes = activity.contentResolver.openInputStream(uri)?.use { input ->
+    private fun copy(open: () -> InputStream?, name: String, extension: String, fps: Double): Copy {
+        val bytes = open()?.use { input ->
             val out = java.io.ByteArrayOutputStream()
             val chunk = ByteArray(16 * 1024)
             while (true) {
@@ -169,6 +335,10 @@ class SubtitleFiles(
             out.toByteArray()
         } ?: return Copy.Refused(L.tracksFileUnopenable)
         val folder = File(activity.cacheDir, "subtitles").apply { mkdirs() }
+        // A name of its own, because the file is remembered for the video's handover to another player:
+        // the next video's "1.srt" must not become this one's. The folder keeps the newest few.
+        val stamp = System.currentTimeMillis()
+        trimFolder(folder)
         // Written back as UTF-8 whatever it arrived in: Media3 reads these formats as UTF-8, and
         // an older .srt saved in a Windows code page would otherwise lose every accented letter.
         // A file that is not Unicode is read in the code page of the language its name gives
@@ -179,16 +349,28 @@ class SubtitleFiles(
         val text = SubtitleText.decode(bytes, named ?: Locale.getDefault().language)
         val mime = ExternalSubtitle.mimeTypeOf(extension)
         if (mime != null) {
-            val file = File(folder, "${loaded.size + 1}.$extension")
+            val file = File(folder, "${stamp}-${loaded.size + 1}.$extension")
             file.writeText(text)
             return Copy.Done(file, mime)
         }
         if (!ExternalSubtitle.isMicroDvd(text)) {
             return Copy.Refused(L.tracksFileVobsub)
         }
-        val file = File(folder, "${loaded.size + 1}.srt")
+        val file = File(folder, "${stamp}-${loaded.size + 1}.srt")
         file.writeText(ExternalSubtitle.microDvdToSrt(text, fps))
         return Copy.Done(file, ExternalSubtitle.MIME_SUBRIP)
+    }
+
+    /** Keeps the copies of loaded files bounded: the oldest go once there are more than [KEEP_COPIES]. */
+    private fun trimFolder(folder: File) {
+        val _ = runCatching {
+            val files = folder.listFiles { f -> f.isFile }?.sortedBy { it.lastModified() } ?: return
+            files.take((files.size - KEEP_COPIES + 1).coerceAtLeast(0)).forEach { it.delete() }
+        }
+    }
+
+    private companion object {
+        const val KEEP_COPIES = 40
     }
 
     private fun displayName(uri: Uri): String? = runCatching {
@@ -197,3 +379,90 @@ class SubtitleFiles(
         }
     }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
 }
+
+/**
+ * Whether an app answers the system document picker ([Intent.ACTION_OPEN_DOCUMENT], any openable
+ * file), so a line that loads a subtitle file is shown only where it can open something (WP-81):
+ * the television's DocumentsUI is there on some boxes and missing on most sticks. The manifest
+ * lists the intent under `queries`, so Android 11 and later answers truthfully.
+ *
+ * Android TV builds ship `com.android.tv.frameworkpackagestubs`, which answers the intent with a
+ * screen that only says no app can do it (Chromecast with Google TV, the Mi TV Stick): an answer
+ * from that package counts as none (PB2-08).
+ */
+fun documentPickerAvailable(context: Context): Boolean =
+    documentRoute(context, openDocumentIntent()) != DocumentRoute.None
+
+/** The picker intent [documentPickerAvailable] and Restore ask about: any openable file. */
+fun openDocumentIntent(): Intent =
+    Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+
+/** The save-as intent Back up and Save logs ask about, for a file of [mime]. */
+fun createDocumentIntent(mime: String): Intent =
+    Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime)
+
+/** How a document intent is sent so the TV stubs cannot answer it. See [documentRoute]. */
+sealed interface DocumentRoute {
+    /** Nothing real answers: use the Download folder. */
+    data object None : DocumentRoute
+
+    /** Send the intent to [packageName] only. */
+    data class Pinned(val packageName: String) : DocumentRoute
+
+    /** Several apps could answer: show the system chooser, with the stubs left out. */
+    data class Choose(val excluded: List<ComponentName>) : DocumentRoute
+}
+
+/**
+ * How to launch [intent] (a document picker or save-as) without landing on a TV stub, which
+ * launches without throwing and shows "no app can perform this action". Decided from the
+ * apps' own flags, never from a package name an app can pick:
+ * - a system app (or an updated one) that answers is pinned;
+ * - else exactly one other app is pinned;
+ * - else several other apps get the chooser, minus the stubs;
+ * - else [DocumentRoute.None].
+ */
+fun documentRoute(context: Context, intent: Intent): DocumentRoute = runCatching {
+    val found = context.packageManager.queryIntentActivities(intent, 0).mapNotNull { it.activityInfo }
+    val (stubs, real) = found.partition { isPickerStub(it.packageName) }
+    val system = real.firstOrNull {
+        val flags = it.applicationInfo?.flags ?: 0
+        flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+    }
+    when {
+        system != null -> DocumentRoute.Pinned(system.packageName)
+        real.isEmpty() -> DocumentRoute.None
+        real.map { it.packageName }.distinct().size == 1 -> DocumentRoute.Pinned(real.first().packageName)
+        else -> DocumentRoute.Choose(stubs.map { ComponentName(it.packageName, it.name) })
+    }
+}.getOrDefault(DocumentRoute.None)
+
+/** [target] sent the way [route] says: pinned, or wrapped in a chooser (Android 7 and later; older launch it as is). */
+fun routed(target: Intent, route: DocumentRoute): Intent = when (route) {
+    is DocumentRoute.Pinned -> target.setPackage(route.packageName)
+    is DocumentRoute.Choose ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && route.excluded.isNotEmpty()) {
+            Intent.createChooser(target, null).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, route.excluded.toTypedArray())
+        } else {
+            target
+        }
+    DocumentRoute.None -> target
+}
+
+/**
+ * [ActivityResultContracts.CreateDocument] sent by [route], which the caller sets just before
+ * each launch. A chooser hands the picked app's result back, so the uri is read as usual.
+ */
+class DocumentCreate(mime: String) : ActivityResultContracts.CreateDocument(mime) {
+    var route: DocumentRoute = DocumentRoute.None
+    override fun createIntent(context: Context, input: String): Intent = routed(super.createIntent(context, input), route)
+}
+
+/** [ActivityResultContracts.OpenDocument] sent by [route]; see [DocumentCreate]. */
+class DocumentOpen : ActivityResultContracts.OpenDocument() {
+    var route: DocumentRoute = DocumentRoute.None
+    override fun createIntent(context: Context, input: Array<String>): Intent = routed(super.createIntent(context, input), route)
+}
+
+/** A package that answers system intents with a "no app can do this" screen only. See [documentPickerAvailable]. */
+fun isPickerStub(packageName: String): Boolean = packageName.endsWith(".frameworkpackagestubs")

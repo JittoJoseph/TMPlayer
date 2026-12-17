@@ -10,6 +10,8 @@ local.properties
 *.keystore
 *.jks
 keystore.properties
+# Release files built and signed here (scripts/release-local.sh)
+/dist/local-release/
 
 # IDE
 .idea/
@@ -18,6 +20,8 @@ keystore.properties
 
 # Misc
 captures/
+# Packages from scripts/linux-local.sh and scripts/windows-vm (CI writes the same folder)
+/dist/
 .DS_Store
 
 # Python bytecode from the scripts in scripts/
@@ -38,3 +42,22 @@ private/
 !.dev.vars.example
 .env*
 !.env.example
+.pnpm-store/
+
+# Local scratch, never committed
+/40.raw
+/notes.txt
+/issue-images/
+/seo-data/
+/.playwright-mcp/
+/.claude/worktrees/
+/.claude/settings.local.json
+/*.zip
+
+# Bug report logs people send (may hold chat names and ids): never commit
+issues-logs/
+tmplayer-logs-*.txt
+
+# graphify code graph (local, rebuilt with: graphify update .)
+graphify-out/
+hs_err_pid*.log

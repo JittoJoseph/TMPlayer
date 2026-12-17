@@ -8,10 +8,15 @@ import android.widget.FrameLayout
 import androidx.fragment.app.FragmentActivity
 import com.tmplayer.R
 import com.tmplayer.data.FormFactor
+import com.tmplayer.data.WatchLaterRecord
+import com.tmplayer.data.WatchedStore
+import com.tmplayer.ui.DrainMainLooperRule
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -21,6 +26,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
+import java.nio.file.Files
 import java.time.Duration
 
 /**
@@ -32,9 +38,29 @@ import java.time.Duration
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PlayerMoreRenderTest {
 
+    /** A state write left on the looper must not silence Compose for the next test (HX92). */
+    @get:Rule
+    val drain = DrainMainLooperRule()
+
     @After
     fun tearDown() {
         FormFactor.override(false)
+    }
+
+    /** "Add to a list" for the page's shots: two lists, the video already in the first. */
+    private val listTarget: PlayerListTarget by lazy {
+        val dir = Files.createTempDirectory("tm-more-lists").toFile().also { it.deleteOnExit() }
+        val lists = WatchedStore(WatchedStore.openDataStore(dir.resolve(WatchedStore.FILE_NAME))).lists
+        val record = WatchLaterRecord(
+            chatId = -100, messageId = 4, fileId = 7, title = "Night Train S01E04", fileName = "Night.Train.S01E04.mp4", chatTitle = "Chat",
+            sizeBytes = 1_000, durationSec = 60, mimeType = "video/mp4", addedAt = 0,
+        )
+        runBlocking {
+            val weekend = lists.create("Weekend")
+            lists.create("Tutorials")
+            if (weekend != null) lists.add(weekend.id, record)
+        }
+        PlayerListTarget(record, lists) {}
     }
 
     private fun idle(ms: Long = 1000) {
@@ -46,7 +72,7 @@ class PlayerMoreRenderTest {
         }
     }
 
-    private fun panel(tv: Boolean, shapes: Boolean, name: String, sideways: Boolean = true): FakeHost {
+    private fun panel(tv: Boolean, shapes: Boolean, name: String, sideways: Boolean = true, page: ((PlayerMorePanel) -> Unit)? = null): FakeHost {
         FormFactor.override(tv)
         val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
         activity.setTheme(R.style.Theme_TMPlayer_Player)
@@ -57,9 +83,13 @@ class PlayerMoreRenderTest {
         // A stand-in for the picture, so the panel's shade and edge show against something.
         root.setBackgroundColor(0xFF2F4F6F.toInt())
         root.findViewById<View>(R.id.status_overlay).visibility = View.GONE
-        val host = FakeHost(tv, sideways)
+        val host = FakeHost(tv, sideways, listTarget)
         val panel = PlayerMorePanel(activity, root, host)
-        if (shapes) panel.openOnShapes() else panel.open()
+        when {
+            page != null -> page(panel)
+            shapes -> panel.openOnShapes()
+            else -> panel.open()
+        }
         activity.setContentView(root)
         idle(1000)
         assertTrue(panel.isOpen)
@@ -124,11 +154,26 @@ class PlayerMoreRenderTest {
                 panel(tv = true, shapes = shapes, name = "more-tv$page-${theme.second}.png")
             }
         }
+        // Rotate picture (#34) and Player volume (#33), dark only: the same frame as the shapes'.
+        val pages = listOf<Pair<String, (PlayerMorePanel) -> Unit>>(
+            "rotate" to { it.openOnRotation() },
+            "volume" to { it.openOnVolume() },
+            "lists" to { it.openOnLists() },
+        )
+        for ((page, open) in pages) {
+            RuntimeEnvironment.setQualifiers("$phoneSideways-night-xhdpi")
+            panel(tv = false, shapes = false, name = "more-phone-land-$page-dark.png", page = open)
+            RuntimeEnvironment.setQualifiers("$phoneUpright-night-xhdpi")
+            panel(tv = false, shapes = false, name = "more-phone-port-$page-dark.png", sideways = false, page = open)
+            RuntimeEnvironment.setQualifiers("$television-night-xhdpi")
+            panel(tv = true, shapes = false, name = "more-tv-$page-dark.png", page = open)
+        }
     }
 
-    /** A paused video from a message, a sleep timer running, Volume boost on and the picture zoomed. */
-    class FakeHost(override val tv: Boolean, private val sideways: Boolean) : PlayerMoreHost {
+    /** A paused video from a message, a sleep timer running, Volume boost on, the picture zoomed and turned, Player volume at 35%. */
+    class FakeHost(override val tv: Boolean, private val sideways: Boolean, private val target: PlayerListTarget? = null) : PlayerMoreHost {
         var closings = 0
+        override fun addToList() = target
         override fun title() = "Night Train S01E04"
         override fun sideways() = sideways
         override fun phoneEntries() = PlayerMenu.phoneEntries(
@@ -141,6 +186,11 @@ class PlayerMoreRenderTest {
             stereo = true,
             // Pinched larger, so the phone's shots show Reset zoom under the shape.
             zoomed = true,
+            reportStutter = true,
+            copyLinkAtTime = true,
+            rotatePicture = true,
+            playerVolume = true,
+            addToList = target != null,
         )
         override fun zoomDetail() = "135%"
         override fun tvEntries() = PlayerMenu.tvEntries(
@@ -149,6 +199,11 @@ class PlayerMoreRenderTest {
             markWatched = true,
             stereo = true,
             pictureShape = true,
+            reportStutter = true,
+            copyLinkAtTime = true,
+            rotatePicture = true,
+            playerVolume = true,
+            addToList = target != null,
         )
         override fun shape() = VideoScale.entries.getOrElse(3) { VideoScale.Fit }
         override fun speed() = 1.25f
@@ -159,6 +214,8 @@ class PlayerMoreRenderTest {
         override fun volumeBoost() = true
         override fun nightMode() = false
         override fun evenVolume() = true
+        override fun playerVolume() = 35
+        override fun pictureRotation() = 90
         override fun sleepDetail() = "23 minutes left"
         override fun sleepChoice() = 30
         override fun loop(): AbLoop? = null

@@ -1,11 +1,21 @@
 // The pieces every player menu and sheet is made of: the desktop's dropdown (Menu, Entry), the
 // side panel More options opens on the desktop and the TV (Panel), the phone's full-screen sheet
-// (PhoneSheet, ChoiceRow) and Picker, which is one or the other by skin.
-import { Show, createEffect, on, onCleanup, onMount, type JSX } from 'solid-js'
+// (PhoneSheet, ChoiceRow) and Picker, which is one or the other by skin; the "?" sheet of keys
+// (ShortcutsSheet) and the Go to a time prompt (TimePrompt).
+import { For, Show, createEffect, createSignal, on, onCleanup, onMount, type JSX } from 'solid-js'
 import { ArrowLeft02Icon, Cancel01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { Icon, type IconData } from '../ui/Icon'
+import { ServiceBadge, BADGE_SIZE } from '../ui/ServiceBadge'
+import type { ServiceId } from '../ui/services'
 import { t } from '../i18n'
 import { form } from '../form'
+import { sheetGroups, type SheetRow } from './playerKeys'
+import { MAX_TIME_TEXT, parseTime } from './timeEntry'
+import './keys.css'
+
+type Key = Parameters<typeof t>[0]
+/** A catalog key held as a plain string (the key table is pure and names them so). */
+const say = (key: string, params?: Record<string, string>) => t(key as Key, params)
 
 /** The skin in use: the phone's, the desktop's or the TV's. */
 export const variant = () => (form() === 'phone' ? 'phone' : form() === 'tv' ? 'tv' : 'desktop')
@@ -75,7 +85,7 @@ export function Panel(props: { title: string; page: string; onClose: () => void;
                             <h2>{props.title}</h2>
                         </button>
                     </Show>
-                    <button type="button" class="pc-sheet-close" aria-label={t('common.close')} onClick={props.onClose}>
+                    <button type="button" class="pc-sheet-close" aria-label={t('common.close')} title={t('common.close')} onClick={props.onClose}>
                         <Icon icon={Cancel01Icon} size={22} />
                     </button>
                 </div>
@@ -120,21 +130,21 @@ export function menuKeys(e: KeyboardEvent, el: HTMLElement) {
 }
 
 /** One line of a desktop menu: an 18 px slot for the tick or an icon, the words (a quieter line under them if given), a quiet figure at the end. */
-export function Entry(props: { text: string; detail?: string; trailing?: string; icon?: IconData; checked?: boolean; disabled?: boolean; onClick: () => void }) {
+export function Entry(props: { text: string; detail?: string; trailing?: string; above?: boolean; textAbove?: boolean; icon?: IconData; service?: ServiceId; checked?: boolean; disabled?: boolean; onClick: () => void }) {
     return (
         <button type="button" role={props.checked !== undefined ? 'menuitemradio' : 'menuitem'} aria-checked={props.checked} class="pc-entry" disabled={props.disabled} onClick={props.onClick}>
             <span class="pc-entry-lead">
-                <Show when={props.checked} fallback={props.icon ? <Icon icon={props.icon} size={18} /> : null}>
+                <Show when={props.checked} fallback={props.service ? <ServiceBadge service={props.service} size={BADGE_SIZE.line} /> : props.icon ? <Icon icon={props.icon} size={18} /> : null}>
                     <Icon icon={Tick02Icon} size={18} />
                 </Show>
             </span>
-            <Show when={props.detail} fallback={<span class="pc-entry-text">{props.text}</span>}>
+            <Show when={props.detail} fallback={<span class="pc-entry-text" classList={{ 'pc-above': props.textAbove }}>{props.text}</span>}>
                 <span class="pc-entry-text pc-entry-two">
                     {props.text}
                     <small class="pc-entry-detail">{props.detail}</small>
                 </span>
             </Show>
-            <Show when={props.trailing}><span class="pc-entry-trail">{props.trailing}</span></Show>
+            <Show when={props.trailing}><span class="pc-entry-trail" classList={{ 'pc-above': props.above }}>{props.trailing}</span></Show>
         </button>
     )
 }
@@ -184,7 +194,7 @@ export function PhoneSheet(props: { title: string; note?: string; onClose: () =>
             <div ref={el} class={`pc-sheet ${props.class ?? ''}`} role="dialog" aria-label={props.title}>
                 <div class="pc-sheet-head">
                     <Show when={props.onBack}>
-                        <button type="button" class="pc-sheet-close" aria-label={t('common.back')} onClick={props.onBack!}>
+                        <button type="button" class="pc-sheet-close" aria-label={t('common.back')} title={t('common.back')} onClick={props.onBack!}>
                             <Icon icon={ArrowLeft02Icon} size={24} />
                         </button>
                     </Show>
@@ -192,7 +202,7 @@ export function PhoneSheet(props: { title: string; note?: string; onClose: () =>
                         <h2>{props.title}</h2>
                         <Show when={props.note}><p>{props.note}</p></Show>
                     </div>
-                    <button type="button" class="pc-sheet-close" aria-label={t('common.close')} onClick={props.onClose}>
+                    <button type="button" class="pc-sheet-close" aria-label={t('common.close')} title={t('common.close')} onClick={props.onClose}>
                         <Icon icon={Cancel01Icon} size={24} />
                     </button>
                 </div>
@@ -203,14 +213,18 @@ export function PhoneSheet(props: { title: string; note?: string; onClose: () =>
 }
 
 /** One line of a picker: ChoiceRow on a phone (radio, 56 px), Entry on the desktop. */
-export function Choice(props: { text: string; detail?: string; on?: boolean; icon?: IconData; phone: boolean; disabled?: boolean; onClick: () => void }) {
+export function Choice(props: { text: string; detail?: string; above?: boolean; on?: boolean; icon?: IconData; service?: ServiceId; phone: boolean; disabled?: boolean; onClick: () => void }) {
     return (
-        <Show when={props.phone} fallback={<Entry text={props.text} detail={props.detail} checked={props.icon ? undefined : !!props.on} icon={props.icon} disabled={props.disabled} onClick={props.onClick} />}>
+        <Show when={props.phone} fallback={<Entry text={props.text} detail={props.detail} textAbove={props.above} checked={props.icon ? undefined : !!props.on} icon={props.icon} service={props.service} disabled={props.disabled} onClick={props.onClick} />}>
             <button type="button" class="pc-choice" role={props.icon ? 'button' : 'radio'} aria-checked={props.icon ? undefined : !!props.on} disabled={props.disabled} onClick={props.onClick}>
                 <Show when={props.icon} fallback={<span class="pc-radio" />}>
-                    <span class="pc-choice-icon"><Icon icon={props.icon!} size={22} /></span>
+                    <span class="pc-choice-icon">
+                        <Show when={props.service} fallback={<Icon icon={props.icon!} size={22} />}>
+                            <ServiceBadge service={props.service!} size={BADGE_SIZE.line} />
+                        </Show>
+                    </span>
                 </Show>
-                <Show when={props.detail} fallback={<span>{props.text}</span>}>
+                <Show when={props.detail} fallback={<span classList={{ 'pc-above': props.above }}>{props.text}</span>}>
                     <span class="pc-choice-text">
                         {props.text}
                         <small>{props.detail}</small>
@@ -218,5 +232,119 @@ export function Choice(props: { text: string; detail?: string; on?: boolean; ico
                 </Show>
             </button>
         </Show>
+    )
+}
+
+/** A line's keys as the sheet prints them: the catalog's words, or the keys spelt out after Cmd or Ctrl. */
+function keysOf(row: SheetRow): string {
+    if (row.keys) {
+        const params = Object.fromEntries(Object.entries(row.keys.params ?? {}).map(([name, key]) => [name, say(key)]))
+        return say(row.keys.key, params)
+    }
+    return row.mod ? `${say(row.mod)}+${row.text ?? ''}` : (row.text ?? '')
+}
+
+/**
+ * The "?" sheet (PlayerKeys.sheetGroups): every key the web player answers, in the desktop app's
+ * four groups, read from the same table the keys are (playerKeys.ts), so it cannot promise a key
+ * the player lacks. The Close button takes the keyboard; Escape or a click outside closes it.
+ */
+export function ShortcutsSheet(props: { mac: boolean; onClose: () => void }) {
+    const groups = sheetGroups(props.mac)
+    return (
+        <div class="pc-sheet-scrim shortcuts" onClick={(e) => e.target === e.currentTarget && props.onClose()}>
+            <div
+                class="pc-sheet pc-shortcuts"
+                role="dialog"
+                aria-label={t('player.shortcuts')}
+                ref={(el) => queueMicrotask(() => el.querySelector<HTMLElement>('.pc-sheet-close')?.focus({ preventScroll: true }))}
+            >
+                <div class="pc-sheet-head">
+                    <div><h2>{t('player.shortcuts')}</h2></div>
+                    <button type="button" class="pc-sheet-close" aria-label={t('common.close')} title={t('common.close')} onClick={props.onClose}>
+                        <Icon icon={Cancel01Icon} size={24} />
+                    </button>
+                </div>
+                <div class="pc-shortcuts-body">
+                    <For each={groups}>
+                        {(g) => (
+                            <section>
+                                <h3>{say(g.group)}</h3>
+                                <For each={g.rows}>
+                                    {(row) => (
+                                        <div class="pc-key-row">
+                                            <span>{say(row.what)}</span>
+                                            <kbd>{keysOf(row)}</kbd>
+                                        </div>
+                                    )}
+                                </For>
+                                <Show when={g.note}>{(note) => <p class="pc-key-note">{say(note())}</p>}</Show>
+                            </section>
+                        )}
+                    </For>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+/**
+ * Go to a time (Cmd or Ctrl+G, and Playback options): a time typed the way it is said, read by
+ * timeEntry.ts. Enter goes; text that is no place in this video says so under the field and the
+ * prompt stays, so the viewer can mend it rather than start again. Escape or Cancel closes it.
+ * The field's label is where the video is and how long it is, as the desktop's is.
+ */
+export function TimePrompt(props: { position: number; duration: number; clock: (s: number) => string; onGo: (seconds: number) => void; onClose: () => void }) {
+    const [text, setText] = createSignal('')
+    const [refused, setRefused] = createSignal(false)
+    let field!: HTMLInputElement
+    const length = () => (Number.isFinite(props.duration) && props.duration > 0 ? props.duration : 0)
+    const go = () => {
+        const at = parseTime(text(), Math.round(length() * 1000), Math.round(props.position * 1000))
+        if (at === null) {
+            setRefused(true)
+            field.focus({ preventScroll: true })
+            return
+        }
+        props.onGo(at / 1000)
+    }
+    onMount(() => queueMicrotask(() => field.focus({ preventScroll: true })))
+    const where = () => (length() ? `${props.clock(props.position)} / ${props.clock(length())}` : props.clock(props.position))
+    return (
+        <div class="pc-sheet-scrim still" onClick={(e) => e.target === e.currentTarget && props.onClose()}>
+            <form
+                class="pc-still pc-time-prompt"
+                role="dialog"
+                aria-label={t('player.go_to_time')}
+                onSubmit={(e) => (e.preventDefault(), go())}
+                on:keydown={(e: KeyboardEvent) => {
+                    // The prompt has the keyboard while it is up: no key reaches the player behind it
+                    // (a listener on the form itself, so it runs before the player's on the document).
+                    e.stopPropagation()
+                    if (e.key === 'Escape') (e.preventDefault(), props.onClose())
+                }}
+            >
+                <h2>{t('player.go_to_time')}</h2>
+                <label class="pc-time-field" classList={{ refused: refused() }}>
+                    <span>{where()}</span>
+                    <input
+                        ref={field}
+                        type="text"
+                        autocomplete="off"
+                        enterkeyhint="go"
+                        spellcheck={false}
+                        maxLength={MAX_TIME_TEXT}
+                        aria-invalid={refused()}
+                        value={text()}
+                        onInput={(e) => (setText(e.currentTarget.value), setRefused(false))}
+                    />
+                    <small role={refused() ? 'alert' : undefined}>{refused() ? t('player.go_to_time_invalid') : t('player.go_to_time_hint')}</small>
+                </label>
+                <div class="pc-still-actions">
+                    <button type="button" class="pc-sheet-button" onClick={props.onClose}>{t('common.cancel')}</button>
+                    <button type="submit" class="pc-sheet-button primary">{t('common.ok')}</button>
+                </div>
+            </form>
+        </div>
     )
 }

@@ -2,7 +2,8 @@
 // throttle, a refused key, a missing key, and that the key is only ever sent to TMDB.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createHandler, FOUND_TTL, MISS_TTL, type Deps } from './handler.ts'
+import { commonsAddress, commonsLogoPath, createHandler, FOUND_TTL, IMAGE_HOSTS, MISS_TTL, type Deps } from './handler.ts'
+import { MATCHER_VERSION } from './match.ts'
 
 const KEY = 'test-key-123'
 const ORIGIN = 'https://web.example'
@@ -136,6 +137,26 @@ test('an answer is kept and asked for once; the cache key is the cleaned title',
     assert.equal(m.calls.length, 1)
 })
 
+test('a miss is kept under the matcher version: an older one is asked again, a found answer is not versioned', async () => {
+    const m = mock(() => j({ results: [] }))
+    const handle = createHandler(m.deps)
+    await get(handle, '/tmdb/poster?k=film&t=Nothing+Here&y=2022')
+    const keys = [...m.cache.keys()]
+    assert.equal(keys.length, 1)
+    assert.match(keys[0] ?? '', new RegExp(`[?&]m=${MATCHER_VERSION}(&|$)`))
+    const again = await get(handle, '/tmdb/poster?k=film&t=Nothing+Here&y=2022')
+    assert.equal(again.headers.get('x-poster-cache'), 'hit')
+    // A miss written by an older matcher sits under another key and is not read.
+    const stale = mock(() => j({ results: [] }))
+    const old = keys[0]?.replace(`m=${MATCHER_VERSION}`, `m=${MATCHER_VERSION - 1}`) ?? ''
+    stale.cache.set(old, j({ match: false }))
+    const r = await get(createHandler(stale.deps), '/tmdb/poster?k=film&t=Nothing+Here&y=2022')
+    assert.equal(r.headers.get('x-poster-cache'), 'miss')
+    const found = mock(() => j({ results: [film(2, 'Clap', 2022)] }))
+    await get(createHandler(found.deps), '/tmdb/poster?k=film&t=Clap&y=2022')
+    assert.ok([...found.cache.keys()].every((k) => !k.includes('m=')))
+})
+
 test('a server error is tried once more after a second, then not cached', async () => {
     let n = 0
     const m = mock(() => (n++ < 1 ? j({}, 500) : j({ results: [film(2, 'Clap', 2022)] })))
@@ -250,8 +271,14 @@ test('the extras: genres, length, rating, age rating, directors, cast in order, 
         cast: [{ name: 'First', role: 'Big Buck', photo: null }, { name: 'Second', role: 'Frank', photo: '/second0123.jpg' }],
         trailer: 'trailer1',
         ended: false,
+        seasonList: [],
+        next: null,
         imdb: 'tt1254207',
         logo: null,
+        seasonGroup: null,
+        listedSeasons: [],
+        listedNext: null,
+        groupsRead: true,
     })
     assert.match(m.calls[0].searchParams.get('append_to_response')!, /credits,videos,release_dates/)
     assert.match(r.headers.get('cache-control')!, new RegExp(`s-maxage=${FOUND_TTL}`))
@@ -294,4 +321,302 @@ test('extras: nothing is kept for a failure, a missing title is kept as a miss, 
     assert.equal(ok.calls.length, 1, 'the second answer comes from the cache')
     assert.equal((await get(h, '/tmdb/extras?k=film&id=abc')).status, 400)
     assert.equal((await get(createHandler(ok.deps), '/tmdb/extras?k=film&id=2', {})).status, 503)
+})
+
+test('an IMDb id in the words is found once and names the film, with the data\'s own title', async () => {
+    const m = mock((u) => {
+        if (u.pathname.endsWith('/find/tt0111161')) return j({ movie_results: [{ id: 278 }], tv_results: [] })
+        if (u.pathname.endsWith('/movie/278')) return j(film(278, 'The Shawshank Redemption', 1994))
+        return j({}, 500)
+    })
+    const handle = createHandler(m.deps)
+    const r = await get(handle, '/tmdb/poster?k=film&t=clip&i=tt0111161')
+    assert.equal(r.status, 200)
+    const body = (await r.json()) as { match: boolean; title: string }
+    assert.equal(body.match, true)
+    assert.equal(body.title, 'The Shawshank Redemption')
+    assert.equal(m.calls.filter((u) => u.pathname.includes('/find/')).length, 1)
+    assert.equal(m.calls.filter((u) => u.pathname.includes('/search/')).length, 0)
+})
+
+test('an IMDb id TMDB does not know, or a malformed one, falls back to the title search', async () => {
+    const m = mock((u) => (u.pathname.includes('/find/') ? j({ movie_results: [], tv_results: [] }) : u.pathname.endsWith('/search/movie') ? j({ results: [film(2, 'Clap', 2022)] }) : j({}, 500)))
+    const handle = createHandler(m.deps)
+    const r = await get(handle, '/tmdb/poster?k=film&t=Clap&y=2022&i=tt0000000')
+    assert.equal(((await r.json()) as { id: string }).id, '2')
+    const bad = await get(handle, '/tmdb/poster?k=film&t=Clap&y=2022&i=tt12')
+    assert.equal(bad.status, 200)
+    assert.equal(m.calls.filter((u) => u.pathname.includes('/find/')).length, 1)
+})
+
+// HX24: the chat's language hints (h=) reach the pick, and the cache key carries them only when present.
+const bigg = () => [
+    { ...show(1, 'Bigg Boss', 2017), original_language: 'ta' },
+    { ...show(2, 'Bigg Boss', 2018), original_language: 'ml' },
+    { ...show(3, 'Bigg Boss', 2017), original_language: 'te' },
+    { ...show(4, 'Bigg Boss', 2013), original_language: 'kn' },
+]
+const biggAnswer = (u: URL) => (u.pathname.endsWith('/search/tv') ? j({ results: bigg() }) : j({}, 500))
+
+test('h= breaks a tie between shows of one name toward the chat language', async () => {
+    const plain = await get(createHandler(mock(biggAnswer).deps), '/tmdb/poster?k=show&t=Bigg+Boss&s=1')
+    assert.equal(((await plain.json()) as { id: string }).id, '1')
+    const hinted = await get(createHandler(mock(biggAnswer).deps), '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=ml')
+    assert.equal(((await hinted.json()) as { id: string }).id, '2')
+    // The file's own language word outweighs the chat's.
+    const own = await get(createHandler(mock(biggAnswer).deps), '/tmdb/poster?k=show&t=Bigg+Boss&s=1&l=te&h=ml')
+    assert.equal(((await own.json()) as { id: string }).id, '3')
+})
+
+test('garbage and huge h= are ignored, not an error', async () => {
+    for (const h of ['', 'zzz', '%00', 'ml%2Cta%2Cte%2Chi%2Ckn', 'x'.repeat(50_000), '../..']) {
+        const r = await get(createHandler(mock(biggAnswer).deps), `/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=${h}`)
+        assert.equal(r.status, 200, h)
+    }
+    // Only the first four codes count: the fifth (kn) is dropped, the answer is the ml show.
+    const five = await get(createHandler(mock(biggAnswer).deps), '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=hi,hr,ml,fr,kn')
+    assert.equal(((await five.json()) as { id: string }).id, '2')
+    const none = await get(createHandler(mock(biggAnswer).deps), '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=kn')
+    assert.equal(((await none.json()) as { id: string }).id, '4')
+})
+
+test('the cache key holds hints only when there are some, and a renamed chat asks again', async () => {
+    const m = mock(biggAnswer)
+    const handle = createHandler(m.deps)
+    await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1')
+    const plainKeys = [...m.cache.keys()]
+    assert.equal(plainKeys.length, 1)
+    assert.ok(!plainKeys[0].includes('h='), 'the old key is unchanged when no hint is sent')
+    assert.equal((await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=')).headers.get('x-poster-cache'), 'hit', 'an empty h is the old key')
+    const hinted = await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=ml')
+    assert.equal(hinted.headers.get('x-poster-cache'), 'miss')
+    assert.equal((await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=ml')).headers.get('x-poster-cache'), 'hit')
+    assert.equal((await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=ta')).headers.get('x-poster-cache'), 'miss', 'another chat name is another key')
+})
+
+test('one set of hints is one key: order and case do not matter, an invalid h is no hint, and a pick by id has none', async () => {
+    const m = mock(biggAnswer)
+    const handle = createHandler(m.deps)
+    assert.equal((await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=ta,ml')).headers.get('x-poster-cache'), 'miss')
+    assert.equal((await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=ml,ta')).headers.get('x-poster-cache'), 'hit')
+    assert.equal((await get(handle, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=ML,TA')).headers.get('x-poster-cache'), 'hit')
+    assert.equal(m.cache.size, 1)
+    const plain = createHandler(mock(biggAnswer).deps)
+    await get(plain, '/tmdb/poster?k=show&t=Bigg+Boss&s=1')
+    assert.equal((await get(plain, '/tmdb/poster?k=show&t=Bigg+Boss&s=1&h=zzz,%00')).headers.get('x-poster-cache'), 'hit', 'an invalid h is the key with no hint')
+    // A pick by id names its title: hints never split its key.
+    const tv = { id: 2, name: 'Bigg Boss', original_name: 'Bigg Boss', first_air_date: '2018-01-10', poster_path: '/s2abcdefgh.jpg', original_language: 'ml' }
+    const picked = createHandler(mock((u) => (u.pathname.includes('/tv/') ? j(tv) : j({}, 404))).deps)
+    await get(picked, '/tmdb/poster?k=show&t=Bigg+Boss&id=2&p=1')
+    assert.equal((await get(picked, '/tmdb/poster?k=show&t=Bigg+Boss&id=2&p=1&h=ml')).headers.get('x-poster-cache'), 'hit')
+})
+
+test('a yearless film with d= verifies against TMDB runtime, caches per duration, and ignores garbage d=', async () => {
+    const m = mock((u) => {
+        if (u.pathname.endsWith('/search/movie')) return j({ results: [film(4, 'Night Train', 2019)] })
+        if (u.pathname.endsWith('/movie/4')) return j({ ...film(4, 'Night Train', 2019), runtime: 116 })
+        return j({ results: [] })
+    })
+    const handle = createHandler(m.deps)
+
+    const matched = await get(handle, '/tmdb/poster?k=film&t=Night+Train&d=118')
+    assert.equal((await matched.json()).match, true)
+
+    // A short clip of the same name fails the runtime check and is kept under its own d= miss key.
+    const wrongLen = await get(handle, '/tmdb/poster?k=film&t=Night+Train&d=45')
+    assert.equal((await wrongLen.json()).match, false)
+
+    // Re-asking d=118 still hits the cached match.
+    const hit = await get(handle, '/tmdb/poster?k=film&t=Night+Train&d=118')
+    assert.equal(hit.headers.get('x-poster-cache'), 'hit')
+    assert.equal((await hit.json()).match, true)
+
+    // Garbage d= is ignored cleanly rather than throwing or returning 400.
+    for (const bad of ['0', '-5', 'abc', '99999999', '%00']) {
+        const r = await get(handle, `/tmdb/poster?k=film&t=Night+Train&d=${bad}`)
+        assert.equal(r.status, 200, bad)
+        assert.equal((await r.json()).match, false)
+    }
+})
+
+test('extras leaves include_image_language unfiltered, bridges AniList to TMDB clearlogos, and serves Commons P154 logos', async () => {
+    const bouma = mock((u) =>
+        u.pathname.endsWith('/tv/1733518')
+            ? j({ id: 1733518, genres: [], images: { logos: [{ file_path: '/bouma_ml01.svg', iso_639_1: 'ml', aspect_ratio: 2.5, width: 500, height: 200, vote_average: 6, vote_count: 4 }] } })
+            : j({}, 404),
+    )
+    const boumaBody = await (await get(createHandler(bouma.deps), '/tmdb/extras?k=show&id=1733518')).json()
+    assert.equal(boumaBody.logo, '/bouma_ml01.png')
+    assert.equal(bouma.calls[0].searchParams.has('include_image_language'), false)
+
+    // AniList extras bridge via IdMapApi to TMDB /images when TMDB_API_KEY is configured.
+    const ani = mock((u) => {
+        if (u.hostname === 'graphql.anilist.co') {
+            return j({ data: { Media: { idMal: 52991, genres: ['Fantasy'], averageScore: 91, duration: 24, characters: { edges: [] } } } })
+        }
+        if (u.hostname === 'arm.haglund.dev') return j({ myanimelist: 52991, themoviedb: 209867 })
+        if (u.pathname.endsWith('/tv/209867/images')) {
+            return j({ logos: [{ file_path: '/frieren_en.svg', iso_639_1: 'en', aspect_ratio: 2.8, width: 600, height: 214, vote_average: 8, vote_count: 5 }] })
+        }
+        return j({}, 404)
+    })
+    const aniBody = await (await get(createHandler(ani.deps), '/tmdb/extras?k=show&id=154587&a=1')).json()
+    assert.equal(aniBody.logo, '/frieren_en.png')
+
+    // Wikimedia Commons P154 allowlist and /wm/ image route.
+    assert.ok(IMAGE_HOSTS.has('commons.wikimedia.org'))
+    assert.ok(IMAGE_HOSTS.has('upload.wikimedia.org'))
+    assert.equal(commonsLogoPath('http://commons.wikimedia.org/wiki/Special:FilePath/The%20Matrix%20logo.svg'), '/wm/The_Matrix_logo.svg')
+    assert.equal(commonsLogoPath('File:RRR Logo.png'), '/wm/RRR_Logo.png')
+    for (const bad of ['', null, 42, 'https://evil.example/wiki/Special:FilePath/a.svg', '../../etc/passwd.png', 'File:photo.jpg']) {
+        assert.equal(commonsLogoPath(bad), null, String(bad))
+    }
+    assert.equal(commonsAddress('The_Matrix_logo.svg'), 'https://commons.wikimedia.org/wiki/Special:FilePath/The_Matrix_logo.svg?width=500')
+    assert.equal(commonsAddress('../../etc/passwd.png'), null)
+
+    const wm = mock((u) =>
+        u.href === 'https://commons.wikimedia.org/wiki/Special:FilePath/The_Matrix_logo.svg?width=500'
+            ? new Response('png-bytes', { headers: { 'content-type': 'image/png' } })
+            : new Response('', { status: 404 }),
+    )
+    const wmHandle = createHandler(wm.deps)
+    const wmOk = await get(wmHandle, '/tmdb/img/w500/wm/The_Matrix_logo.svg')
+    assert.equal(wmOk.status, 200)
+    assert.equal(await wmOk.text(), 'png-bytes')
+    assert.equal((await get(wmHandle, '/tmdb/img/w342/wm/The_Matrix_logo.svg')).status, 404)
+    assert.equal((await get(wmHandle, '/tmdb/img/w500/wm/..%2F..%2Fetc.png')).status, 404)
+})
+
+test('T1.14, T1.16 and T1.5 in handler: alternative_titles cap, stripped language retry, and runtime-backed spelling', async () => {
+    // T1.14: Goblin S01E01 matches Guardian via tv/67915/alternative_titles, and raw route allows alternative_titles.
+    const goblinMock = mock((u) => {
+        if (u.pathname.endsWith('/search/tv')) return j({ results: [show(67915, 'Guardian: The Lonely and Great God', 2016)] })
+        if (u.pathname.endsWith('/tv/67915/alternative_titles')) return j({ id: 67915, results: [{ iso_3166_1: 'KR', title: 'Goblin' }] })
+        return j({}, 404)
+    })
+    const goblinHandle = createHandler(goblinMock.deps)
+    const goblinBody = await (await get(goblinHandle, '/tmdb/poster?k=show&t=Goblin&s=1')).json()
+    assert.equal(goblinBody.match, true)
+    assert.equal(goblinBody.id, '67915')
+    assert.equal((await get(goblinHandle, '/tmdb/raw/3/tv/67915/alternative_titles')).status, 200)
+
+    // T1.14 cap: never more than 2 alternative_titles calls across 4 same-year candidates, and wrong year skipped.
+    const capMock = mock((u) => {
+        if (u.pathname.endsWith('/search/movie')) {
+            return j({
+                results: [
+                    film(10, 'Wrong Year', 2012),
+                    film(11, 'First', 2024),
+                    film(12, 'Second', 2024),
+                    film(13, 'Third', 2024),
+                ],
+            })
+        }
+        if (u.pathname.endsWith('/search/tv')) return j({ results: [] })
+        if (u.pathname.endsWith('/alternative_titles')) return j({ titles: [{ title: u.pathname.includes('/13/') ? 'Secret Alias' : 'Other' }] })
+        return j({}, 404)
+    })
+    const capBody = await (await get(createHandler(capMock.deps), '/tmdb/poster?k=film&t=Secret+Alias&y=2024')).json()
+    assert.equal(capBody.match, false)
+    assert.equal(capMock.calls.filter((u) => u.pathname.endsWith('/alternative_titles')).length, 2)
+    assert.equal(capMock.calls.some((u) => u.pathname.includes('/10/alternative_titles')), false)
+
+    // T1.16: stripped soft language word ("Johnny" + l=en, d=88) fails runtime on "Johnny" (130m) and retries "Johnny English" (88m).
+    const langMock = mock((u) => {
+        if (u.pathname.endsWith('/search/movie')) {
+            const q = u.searchParams.get('query')
+            if (q === 'Johnny') return j({ results: [film(500, 'Johnny', 2010)] })
+            if (q === 'Johnny English') return j({ results: [film(9486, 'Johnny English', 2003)] })
+            return j({ results: [] })
+        }
+        if (u.pathname.endsWith('/movie/500')) return j({ ...film(500, 'Johnny', 2010), runtime: 130 })
+        if (u.pathname.endsWith('/movie/9486')) return j({ ...film(9486, 'Johnny English', 2003), runtime: 88 })
+        if (u.pathname.endsWith('/search/tv')) return j({ results: [] })
+        return j({}, 404)
+    })
+    const langBody = await (await get(createHandler(langMock.deps), '/tmdb/poster?k=film&t=Johnny&l=en&d=88')).json()
+    assert.equal(langBody.match, true)
+    assert.equal(langBody.id, '9486')
+
+    // T1.5: yearless spelling variant ("Manjumel Boys") matches with d=135 and rejects with d=60 or no d=.
+    const spellMock = mock((u) => {
+        if (u.pathname.endsWith('/search/movie')) return j({ results: [film(1122, 'Manjummel Boys', 2024, '/mb12345678.jpg', 'ml')] })
+        if (u.pathname.endsWith('/movie/1122')) return j({ ...film(1122, 'Manjummel Boys', 2024), runtime: 135 })
+        if (u.pathname.endsWith('/search/tv')) return j({ results: [] })
+        return j({}, 404)
+    })
+    const spellHandle = createHandler(spellMock.deps)
+    assert.equal((await (await get(spellHandle, '/tmdb/poster?k=film&t=Manjumel+Boys')).json()).match, false)
+    assert.equal((await (await get(spellHandle, '/tmdb/poster?k=film&t=Manjumel+Boys&d=60')).json()).match, false)
+    assert.equal((await (await get(spellHandle, '/tmdb/poster?k=film&t=Manjumel+Boys&d=135')).json()).match, true)
+})
+
+test('fanart.tv route, extras clearlogo fallback for films and TVDB shows, image proxy and unconfigured degradation', async () => {
+    assert.ok(IMAGE_HOSTS.has('assets.fanart.tv'))
+    const FA_KEY = 'fa-secret-999'
+    const m = mock((u) => {
+        if (u.pathname.endsWith('/tv/1396')) {
+            return j({ id: 1396, genres: [], external_ids: { tvdb_id: 81189 }, images: { logos: [] } })
+        }
+        if (u.pathname.endsWith('/tv/1396/external_ids')) {
+            return j({ id: 1396, tvdb_id: 81189 })
+        }
+        if (u.hostname === 'webservice.fanart.tv' && u.pathname.endsWith('/v3/tv/81189')) {
+            return j({ hdtvlogo: [{ url: 'https://assets.fanart.tv/fanart/tv/81189/hdtvlogo/show-clear.png', lang: 'en', likes: '10' }] })
+        }
+        if (u.href === 'https://assets.fanart.tv/fanart/tv/81189/hdtvlogo/show-clear.png') {
+            return new Response('fanart-png', { headers: { 'content-type': 'image/png' } })
+        }
+        return new Response('', { status: 404 })
+    })
+    const handle = createHandler(m.deps)
+
+    // Without FANART_API_KEY: /tmdb/extras still succeeds with logo: null (short browser max-age), and /tmdb/fanart answers configured: false.
+    const unconfExtrasRes = await handle(new Request(ORIGIN + '/tmdb/extras?k=show&id=1396'), { TMDB_API_KEY: KEY })
+    assert.match(unconfExtrasRes.headers.get('cache-control') ?? '', /max-age=300\b/)
+    const unconfExtras = await unconfExtrasRes.json()
+    assert.equal(unconfExtras.logo, null)
+    const unconfRoute = await (await handle(new Request(ORIGIN + '/tmdb/fanart?k=show&id=1396'), { TMDB_API_KEY: KEY })).json()
+    assert.deepEqual(unconfRoute, { url: null, configured: false })
+
+    // When fanart.tv is transiently unavailable (503) or its key is refused (401), /tmdb/extras does not cache logo: null at the edge.
+    let fanartStatus = 503
+    const flaky = mock((u) => {
+        if (u.pathname.endsWith('/tv/1396')) {
+            return j({ id: 1396, genres: [], external_ids: { tvdb_id: 81189 }, images: { logos: [] } })
+        }
+        if (u.hostname === 'graphql.anilist.co') {
+            return j({ data: { Media: { idMal: 52991, genres: ['Fantasy'], averageScore: 91, duration: 24, characters: { edges: [] } } } })
+        }
+        if (u.hostname === 'arm.haglund.dev') return j({ myanimelist: 52991, themoviedb: 1396 })
+        if (u.pathname.endsWith('/tv/1396/images')) return j({ logos: [] })
+        if (u.pathname.endsWith('/tv/1396/external_ids')) return j({ id: 1396, tvdb_id: 81189 })
+        if (u.hostname === 'webservice.fanart.tv') return j({}, fanartStatus)
+        return new Response('', { status: 404 })
+    })
+    const flakyHandle = createHandler(flaky.deps)
+    const flakyTmdb = await flakyHandle(new Request(ORIGIN + '/tmdb/extras?k=show&id=1396'), { TMDB_API_KEY: KEY, FANART_API_KEY: FA_KEY })
+    assert.equal(flakyTmdb.headers.get('cache-control'), 'no-store')
+    assert.equal((await flakyTmdb.json()).logo, null)
+    const flakyAni = await flakyHandle(new Request(ORIGIN + '/tmdb/extras?k=show&id=154587&a=1'), { TMDB_API_KEY: KEY, FANART_API_KEY: FA_KEY })
+    assert.equal(flakyAni.headers.get('cache-control'), 'no-store')
+    fanartStatus = 401
+    flaky.clock.t += 60_000
+    const refusedTmdb = await flakyHandle(new Request(ORIGIN + '/tmdb/extras?k=show&id=1396'), { TMDB_API_KEY: KEY, FANART_API_KEY: FA_KEY })
+    assert.equal(refusedTmdb.headers.get('cache-control'), 'no-store')
+    assert.equal([...flaky.cache.keys()].filter((k) => k.includes('/tmdb/extras')).length, 0)
+
+    // With FANART_API_KEY: /tmdb/extras resolves external_ids.tvdb_id -> fanart hdtvlogo -> /fa/... path, served by /tmdb/img/w500/fa/...
+    const withFa = await (await handle(new Request(ORIGIN + '/tmdb/extras?k=show&id=1396'), { TMDB_API_KEY: KEY, FANART_API_KEY: FA_KEY })).json()
+    assert.equal(withFa.logo, '/fa/tv/81189/hdtvlogo/show-clear.png')
+    const imgRes = await handle(new Request(ORIGIN + `/tmdb/img/w500${withFa.logo}`), {})
+    assert.equal(imgRes.status, 200)
+    assert.equal(await imgRes.text(), 'fanart-png')
+    assert.equal((await handle(new Request(ORIGIN + `/tmdb/img/w342${withFa.logo}`), {})).status, 404)
+
+    // Direct /tmdb/fanart route for Kotlin apps bridges show TMDB id -> TVDB id -> fanart URL and never leaks FA_KEY.
+    const directRes = await handle(new Request(ORIGIN + '/tmdb/fanart?k=show&id=1396&lang=en'), { TMDB_API_KEY: KEY, FANART_API_KEY: FA_KEY })
+    const directText = await directRes.text()
+    assert.ok(!directText.includes(FA_KEY))
+    assert.deepEqual(JSON.parse(directText), { url: 'https://assets.fanart.tv/fanart/tv/81189/hdtvlogo/show-clear.png', configured: true })
 })

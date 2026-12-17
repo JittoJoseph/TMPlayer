@@ -1,13 +1,12 @@
-import { createEffect, createResource, createSignal, on, onCleanup, Show } from 'solid-js'
+import { createEffect, createMemo, createResource, createSignal, on, onCleanup, Show } from 'solid-js'
 import { useLocation } from '@solidjs/router'
-import { call, errorText } from '../tg/rpc'
+import { api, call, errorText } from '../tg/rpc'
 import { onBackOnline } from '../net'
 import { t } from '../i18n'
 import { addedView, progress as readProgress, settings, watchedTick } from '../store'
 import { PageBar } from '../ui/PageBar'
-import { noVideosWithin } from './sizes'
-import { HiddenBySize, tileCard, VideoList } from './VideoList'
-import type { ListView, RecentPage } from '../tg/types'
+import { stableCards, tileCard, VideoList, type CardData } from './VideoList'
+import type { ListView, RecentPage, Tile } from '../tg/types'
 
 /** Asks for more in a row that brought no new card before the page stops by itself and offers a button. */
 const IDLE_PAGES = 3
@@ -27,6 +26,8 @@ export function Recent() {
     const [moreFailed, setMoreFailed] = createSignal(false)
     const [idlePages, setIdlePages] = createSignal(0)
     const [progress, { refetch: rereadProgress }] = createResource(readProgress)
+    // The smallest video shown, in words, for the note under the title.
+    const [smallest] = createResource(() => settings().sizeMin, (bytes) => api.sizeLabel(bytes))
     const view = (): ListView => ({
         minBytes: settings().sizeMin,
         maxBytes: settings().sizeMax,
@@ -71,24 +72,26 @@ export function Recent() {
     createEffect(on(() => JSON.stringify(view()), () => page() && run('view'), { defer: true }))
     createEffect(on(watchedTick, () => void rereadProgress(), { defer: true }))
 
-    // Near the foot: the next page, unless one is on its way, the last failed, or several brought nothing.
-    const atEnd = () => {
+    // Near the foot: the next page, unless one is on its way or the last failed. Scrolling to the foot
+    // always asks (infinite scroll, no More button); only an ask the page makes by itself stops after
+    // several pages that brought nothing.
+    const atEnd = (auto = false) => {
         const p = page()
-        if (!p || p.done || busy() || moreFailed() || error() || idlePages() >= IDLE_PAGES) return
+        if (!p || p.done || busy() || moreFailed() || error() || (auto && idlePages() >= IDLE_PAGES)) return
         run('more')
     }
     // A first answer with no cards yet (all held back for the other feed) leaves no foot to reach.
     createEffect(() => {
         const p = page()
-        if (p && !p.tiles.length) atEnd()
+        if (p && !p.tiles.length) atEnd(true)
     })
 
     const title = () => ((page()?.starredOnly ?? location.state?.starredOnly) ? t('home.row_recent') : t('home.row_recent_all'))
-    const cards = () => page()?.tiles.map((tile) => tileCard(tile, true)) ?? []
+    const toCards = stableCards<Tile, CardData>((tile) => tileCard(tile, true))
+    const cards = createMemo(() => toCards(page()?.tiles ?? []))
     const empty = () => {
         const p = page()
         if (!p || p.tiles.length || !p.done) return null
-        if (p.hiddenBySize) return noVideosWithin(view().minBytes, view().maxBytes)
         return t('browse.no_playable_videos')
     }
     // A failed first page opens again; a failed arranging (the only other failure shown here) arranges again.
@@ -103,11 +106,14 @@ export function Recent() {
             </Show>
             <Show when={error()}>
                 <div class="notice error-notice">
-                    <p class="error">{errorText(error())}</p>
+                    <p class="error" role="alert">{errorText(error())}</p>
                     <button class="link" type="button" onClick={retry}>{t('common.try_again')}</button>
                 </div>
             </Show>
-            <HiddenBySize count={page()?.hiddenBySize ?? 0} />
+            {/* Home follows the smallest video shown (50 MB by default): said here, with where to change it. */}
+            <Show when={settings().sizeMin > 0 && smallest()}>
+                <p class="notice muted small">{t('home.small_left_out', { size: smallest()! })}</p>
+            </Show>
             <Show when={empty()}>
                 <p class="muted">{empty()}</p>
             </Show>
@@ -117,11 +123,8 @@ export function Recent() {
                     <p class="muted">{t('grid.loading_more')}</p>
                 </Show>
                 <Show when={moreFailed()}>
-                    <p class="error">{t('grid.more_failed')}</p>
+                    <p class="error" role="alert">{t('grid.more_failed')}</p>
                     <button class="link" type="button" onClick={() => run('more')}>{t('common.try_again')}</button>
-                </Show>
-                <Show when={page() && !page()!.done && !busy() && !moreFailed() && idlePages() >= IDLE_PAGES}>
-                    <button class="link" type="button" onClick={() => run('more')}>{t('common.more')}</button>
                 </Show>
                 <Show when={page()?.capped}>
                     <p class="muted small">{t('home.recent_capped')}</p>

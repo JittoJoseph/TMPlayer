@@ -22,7 +22,10 @@ self.addEventListener('install', (event) => {
     event.waitUntil(
         (async () => {
             const cache = await caches.open(CACHE)
-            await cache.addAll(SHELL.map((path) => new Request(path, { cache: 'reload' })))
+            // Save-Data or a 2g line (ui/saveData.ts): the first page only; the rest is kept as it is first fetched (fromCache).
+            const conn = self.navigator && self.navigator.connection
+            const lean = !!conn && (conn.saveData === true || conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g')
+            await cache.addAll((lean ? SHELL.filter((path) => path === '/') : SHELL).map((path) => new Request(path, { cache: 'reload' })))
             if (await oldAppWasHere()) await self.skipWaiting()
         })(),
     )
@@ -39,14 +42,23 @@ self.addEventListener('activate', (event) => {
     )
 })
 
+// Saves to the device that are running (WP-86): id to { cancelled }. A cancel from the page ends the stream with an error, which the browser answers by dropping the download.
+const saves = new Map()
+
 self.addEventListener('message', (event) => {
     if (event.data?.type === 'SKIP_WAITING') self.skipWaiting()
+    if (event.data?.type === 'save-cancel' && typeof event.data.id === 'string') {
+        const run = saves.get(event.data.id)
+        if (run) run.cancelled = true
+    }
 })
 
 self.addEventListener('fetch', (event) => {
     const request = event.request
     const url = new URL(request.url)
     if (url.origin !== self.location.origin || request.method !== 'GET') return
+    // A request for a download (no range, a name to save as) is answered whole, a piece at a time (saveStream); the player's reads are ranges.
+    if (url.pathname.startsWith('/stream/') && url.searchParams.has('save') && !request.headers.get('range')) return event.respondWith(saveStream(event, url, request))
     if (url.pathname.startsWith('/stream/')) return event.respondWith(stream(event, url))
     if (VERSION === 'dev') return
     // libav.js and its sources (/libav/sources/, linked from /licenses.txt) come from the network as they are.
@@ -136,14 +148,12 @@ async function stream(event, url) {
     }
     end = Math.min(end, size - 1, start + MAX_ANSWER - 1)
 
-    const client = await pickClient(event)
-    if (!client) return new Response(null, { status: 503 })
-    let answer
-    try {
-        answer = await ask(client, { type: 'read', key, start, end })
-    } catch {
-        return new Response(null, { status: 504 })
-    }
+    // The profile the page that asked runs (HX88): only a page of that profile answers, never another's.
+    const profile = url.searchParams.get('p')
+    const answer = await readFrom(event, { type: 'read', key, start, end, p: profile })
+    if (answer === 'none') return new Response(null, { status: 503 })
+    if (answer === 'timeout') return new Response(null, { status: 504 })
+    if (answer === 'other') return new Response(null, { status: 404 })
     if (answer.error) return new Response(null, { status: answer.error === 'gone' ? 410 : 502 })
     const bytes = answer.bytes
     return new Response(bytes, {
@@ -158,21 +168,114 @@ async function stream(event, url) {
     })
 }
 
-async function pickClient(event) {
+/**
+ * Save to device (WP-86): the file as an attachment, streamed. The body pulls the next piece from the page
+ * only when the browser has taken the last, so nothing is held but one piece; a failed read or a cancel
+ * ends the stream with an error, and the browser drops what it had (no partial file is kept by the app).
+ * The page is told how far it has got, and how it ended, to show the bar and the summary.
+ */
+async function saveStream(event, url, request) {
+    const key = decodeURIComponent(url.pathname.slice('/stream/'.length))
+    // Only a save the page started (saveRuntime.ts registers it under `save:<id>` after checking that the
+    // chat allows saving), and only as its hidden frame asks: never the player's own key of a restricted
+    // video, and never a top-level navigation from another site (SEC2-05).
+    if (!key.startsWith('save:') || request.mode !== 'navigate' || request.destination !== 'iframe') return new Response(null, { status: 403 })
+    const size = Number(url.searchParams.get('size'))
+    const name = url.searchParams.get('save') || 'video'
+    const id = url.searchParams.get('id') || key
+    const profile = url.searchParams.get('p')
+    if (!(size > 0)) return new Response(null, { status: 400 })
+    const run = { cancelled: false }
+    saves.set(id, run)
+    let at = 0
+    const tell = async (state, extra) => {
+        for (const client of await self.clients.matchAll({ type: 'window', includeUncontrolled: true })) client.postMessage({ type: 'save', id, state, ...extra })
+    }
+    const end = (state, extra) => {
+        saves.delete(id)
+        return tell(state, extra)
+    }
+    const body = new ReadableStream({
+        async pull(controller) {
+            if (run.cancelled) {
+                controller.error(new Error('cancelled'))
+                return end('cancelled')
+            }
+            if (at >= size) {
+                controller.close()
+                return end('done', { loaded: size })
+            }
+            const last = Math.min(size - 1, at + MAX_ANSWER - 1)
+            const answer = await readFrom(event, { type: 'read', key, start: at, end: last, p: profile })
+            if (run.cancelled) {
+                controller.error(new Error('cancelled'))
+                return end('cancelled')
+            }
+            if (!answer || typeof answer === 'string' || answer.error || !answer.bytes || !answer.bytes.byteLength) {
+                controller.error(new Error('read'))
+                return end('failed', { why: typeof answer === 'string' ? answer : (answer && answer.error) || 'read' })
+            }
+            at += answer.bytes.byteLength
+            controller.enqueue(new Uint8Array(answer.bytes))
+            tell('progress', { loaded: at })
+        },
+        cancel() {
+            // The browser's own download list stopped it.
+            end('cancelled')
+        },
+    })
+    return new Response(body, {
+        status: 200,
+        headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(size),
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    })
+}
+
+/**
+ * Asks the page that made the request; a request with no page of its own (some engines) goes to the
+ * windows, focused first, and only an answer from a page of the same profile counts: a page of
+ * another profile says 'other' and the next is asked. None of that profile: 'other' (a 404), never
+ * another profile's bytes. Before profiles a page answers without checking, as before.
+ */
+async function readFrom(event, message) {
+    const candidates = []
     if (event.clientId) {
         const client = await self.clients.get(event.clientId)
-        if (client) return client
+        if (client) candidates.push(client)
     }
-    const all = await self.clients.matchAll({ type: 'window' })
-    return all.find((c) => c.focused) || all[0] || null
+    if (!candidates.length) {
+        const all = await self.clients.matchAll({ type: 'window' })
+        candidates.push(...all.filter((c) => c.focused), ...all.filter((c) => !c.focused))
+    }
+    if (!candidates.length) return 'none'
+    let timedOut = false
+    for (const client of candidates) {
+        let answer
+        try {
+            answer = await ask(client, message)
+        } catch {
+            timedOut = true
+            continue
+        }
+        if (answer && answer.error === 'other') continue
+        return answer
+    }
+    return timedOut ? 'timeout' : 'other'
 }
 
 function ask(client, message) {
     return new Promise((resolve, reject) => {
         const channel = new MessageChannel()
-        const timer = setTimeout(() => reject(new Error('timeout')), READ_TIMEOUT)
+        const timer = setTimeout(() => (channel.port1.close(), reject(new Error('timeout'))), READ_TIMEOUT)
         channel.port1.onmessage = (ev) => {
             clearTimeout(timer)
+            // One answer per ask: the port is let go, so a page asked in turn leaves nothing open.
+            channel.port1.close()
             resolve(ev.data)
         }
         client.postMessage(message, [channel.port2])

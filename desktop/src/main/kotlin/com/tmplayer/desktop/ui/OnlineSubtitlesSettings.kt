@@ -1,5 +1,11 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.components.ToastKind
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -50,6 +56,7 @@ internal fun OnlineSubtitlesGroup() {
     val toast = rememberToast()
     var signingIn by remember { mutableStateOf(false) }
     var editingKey by remember { mutableStateOf(false) }
+    var editingSubMaker by remember { mutableStateOf(false) }
     var clearingCache by remember { mutableStateOf(false) }
     var signingOut by remember { mutableStateOf(false) }
     var bytes by remember { mutableLongStateOf(0L) }
@@ -60,13 +67,14 @@ internal fun OnlineSubtitlesGroup() {
         OnlineStatus.NotInBuild, OnlineStatus.Unavailable ->
             Setting(s.onlineTitle, OnlineWords.status(status), titleColor = Tone.muted, icon = TmIcons.Warning) {}
         OnlineStatus.SignedOut, is OnlineStatus.Expired, is OnlineStatus.FreeQuotaUsed ->
-            Action(s.onlineSignIn, OnlineWords.status(status), TmIcons.Account, value = s.onlineSignInButton) { signingIn = true }
+            Action(s.onlineSignIn, OnlineWords.status(status), TmIcons.Account, value = s.onlineSignInButton, service = com.tmplayer.ui.components.Service.OpenSubtitles) { signingIn = true }
         is OnlineStatus.SignedIn, is OnlineStatus.QuotaUsed -> Action(
             s.onlineSignedIn(account.username),
             OnlineWords.quota(status),
             TmIcons.Account,
             titleColor = if (status is OnlineStatus.QuotaUsed) Tone.caution else androidx.compose.ui.graphics.Color.Unspecified,
             value = s.onlineSignOut,
+            service = com.tmplayer.ui.components.Service.OpenSubtitles,
         ) { signingOut = true }
     }
     Toggle(
@@ -83,8 +91,15 @@ internal fun OnlineSubtitlesGroup() {
             else -> s.onlineSubdlSet
         },
         TmIcons.Lock,
+        service = com.tmplayer.ui.components.Service.SubDl,
     ) { editingKey = true }
     MsoneSetting()
+    Action(
+        s.submakerSettingsTitle,
+        if (account.submakerBase.isBlank()) s.submakerSettingsNone else s.submakerSettingsSet,
+        TmIcons.Lock,
+        service = com.tmplayer.ui.components.Service.SubMaker,
+    ) { editingSubMaker = true }
     Action(
         s.onlineClearCache,
         if (bytes > 0) s.onlineCacheDetail(Translator.messages.formatter.size(bytes)) else s.onlineCacheEmpty,
@@ -103,7 +118,7 @@ internal fun OnlineSubtitlesGroup() {
                 scope.launch {
                     withContext(Dispatchers.IO) { online.purge() }
                     bytes = 0
-                    toast(s.onlineCacheCleared)
+                    toast(s.onlineCacheCleared, ToastKind.Success)
                 }
             },
         )
@@ -125,6 +140,7 @@ internal fun OnlineSubtitlesGroup() {
     }
     if (signingIn) SignInDialog(onClose = { signingIn = false })
     if (editingKey) SubdlKeyDialog(onClose = { editingKey = false })
+    if (editingSubMaker) SubMakerDialog(onClose = { editingSubMaker = false })
 }
 
 /**
@@ -153,6 +169,7 @@ private fun MsoneSetting() {
         TmIcons.Language,
         titleColor = if (account.msoneState == com.tmplayer.online.MsoneState.On) androidx.compose.ui.graphics.Color.Unspecified else Tone.muted,
         value = s.msoneCheckAgain,
+        service = com.tmplayer.ui.components.Service.MSone,
         enabled = !checking,
     ) {
         checking = true
@@ -174,43 +191,57 @@ internal fun SignInDialog(onClose: () -> Unit) {
     var password by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    val first = remember { FocusRequester() }
+    val ready = !busy && username.isNotBlank() && password.isNotEmpty()
+    fun signIn() {
+        if (!ready) return
+        busy = true
+        error = null
+        scope.launch {
+            when (val result = online.signIn(username, password)) {
+                OnlineSubtitles.SignIn.Ok -> {
+                    toast(s.onlineSignedIn(username.trim()))
+                    onClose()
+                }
+                OnlineSubtitles.SignIn.WrongPassword -> error = s.onlineWrongPassword
+                is OnlineSubtitles.SignIn.Failed -> error = OnlineWords.notice(result.notice)
+            }
+            busy = false
+        }
+    }
     TmAlertDialog(
         onDismissRequest = onClose,
         title = { Text(s.onlineSignIn) },
         text = {
             Column(Modifier.width(380.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(s.onlineSignInMessage)
-                OutlinedTextField(username, { username = it }, label = { Text(s.onlineUsername) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    username,
+                    { username = it },
+                    label = { Text(s.onlineUsername) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth().focusRequester(first),
+                )
                 OutlinedTextField(
                     password,
                     { password = it },
                     label = { Text(s.onlinePassword) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { signIn() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 error?.let { Text(it, color = Tone.danger, style = MaterialTheme.typography.bodySmall) }
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy && username.isNotBlank() && password.isNotEmpty(), onClick = {
-                busy = true
-                error = null
-                scope.launch {
-                    when (val result = online.signIn(username, password)) {
-                        OnlineSubtitles.SignIn.Ok -> {
-                            toast(s.onlineSignedIn(username.trim()))
-                            onClose()
-                        }
-                        OnlineSubtitles.SignIn.WrongPassword -> error = s.onlineWrongPassword
-                        is OnlineSubtitles.SignIn.Failed -> error = OnlineWords.notice(result.notice)
-                    }
-                    busy = false
-                }
-            }) { Text(if (busy) s.onlineSigningIn else s.onlineSignInButton) }
+            TextButton(enabled = ready, onClick = { signIn() }) { Text(if (busy) s.onlineSigningIn else s.onlineSignInButton) }
         },
         dismissButton = { TextButton(onClick = onClose) { Text(s.commonCancel) } },
     )
+    FocusWhenShown(first)
 }
 
 @Composable
@@ -219,22 +250,89 @@ private fun SubdlKeyDialog(onClose: () -> Unit) {
     val online = OnlineSubtitles.current ?: return
     val toast = rememberToast()
     var key by remember { mutableStateOf(online.store.now.subdlKey) }
+    val field = remember { FocusRequester() }
+    fun save() {
+        // `msone` is the hidden switch for MSone's search, not a key.
+        online.setSubdlKey(key)?.let { shown -> toast(if (shown) s.msoneHiddenOn else s.msoneHiddenOff) }
+        onClose()
+    }
     TmAlertDialog(
         onDismissRequest = onClose,
         title = { Text(s.onlineSubdlTitle) },
         text = {
             Column(Modifier.width(380.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(s.onlineSubdlMessage)
-                OutlinedTextField(key, { key = it }, label = { Text(s.onlineSubdl) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    key,
+                    { key = it },
+                    label = { Text(s.onlineSubdl) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(field),
+                )
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                // `msone` is the hidden switch for MSone's search, not a key.
-                online.setSubdlKey(key)?.let { shown -> toast(if (shown) s.msoneHiddenOn else s.msoneHiddenOff) }
-                onClose()
-            }) { Text(s.commonOk) }
+            TextButton(onClick = { save() }) { Text(s.commonOk) }
         },
         dismissButton = { TextButton(onClick = onClose) { Text(s.commonCancel) } },
     )
+    FocusWhenShown(field)
+}
+
+/**
+ * The viewer's own SubMaker address, pasted in. It holds a private token, so the field starts empty
+ * and masked, and the saved one is never shown; an empty field removes it.
+ */
+@Composable
+internal fun SubMakerDialog(onClose: () -> Unit) {
+    val s = LocalStrings.current
+    val online = OnlineSubtitles.current ?: return
+    val toast = rememberToast()
+    val scope = rememberCoroutineScope()
+    var text by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val field = remember { FocusRequester() }
+    fun save() {
+        if (text.isBlank() && !online.submakerOn) return onClose()
+        when (online.setSubMakerUrl(text)) {
+            OnlineSubtitles.SubMakerSet.Invalid -> error = s.submakerSettingsInvalid
+            OnlineSubtitles.SubMakerSet.Cleared -> {
+                toast(s.submakerSettingsRemoved)
+                onClose()
+            }
+            OnlineSubtitles.SubMakerSet.Saved -> {
+                toast(s.submakerSettingsSaved, ToastKind.Success)
+                onClose()
+                scope.launch {
+                    val problem = online.checkSubMaker()
+                    toast(if (problem == null) s.submakerSettingsOk else OnlineWords.notice(problem))
+                }
+            }
+        }
+    }
+    TmAlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(s.submakerSettingsTitle) },
+        text = {
+            Column(Modifier.width(380.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(s.submakerSettingsMessage)
+                OutlinedTextField(
+                    text,
+                    { text = it; error = null },
+                    label = { Text(s.submakerSettingsTitle) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(field),
+                )
+                error?.let { Text(it, color = Tone.danger, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = { TextButton(onClick = { save() }) { Text(s.commonOk) } },
+        dismissButton = { TextButton(onClick = onClose) { Text(s.commonCancel) } },
+    )
+    FocusWhenShown(field)
 }

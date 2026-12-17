@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.animation.togetherWith
 import com.tmplayer.ui.components.pressScale
 import com.tmplayer.ui.icons.TmIcons
@@ -25,7 +27,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -39,14 +45,19 @@ import com.tmplayer.data.MediaItem
 import com.tmplayer.data.VideoCopies
 import com.tmplayer.ui.browse.copyDetail
 import com.tmplayer.ui.browse.copyHeading
+import com.tmplayer.ui.browse.copyTagNotes
 import com.tmplayer.i18n.Translator
 import com.tmplayer.ui.components.ChoiceLine
+import com.tmplayer.ui.components.ChoiceLazyList
 import com.tmplayer.ui.components.ChoiceList
 import com.tmplayer.ui.components.ChoiceSheet
 import com.tmplayer.ui.components.FocusOnOpen
 import com.tmplayer.ui.components.LocalChoiceFullScreen
 import com.tmplayer.ui.components.TvConfirm
 import com.tmplayer.ui.components.isTouch
+import com.tmplayer.ui.components.pageKeys
+import com.tmplayer.ui.components.pageTile
+import com.tmplayer.ui.components.rememberPageTiles
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.theme.Corner
 import com.tmplayer.ui.theme.FloatingTone
@@ -90,6 +101,14 @@ class PlayerSheets(
 
         /** A note for a new bookmark at [positionMs] ([editing] null), or for [editing]. */
         class Note(val positionMs: Long, val editing: Bookmark?, val actions: BookmarkSheetActions, val fromList: Boolean) : Sheet
+
+        /** The engine chip's popover: [choices] in order (null is Auto), [current] ticked, grown out of [chip]. */
+        class Engine(
+            val choices: List<EnginePick?>,
+            val current: EnginePick?,
+            val chip: androidx.compose.ui.geometry.Rect?,
+            val onPick: (EnginePick?) -> Unit,
+        ) : Sheet
 
         /** The video does not fit, but would in Low storage mode: switch to it, or not. */
         class LowStorageOffer(val onAnswer: (Boolean) -> Unit) : Sheet
@@ -141,6 +160,20 @@ class PlayerSheets(
         onFine: (Float) -> Unit = onPick,
     ) {
         sheet.value = Sheet.Speed(current, onPick, skipSilence, onSkipSilence, onFine)
+    }
+
+    /**
+     * The engine chip's popover ([EnginePopover]): Auto, HW and SW for this video, [current] ticked,
+     * by the chip ([chip], its bounds on the screen). A line picked closes it and plays from the same
+     * moment.
+     */
+    fun showEngine(
+        choices: List<EnginePick?>,
+        current: EnginePick?,
+        chip: androidx.compose.ui.geometry.Rect?,
+        onPick: (EnginePick?) -> Unit,
+    ) {
+        sheet.value = Sheet.Engine(choices, current, chip, onPick)
     }
 
     fun showShape(current: VideoScale, onPick: (VideoScale) -> Unit) {
@@ -249,6 +282,13 @@ class PlayerSheets(
                     onClose = ::close,
                 )
             }
+            is Sheet.Engine -> EnginePopover(
+                choices = shown.choices,
+                current = shown.current,
+                chipOnScreen = shown.chip,
+                onPick = { close(); shown.onPick(it) },
+                onDismiss = ::close,
+            )
             is Sheet.Shape -> ShapeSheet(
                 current = shown.current,
                 onPick = { close(); shown.onPick(it) },
@@ -277,9 +317,9 @@ class PlayerSheets(
                 val s = LocalStrings.current
                 // Focus on "Switch and play": it is the answer that does what the viewer pressed.
                 TvConfirm(
-                    title = s.settingsLowStorage,
-                    message = s.mainLowStorageAskPlay(mode = s.settingsLowStorage),
-                    detail = s.settingsLowStorageDetail,
+                    title = s.settingsStreamSwitchTitle,
+                    message = s.mainStreamAskPlay,
+                    detail = s.settingsStreamSaveDetail,
                     confirmLabel = s.mainLowStorageSwitchPlay,
                     cancelLabel = s.mainLowStorageNotNow,
                     destructive = false,
@@ -453,7 +493,7 @@ private fun SpeedFigure(speed: Float, modifier: Modifier = Modifier) {
         contentAlignment = Alignment.Center,
         label = "fineSpeed",
     ) { shown ->
-        Text(PlaybackSpeed.label(shown), style = MaterialTheme.typography.headlineSmall, color = Tone.text, maxLines = 1)
+        FitText(PlaybackSpeed.label(shown), MaterialTheme.typography.headlineSmall, color = Tone.text)
     }
 }
 
@@ -578,9 +618,11 @@ private fun ColumnScope.SpeedTiles(current: Float, onPick: (Float) -> Unit) {
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.Center,
                         ) {
-                            Text(
+                            // One line, a step smaller when four tiles a row at twice the font leave
+                            // too little room: the speed broke across two lines and was cut (R8).
+                            FitText(
                                 PlaybackSpeed.label(choice),
-                                style = MaterialTheme.typography.headlineSmall,
+                                MaterialTheme.typography.headlineSmall,
                                 color = if (selected) Tone.onAccent else Tone.text,
                             )
                         }
@@ -615,6 +657,202 @@ internal fun ShapeSheet(current: VideoScale, onPick: (VideoScale) -> Unit, onDis
             }
         }
         FocusOnOpen(focus)
+    }
+}
+
+/** A turn's name on its line: "Not rotated", "A quarter turn clockwise", "Upside down"... */
+@Composable
+internal fun rotationLabel(degrees: Int): String {
+    val s = LocalStrings.current
+    return when (PictureRotation.normalise(degrees)) {
+        90 -> s.playerRotatePictureRight
+        180 -> s.playerRotatePictureHalf
+        270 -> s.playerRotatePictureLeft
+        else -> s.playerRotatePictureNone
+    }
+}
+
+/** The More panel line's detail: "90°" for a turn, Off for none. */
+@Composable
+internal fun rotationDetail(degrees: Int): String {
+    val s = LocalStrings.current
+    val turn = PictureRotation.normalise(degrees)
+    return if (turn == PictureRotation.NONE) s.commonOff else s.playerRotatePictureDegrees(Translator.messages.formatter.number(turn))
+}
+
+/**
+ * Rotate picture's page (#34): the four turns, the one in force ticked, as the shapes' page draws
+ * its choices. A turn takes effect at once and the page stays, beside the picture it turns, so
+ * the remote can try the next one. [refused] is why the last turn could not be made (an HDR video,
+ * the app's own decoder, the VLC engine), said where the note was.
+ *
+ * Named and noted as the picture's turn, not the screen's: the phone row's Rotate button turns
+ * the screen, and this page never touches it.
+ */
+@Composable
+internal fun RotationSheet(
+    current: Int,
+    refused: String?,
+    onPick: (Int) -> Unit,
+    onDismiss: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val s = LocalStrings.current
+    val touch = isTouch()
+    val focus = remember { FocusRequester() }
+    val turn = PictureRotation.normalise(current)
+    ChoiceSheet(title = s.playerRotatePicture, note = refused ?: s.playerRotatePictureNote, onDismiss = onDismiss, onClose = onClose, ignoreRelease = !touch, fullScreen = true) {
+        ChoiceList {
+            PictureRotation.CHOICES.forEach { degrees ->
+                ChoiceLine(
+                    title = rotationLabel(degrees),
+                    detail = s.playerRotatePictureDegrees(Translator.messages.formatter.number(degrees)),
+                    selected = degrees == turn,
+                    modifier = if (degrees == turn) Modifier.focusRequester(focus) else Modifier,
+                ) { onPick(degrees) }
+            }
+        }
+        FocusOnOpen(focus)
+    }
+}
+
+/**
+ * Left and Right as one step of Player volume each, down and up, held to repeat (the remote's
+ * own key repeat). Right to left the arrows swap, as a slider's do. Both the press and the
+ * release are taken, so neither moves the focus or reaches the player behind.
+ */
+internal fun Modifier.volumeStepKeys(onStep: (up: Boolean) -> Unit): Modifier = composed {
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    onPreviewKeyEvent { event ->
+        val left = event.key == androidx.compose.ui.input.key.Key.DirectionLeft
+        val right = event.key == androidx.compose.ui.input.key.Key.DirectionRight
+        if (!left && !right) return@onPreviewKeyEvent false
+        if (event.type == androidx.compose.ui.input.key.KeyEventType.KeyDown) onStep(right != rtl)
+        true
+    }
+}
+
+/** The figure Player volume is at, large, as the fine speed's is drawn. */
+@Composable
+private fun VolumeFigure(percent: Int, modifier: Modifier = Modifier) {
+    androidx.compose.foundation.layout.Box(modifier, contentAlignment = Alignment.Center) {
+        FitText(Translator.messages.formatter.scalePercent(percent), MaterialTheme.typography.headlineSmall, color = Tone.text)
+    }
+}
+
+/**
+ * Player volume's page (#33): the figure, then Quieter and Louder a per cent a press, and Back
+ * to 100%. On a phone Quieter and Louder are minus and plus either side of the figure; on a
+ * television they are lines OK presses as often as it likes, and Left and Right step from any
+ * line of the page, held to repeat. Each step plays at once through [onChange] and the page
+ * stays. The remote lands on Quieter: the page is mostly opened to go below the device's
+ * quietest step.
+ */
+@Composable
+internal fun VolumeSheet(
+    current: Int,
+    onChange: (Int) -> Unit,
+    onDismiss: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val s = LocalStrings.current
+    val touch = isTouch()
+    val tick = com.tmplayer.ui.components.rememberStepTick()
+    val focus = remember { FocusRequester() }
+    val percent = current.coerceIn(PlayerVolume.MIN, PlayerVolume.FULL)
+    val format = Translator.messages.formatter::scalePercent
+    val step = { up: Boolean ->
+        if (PlayerVolume.canStep(percent, up)) {
+            tick()
+            onChange(PlayerVolume.step(percent, up))
+        }
+    }
+    val detail = s.playerSpeedFineDetail(step = format(PlayerVolume.STEP), min = format(PlayerVolume.MIN), max = format(PlayerVolume.FULL))
+    ChoiceSheet(title = s.playerVolumeLevel, note = s.playerVolumeLevelNote, onDismiss = onDismiss, onClose = onClose, ignoreRelease = !touch, fullScreen = true) {
+        ChoiceList {
+            if (touch) {
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = Tone.muted, modifier = Modifier.padding(horizontal = 24.dp))
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    FineButton(TmIcons.Remove, s.playerVolumeLevelQuieter, enabled = PlayerVolume.canStep(percent, up = false)) { step(false) }
+                    VolumeFigure(percent, Modifier.width(128.dp))
+                    FineButton(TmIcons.Add, s.playerVolumeLevelLouder, enabled = PlayerVolume.canStep(percent, up = true)) { step(true) }
+                }
+            } else {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(detail, style = MaterialTheme.typography.bodyMedium, color = Tone.muted, modifier = Modifier.weight(1f))
+                    VolumeFigure(percent)
+                }
+                val now = s.playerSpeedFineNow(format(percent))
+                val keys = Modifier.volumeStepKeys { up -> step(up) }
+                ChoiceLine(
+                    title = s.playerVolumeLevelQuieter,
+                    detail = now,
+                    icon = TmIcons.Remove,
+                    enabled = PlayerVolume.canStep(percent, up = false),
+                    modifier = keys.focusRequester(focus),
+                ) { step(false) }
+                ChoiceLine(
+                    title = s.playerVolumeLevelLouder,
+                    detail = now,
+                    icon = TmIcons.Add,
+                    enabled = PlayerVolume.canStep(percent, up = true),
+                    modifier = keys,
+                ) { step(true) }
+            }
+            ChoiceLine(
+                title = s.playerVolumeLevelFull(format(PlayerVolume.FULL)),
+                selected = percent == PlayerVolume.FULL,
+                modifier = if (touch) Modifier else Modifier.volumeStepKeys { up -> step(up) },
+            ) { if (percent != PlayerVolume.FULL) onChange(PlayerVolume.FULL) }
+        }
+        if (!touch) FocusOnOpen(focus)
+    }
+}
+
+/**
+ * Brightness (WP-27), a phone's page: Dimmer and Brighter in steps of 10 per cent, and Follow the system,
+ * which releases the window's level. TalkBack hears the level through the buttons' own names.
+ */
+@Composable
+internal fun BrightnessSheet(
+    current: Int,
+    onChange: (Int) -> Unit,
+    onDismiss: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val s = LocalStrings.current
+    val tick = com.tmplayer.ui.components.rememberStepTick()
+    val system = current < TouchPrefs.BRIGHTNESS_MIN
+    val format = Translator.messages.formatter::scalePercent
+    val step = { up: Boolean ->
+        tick()
+        onChange(TouchPrefs.stepBrightness(current, up))
+    }
+    ChoiceSheet(title = s.playerBrightness, onDismiss = onDismiss, onClose = onClose, ignoreRelease = false, fullScreen = true) {
+        ChoiceList {
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                FineButton(TmIcons.Remove, s.playerBrightnessDimmer, enabled = system || current > TouchPrefs.BRIGHTNESS_STEP) { step(false) }
+                Text(
+                    if (system) s.playerBrightnessSystem else format(current),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Tone.text,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.width(128.dp),
+                )
+                FineButton(TmIcons.Add, s.playerBrightnessBrighter, enabled = system || current < 100) { step(true) }
+            }
+            ChoiceLine(title = s.playerBrightnessSystem, selected = system) {
+                if (!system) onChange(TouchPrefs.BRIGHTNESS_SYSTEM)
+            }
+        }
     }
 }
 
@@ -763,8 +1001,16 @@ internal fun CopiesSheet(
     val touch = isTouch()
     val focus = remember { FocusRequester() }
     val spans = remember(copies) { VideoCopies.spansChats(copies) }
+    // One plain line per tag the copies carry, so rows that differ by "WEB-DL", "HDRip" or "AV1" say what that is.
+    val notes = remember(copies) { copyTagNotes(copies, s) }
     ChoiceSheet(title = s.playerCopies, note = s.playerCopiesNote, onDismiss = onClose, onClose = onClose, ignoreRelease = !touch, fullScreen = true) {
         ChoiceList {
+            if (notes.isNotEmpty()) {
+                Column(Modifier.padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(s.detailCopyTagsHeading, style = MaterialTheme.typography.labelLarge, color = Tone.text)
+                    notes.forEach { line -> Text(line, style = MaterialTheme.typography.bodyMedium, color = Tone.muted) }
+                }
+            }
             copies.forEach { copy ->
                 val here = copy.id == playing
                 // The upload is ticked only while no Telegram copy stands in for it.
@@ -818,5 +1064,44 @@ internal fun PlaybackDetailsSheet(title: String, lines: List<String>, onClose: (
             }
         }
         FocusOnOpen(closeFocus)
+    }
+}
+
+/**
+ * The file's chapters (WP-26), each with its name and where it starts, the one playing ticked and
+ * focused. A chapter chosen plays from its start ([onPick]). Lazy, so a file with hundreds of marks
+ * composes the screenful; on a television Page Up and Page Down move a screenful (the same keys as
+ * every long list). Times stay left to right in a right-to-left language.
+ */
+@Composable
+internal fun ChaptersSheet(
+    rows: List<ChapterRow>,
+    onPick: (ChapterRow) -> Unit,
+    onDismiss: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val s = LocalStrings.current
+    val touch = isTouch()
+    val focus = remember { FocusRequester() }
+    val playing = rows.indexOfFirst { it.current }.coerceAtLeast(0)
+    // Starts one line above the chapter playing, so it is in view with the one before it.
+    val state = rememberLazyListState(initialFirstVisibleItemIndex = (playing - 1).coerceAtLeast(0))
+    val tiles = rememberPageTiles()
+    val clock = Translator.messages.formatter::clock
+    ChoiceSheet(title = s.playerChapters, onDismiss = onDismiss, onClose = onClose, ignoreRelease = !touch, fullScreen = true) {
+        Column(Modifier.weight(1f, fill = false).pageKeys(state, tiles)) {
+            ChoiceLazyList(state) {
+                itemsIndexed(rows, key = { _, row -> row.index }) { index, row ->
+                    ChoiceLine(
+                        title = row.title,
+                        // The time is a figure: left to right inside a right-to-left line.
+                        detail = "\u2066" + clock(row.startMs) + "\u2069",
+                        selected = row.current,
+                        modifier = Modifier.pageTile(tiles, row.index).then(if (index == playing) Modifier.focusRequester(focus) else Modifier),
+                    ) { onPick(row) }
+                }
+            }
+        }
+        FocusOnOpen(focus)
     }
 }

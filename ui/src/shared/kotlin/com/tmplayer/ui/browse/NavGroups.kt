@@ -65,7 +65,7 @@ private val WATCH_TABS = listOf(BrowseTab.Home, BrowseTab.History, BrowseTab.Fav
 
 /**
  * Which group a section sits in. Every section is in Watch now: Chats is a top-level entry beside
- * Home, and a folder is a chip on its page ([chatPageChips]), so the sidebar has no Telegram group
+ * Home, and a folder is a filter of Add chats (HX29), so the sidebar has no Telegram group
  * and no Folders group to fold. [NavGroup.Chats] and [NavGroup.Folders] stay for the headings'
  * words and for a saved fold state, and [navGroups] never fills them.
  */
@@ -162,12 +162,11 @@ fun rememberNavGroups(current: NavGroup?): NavGroupsHolder {
 }
 
 /**
- * The count beside an entry, the same on every sidebar: how many chats are starred on Favourites,
- * and how many chats have something unread on Chats (the Unread chip's count, which used to sit on
- * an Unread entry of its own). Null where there is nothing worth a badge.
+ * The count beside an entry, the same on every sidebar: how many chats are starred on Favourites.
+ * Unread counts are never shown (TMPlayer lists videos, and a Telegram message count says nothing
+ * about them). Null where there is nothing worth a badge.
  */
-fun navBadge(section: BrowseSection, favoriteCount: Int, unreadChats: Int): String? = when {
+fun navBadge(section: BrowseSection, favoriteCount: Int): String? = when {
     section == BrowseSection.of(BrowseTab.Favorites) && favoriteCount > 0 -> favoriteCount.toString()
-    section == BrowseSection.of(BrowseTab.Chats) && unreadChats > 0 -> unreadChats.toString()
     else -> null
 }

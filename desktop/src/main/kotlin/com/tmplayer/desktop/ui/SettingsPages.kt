@@ -1,6 +1,11 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.components.ToastKind
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -22,7 +27,6 @@ import com.tmplayer.data.BackupWords
 import com.tmplayer.data.LogExport
 import com.tmplayer.data.ResumeRewind
 import com.tmplayer.data.RestorePlan
-import com.tmplayer.data.SizeFilter
 import com.tmplayer.data.SupportReminder
 import com.tmplayer.data.ThemeChoice
 import com.tmplayer.data.UiScale
@@ -36,8 +40,13 @@ import com.tmplayer.desktop.DesktopSettings
 import com.tmplayer.desktop.os.DesktopLog
 import com.tmplayer.desktop.os.FilePicker
 import com.tmplayer.desktop.os.OpenExternal
+import com.tmplayer.desktop.player.DesktopEngine
+import com.tmplayer.desktop.player.DesktopEngineChoice
 import com.tmplayer.online.OnlineMetadata
+import com.tmplayer.player.EngineAdvisor
+import com.tmplayer.player.RangeChoice
 import com.tmplayer.player.SubtitleStyle
+import com.tmplayer.player.ToneMapChoice
 import com.tmplayer.player.TouchPrefs
 import com.tmplayer.player.TrackPreferences
 import com.tmplayer.ui.about.About
@@ -49,9 +58,14 @@ import com.tmplayer.ui.i18n.languageRowDetail
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.lock.AppLockWords
 import com.tmplayer.ui.onboarding.SetupStep
+import com.tmplayer.ui.settings.adviceLine
+import com.tmplayer.data.SettingsGroup
+import com.tmplayer.ui.theme.SettingsHues
+import com.tmplayer.ui.theme.TileHue
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.rememberUiScale
 import kotlinx.coroutines.Dispatchers
+import com.tmplayer.platform.Background
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -98,7 +112,7 @@ internal fun AppearanceRows(state: ShellState) {
     }
     // Pure black, the usual switch under the theme: offered under System and Dark, folded away
     // under Light, where it would change nothing.
-    com.tmplayer.ui.components.RevealUnder(theme.offersPureBlack, Modifier.layoutId(SettingsPart.Row)) {
+    com.tmplayer.ui.components.RevealUnder(theme.offersPureBlack, Modifier.layoutId(SettingsPart.PlainRow)) {
         Toggle(s.settingsPureBlack, s.themeBlackDetail, pureBlack, icon = TmIcons.PureBlack) { on ->
             scope.launch { settings.setPureBlack(on) }
         }
@@ -116,8 +130,22 @@ internal fun AppearanceRows(state: ShellState) {
     Setting(s.settingsTypeface, s.settingsTypefaceDetail, icon = TmIcons.TextSize) {
         Segments(com.tmplayer.data.AppTypeface.entries, typeface, { it.label }) { scope.launch { settings.setTypeface(it) } }
     }
-    Toggle(s.settingsHighContrast, s.settingsHighContrastDetail, highContrast, icon = TmIcons.Theme) { on ->
-        scope.launch { settings.setHighContrast(on) }
+    // Follow the system, On or Off (WP-50): the choice wins; a stored on counts as On. Choosing On or
+    // Off also writes the shared flag, so a backup and the phone's row say the same; Follow leaves it.
+    val reduceMotion by settings.reduceMotion.collectAsState(initial = false)
+    val systemChoices = listOf<Boolean?>(null, true, false)
+    val systemLabel: @Composable (Boolean?) -> String = { if (it == null) s.themeSystem else if (it) s.commonOn else s.commonOff }
+    Setting(s.settingsHighContrast, s.settingsHighContrastDetail, icon = TmIcons.Visibility) {
+        Segments(systemChoices, SystemDefaults.shown(desktop.highContrast, highContrast), systemLabel) { picked ->
+            state.extras.prefs.update { it.copy(highContrast = picked) }
+            if (picked != null) scope.launch { settings.setHighContrast(picked) }
+        }
+    }
+    Setting(s.settingsReduceMotion, if (SystemDefaults.effective(desktop.reduceMotion, reduceMotion, null)) s.settingsReduceMotionOn else s.settingsReduceMotionOff, icon = TmIcons.Visibility) {
+        Segments(systemChoices, SystemDefaults.shown(desktop.reduceMotion, reduceMotion), systemLabel) { picked ->
+            state.extras.prefs.update { it.copy(reduceMotion = picked) }
+            if (picked != null) scope.launch { settings.setReduceMotion(picked) }
+        }
     }
     Action(s.settingsLanguage, s.languageRowDetail(language), TmIcons.Language) { pickingLanguage = true }
     // The big-screen mode for a computer on a television (plan 8.7). Desktop or TV, no Auto: a
@@ -126,7 +154,11 @@ internal fun AppearanceRows(state: ShellState) {
         Segments(DesktopLayout.entries, BigScreen.override ?: desktop.layout, { it.label }) { picked -> pickLayout(state, picked) }
     }
     Setting(s.interfaceSize, s.interfaceSizeDetail, icon = TmIcons.TextSize) {
-        Segments(UiScale.entries, uiScale, { it.label }) { scope.launch { settings.setUiScale(it) } }
+        // The shared sizes and the desktop's own Huge (WP-50); Ctrl+= and Ctrl+- step them, Ctrl+0 resets.
+        Segments(DesktopSize.entries, DesktopSize.of(uiScale, desktop.hugeSize), { it.label }) { picked ->
+            state.extras.prefs.update { it.copy(hugeSize = picked == DesktopSize.Huge) }
+            if (picked != DesktopSize.Huge) scope.launch { settings.setUiScale(picked.scale) }
+        }
     }
     Toggle(
         s.settingsStartFullscreen,
@@ -150,6 +182,8 @@ internal fun AppearanceRows(state: ShellState) {
             icon = TmIcons.WindowMaximize,
         ) { on -> state.extras.prefs.update { it.copy(systemTitleBar = on) } }
     }
+    // Open at sign in (WP-52): off until asked, read from the OS rather than stored.
+    LaunchAtLoginRow()
 
     // Back to the defaults, with Undo in its place for a few seconds after: one row, so the
     // keyboard stays on it through both presses.
@@ -190,14 +224,20 @@ internal fun pickLayout(state: ShellState, picked: DesktopLayout) {
  * order. Low storage mode is on the Storage page.
  */
 @Composable
-internal fun PlaybackRows(state: ShellState, jumps: Map<SetupStep, JumpTarget>) {
+internal fun PlaybackRows(
+    state: ShellState,
+    jumps: Map<SetupStep, JumpTarget>,
+    advancedOpen: Boolean = false,
+    onToggleAdvanced: () -> Unit = {},
+) {
     val s = LocalStrings.current
     val settings = state.settings
     val scope = rememberCoroutineScope()
     val autoplay by settings.autoplayNext.collectAsState(initial = true)
+    val playChatOrder by settings.playChatOrder.collectAsState(initial = false)
+    val playAllSkipWatched by settings.playAllSkipWatched.collectAsState(initial = false)
+    val keepRepeat by settings.keepRepeat.collectAsState(initial = false)
     val detailFirst by settings.detailFirst.collectAsState(initial = true)
-    val downloadFirst by settings.downloadBeforePlaying.collectAsState(initial = false)
-    val trackPrefs by settings.trackPreferences.collectAsState(initial = TrackPreferences())
     val touchPrefs by settings.touchPrefs.collectAsState(initial = TouchPrefs())
     val resumeRewindMs by settings.resumeRewindMs.collectAsState(initial = ResumeRewind.DEFAULT_MS)
     val desktop by state.extras.prefs.state.collectAsState()
@@ -205,31 +245,33 @@ internal fun PlaybackRows(state: ShellState, jumps: Map<SetupStep, JumpTarget>) 
     Toggle(s.settingsAutoplay, if (autoplay) s.settingsAutoplayOn else s.settingsAutoplayOff, autoplay, icon = TmIcons.Play) {
         scope.launch { settings.setAutoplayNext(it) }
     }
+    // After a video that is not an episode, and whether Repeat this video outlasts it (EG-F30, EG-F52).
+    Toggle(s.settingsPlayChatOrder, if (playChatOrder) s.settingsPlayChatOrderOn else s.settingsPlayChatOrderOff, playChatOrder, icon = TmIcons.Layers) {
+        scope.launch { settings.setPlayChatOrder(it) }
+    }
+    // Play all and Shuffle past what was watched (WP-32).
+    Toggle(s.settingsPlayAllSkipWatched, if (playAllSkipWatched) s.settingsPlayAllSkipWatchedOn else s.settingsPlayAllSkipWatchedOff, playAllSkipWatched, icon = TmIcons.CheckCircle) {
+        scope.launch { settings.setPlayAllSkipWatched(it) }
+    }
+    Toggle(s.settingsKeepRepeat, if (keepRepeat) s.settingsKeepRepeatOn else s.settingsKeepRepeatOff, keepRepeat, icon = TmIcons.Repeat) {
+        scope.launch { settings.setKeepRepeat(it) }
+    }
+    // Preview pictures (TP1): real frames over the seek bar, the same switch as the phone's and the TV's.
+    if (com.tmplayer.data.Trickplay.PICTURES_SHOWN) {
+        val previews by settings.trickplay.collectAsState(initial = true)
+        Toggle(s.settingsTrickplay, if (previews) s.settingsTrickplayOn else s.settingsTrickplayOff, previews, icon = TmIcons.Frames) {
+            scope.launch { settings.setTrickplay(it) }
+        }
+    }
     Toggle(
         s.settingsDetailFirst,
         if (detailFirst) s.settingsDetailFirstClickOn else s.settingsDetailFirstClickOff,
         detailFirst,
         icon = TmIcons.Info,
     ) { on -> scope.launch { settings.setDetailFirst(on) } }
-    Toggle(s.settingsDownloadFirst, if (downloadFirst) s.settingsDownloadFirstOn else s.settingsDownloadFirstOff, downloadFirst, icon = TmIcons.Download) {
-        scope.launch { settings.setDownloadBeforePlaying(it) }
-    }
-    // Low storage mode is on the Storage page, with the rest of what decides the room TMPlayer
-    // takes (user, 2026-10-22).
-    Toggle(s.settingsDownmix, if (desktop.downmix) s.settingsDownmixOn else s.settingsDownmixOff, desktop.downmix, icon = TmIcons.VolumeUp) { on ->
-        state.extras.prefs.update { it.copy(downmix = on) }
-    }
-    val evenVolume by settings.evenVolume.collectAsState(initial = true)
-    Toggle(s.playerEvenVolume, if (evenVolume) s.settingsEvenVolumeOn else s.settingsEvenVolumeOff, evenVolume, icon = TmIcons.VolumeUp) { on ->
-        scope.launch { settings.setEvenVolume(on) }
-    }
-    AudioLanguageSetting(settings, trackPrefs, scope)
-    Toggle(
-        s.settingsSoftwareDecoding,
-        if (DesktopSettings.defaultSoftwareDecoding()) s.settingsSoftwareDecodingLinux else s.settingsSoftwareDecodingDetail,
-        desktop.softwareDecoding,
-        icon = TmIcons.Frames,
-    ) { on -> state.extras.prefs.update { it.copy(softwareDecoding = on) } }
+    // Low storage mode and Download the whole video first are on Storage and downloads, with the
+    // rest of what decides the room TMPlayer takes (user, 2026-10-22; U20); the sound and the
+    // audio language are on Subtitles and audio.
     run {
         val choices = TouchPrefs.TIMEOUT_CHOICES_MS
         Setting(
@@ -251,9 +293,88 @@ internal fun PlaybackRows(state: ShellState, jumps: Map<SetupStep, JumpTarget>) 
             scope.launch { settings.setResumeRewindMs(it) }
         }
     }
+    // A TV that discovery never finds: the same dialog as the player's Cast menu, reached without starting a cast.
+    var addingTv by remember { mutableStateOf(false) }
+    Action(s.castAddEntry, s.settingsAddTvDetail, TmIcons.Tv) { addingTv = true }
+    if (addingTv) {
+        val saved by com.tmplayer.desktop.cast.DesktopCast.discovery.saved.collectAsState()
+        com.tmplayer.ui.components.AddTvDialog(
+            saved = saved,
+            onAdd = com.tmplayer.desktop.cast.DesktopCast.discovery::add,
+            onRemove = com.tmplayer.desktop.cast.DesktopCast.discovery::remove,
+            onDismiss = { addingTv = false },
+        )
+    }
+    // The picture (HX114, issue #40: "every video too dark"): mpv's tone mapping curve and the
+    // range the decoded picture is read with. Automatic is mpv's own, as every build before; a
+    // change applies from the next video.
+    Group(s.settingsPicture)
+    val tone by settings.pictureToneMapping.collectAsState(initial = ToneMapChoice.Auto)
+    Setting(s.settingsPictureTone, s.settingsPictureToneDetail, icon = TmIcons.Palette) {
+        Segments(ToneMapChoice.entries, tone, { s.toneWord(it) }) { scope.launch { settings.setPictureToneMapping(it) } }
+    }
+    val range by settings.pictureRange.collectAsState(initial = RangeChoice.Auto)
+    Setting(s.settingsPictureRange, s.settingsPictureRangeDetail, icon = TmIcons.Image) {
+        Segments(RangeChoice.entries, range, { s.rangeWord(it) }) { scope.launch { settings.setPictureRange(it) } }
+    }
+    // The mouse where the phone has its gestures, then the decoder choice last, under Advanced:
+    // a first screen with "Force software decoding" on it read as jargon (Raju pass 2, 11.3).
+    Group(s.settingsPageMouse)
+    MouseRows(state)
+    // Remembered "Advanced" fold (T3.57): closed by default, auto-opened when Settings search jumps here.
+    val foldInteractions = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val foldShape = androidx.compose.foundation.shape.RoundedCornerShape(com.tmplayer.ui.theme.Corner.Medium)
+    androidx.compose.foundation.layout.Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp, bottom = 4.dp)
+            .clip(foldShape)
+            .rowStates(foldInteractions, foldShape, selected = false)
+            .clickable(interactionSource = foldInteractions, indication = null, role = androidx.compose.ui.semantics.Role.Button, onClick = onToggleAdvanced)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+    ) {
+        Text(s.settingsAdvanced, style = MaterialTheme.typography.titleSmall, color = Tone.muted, modifier = Modifier.weight(1f))
+        androidx.compose.material3.Icon(
+            if (advancedOpen) TmIcons.ChevronUp else TmIcons.ChevronDown,
+            contentDescription = s.settingsAdvanced,
+            tint = Tone.muted,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+    if (advancedOpen) {
+        // The default engine, with what TMPlayer recommends for this computer and why: the phone's row says the same.
+        Setting(s.settingsEngine, s.adviceLine(EngineAdvisor.forDesktop()), icon = TmIcons.Play) {
+            Segments(DesktopEngine.offered(), desktop.engine, { if (it == DesktopEngineChoice.Mpv) s.playerEngineMpv else s.settingsEngineAutomatic }) { choice ->
+                state.extras.prefs.update { it.copy(engine = choice) }
+            }
+        }
+        Toggle(
+            s.settingsSoftwareDecoding,
+            if (DesktopSettings.defaultSoftwareDecoding()) s.settingsSoftwareDecodingLinux else s.settingsSoftwareDecodingDetail,
+            desktop.softwareDecoding,
+            icon = TmIcons.Frames,
+        ) { on -> state.extras.prefs.update { it.copy(softwareDecoding = on) } }
+    }
 }
 
-/** Subtitles: how they look, when they come on and in which language, then Online subtitles. */
+private fun com.tmplayer.i18n.Strings.toneWord(choice: ToneMapChoice): String = when (choice) {
+    ToneMapChoice.Auto -> settingsPictureToneAuto
+    ToneMapChoice.On -> settingsPictureToneOn
+    ToneMapChoice.Off -> settingsPictureToneOff
+}
+
+private fun com.tmplayer.i18n.Strings.rangeWord(choice: RangeChoice): String = when (choice) {
+    RangeChoice.Auto -> settingsPictureRangeAuto
+    RangeChoice.Limited -> settingsPictureRangeLimited
+    RangeChoice.Full -> settingsPictureRangeFull
+}
+
+/**
+ * Subtitles and audio: how subtitles look, when they come on and in which language, the
+ * soundtrack's language beside them (one set of track languages, U20), the sound, then Online
+ * subtitles.
+ */
 @Composable
 internal fun SubtitlesRows(state: ShellState) {
     val s = LocalStrings.current
@@ -271,7 +392,22 @@ internal fun SubtitlesRows(state: ShellState) {
         TmIcons.Subtitles,
     ) { styling = true }
     SubtitleLanguageSettings(settings, trackPrefs, scope)
+    AudioLanguageSetting(settings, trackPrefs, scope)
     LearntLanguagesSetting(settings, scope)
+    // The sound (moved from Playback by U20), under the soundtrack's language.
+    Group(s.settingsSound)
+    val desktop by state.extras.prefs.state.collectAsState()
+    Toggle(s.settingsDownmix, if (desktop.downmix) s.settingsDownmixOn else s.settingsDownmixOff, desktop.downmix, icon = TmIcons.VolumeUp) { on ->
+        state.extras.prefs.update { it.copy(downmix = on) }
+    }
+    val evenVolume by settings.evenVolume.collectAsState(initial = true)
+    Toggle(s.playerEvenVolume, if (evenVolume) s.settingsEvenVolumeOn else s.settingsEvenVolumeOff, evenVolume, icon = TmIcons.VolumeUp) { on ->
+        scope.launch { settings.setEvenVolume(on) }
+    }
+    val volumeWarning by settings.volumeWarning.collectAsState(initial = true)
+    Toggle(s.settingsVolumeWarning, if (volumeWarning) s.settingsVolumeWarningOn else s.settingsVolumeWarningOff, volumeWarning, icon = TmIcons.VolumeUp) { on ->
+        scope.launch { settings.setVolumeWarning(on) }
+    }
     OnlineSubtitlesGroup()
 
     if (styling) SubtitleStyleDialog(settings, subtitleStyle, onClose = { styling = false })
@@ -301,10 +437,27 @@ internal fun MouseRows(state: ShellState) {
         desktop.wheelSeeks,
         icon = SettingsGlyphs.Mouse,
     ) { on -> state.extras.prefs.update { it.copy(wheelSeeks = on) } }
+    // Esc leaves the video (WP-47): on as it always was; off keeps a stray Esc from closing one.
+    Toggle(
+        s.settingsEscLeavesVideo,
+        if (desktop.escLeavesVideo) s.settingsEscLeavesVideoOn else s.settingsEscLeavesVideoOff,
+        desktop.escLeavesVideo,
+        icon = SettingsGlyphs.Mouse,
+    ) { on -> state.extras.prefs.update { it.copy(escLeavesVideo = on) } }
 }
 
-/** A clear waiting on its yes: what the prompt says, and what happens on Clear. */
-private class Confirm(val title: String, val message: String, val detail: String?, val action: () -> Unit)
+/**
+ * A clear waiting on its yes: what the prompt says, and what happens on Clear. [confirmLabel] and
+ * [destructive] for a prompt that is not a clear (resume on other devices' turn on and delete).
+ */
+private class Confirm(
+    val title: String,
+    val message: String,
+    val detail: String?,
+    val confirmLabel: String? = null,
+    val destructive: Boolean = true,
+    val action: () -> Unit,
+)
 
 /**
  * Library: which videos show, what opens on launch, the lists and Posters and details, under the
@@ -316,12 +469,9 @@ internal fun LibraryRows(state: ShellState, chatList: List<com.tmplayer.data.Cha
     val settings = state.settings
     val scope = rememberCoroutineScope()
     val toast = rememberToast()
-    val minSize by settings.minSizeBytes.collectAsState(initial = SizeFilter.DEFAULT_MIN)
-    val maxSize by settings.maxSizeBytes.collectAsState(initial = SizeFilter.DEFAULT_MAX)
     val openLast by settings.openLastChat.collectAsState(initial = false)
     val lastChatId by settings.lastChatId.collectAsState(initial = 0L)
     val rememberSearches by settings.rememberSearches.collectAsState(initial = true)
-    val resumeSync by settings.resumeSync.collectAsState(initial = false)
     val newVideoAlerts by settings.newVideoAlerts.collectAsState(initial = false)
     val history by settings.continueWatching.collectAsState(initial = emptyList())
     // Only those the kids lock shows, as the Favourites section counts them.
@@ -331,36 +481,14 @@ internal fun LibraryRows(state: ShellState, chatList: List<com.tmplayer.data.Cha
     val watchedList by state.watched.history.collectAsState(initial = emptyList())
     var confirm by remember { mutableStateOf<Confirm?>(null) }
     val undoToast = com.tmplayer.ui.components.rememberActionToast()
-
-    Setting(s.settingsSmallest, SizeFilter.label(minSize), icon = TmIcons.FilterHorizontal) {
-        Stepper(
-            onLess = { scope.launch { settings.setMinSizeBytes(SizeFilter.clampMin(SizeFilter.step(minSize, -1), maxSize)) } },
-            onMore = { scope.launch { settings.setMinSizeBytes(SizeFilter.clampMin(SizeFilter.step(minSize, 1), maxSize)) } },
-        )
-    }
-    Setting(s.settingsLargest, SizeFilter.label(maxSize), icon = TmIcons.FilterHorizontal) {
-        Stepper(
-            onLess = { scope.launch { settings.setMaxSizeBytes(SizeFilter.clampMax(SizeFilter.step(maxSize, -1), minSize)) } },
-            onMore = { scope.launch { settings.setMaxSizeBytes(SizeFilter.clampMax(SizeFilter.step(maxSize, 1), minSize)) } },
-        )
-    }
-    // Reset means the defaults, as on the phone and TV: offering it at the defaults and then
-    // clearing both ends contradicted the 50 MB the filter was still applying.
-    if (!SizeFilter.isDefault(minSize, maxSize)) {
-        Action(
-            s.settingsSizeLimitsReset,
-            s.settingsSizeLimitsResetDetail(SizeFilter.describe(SizeFilter.DEFAULT_MIN, SizeFilter.DEFAULT_MAX)),
-            TmIcons.Refresh,
-            value = s.commonReset,
-            end = RowEnd.None,
-        ) {
-            scope.launch {
-                // Widen first, so the clamp that stops the ends crossing cannot refuse the new
-                // floor on its way past the old ceiling.
-                settings.setMaxSizeBytes(SizeFilter.DEFAULT_MAX)
-                settings.setMinSizeBytes(SizeFilter.DEFAULT_MIN)
-            }
-        }
+    val historyCards = historyCardCount(state)
+    val clearHistory = rememberClearAllConfirm(
+        count = historyCards,
+        title = s.browseClearHistoryTitle,
+        message = s.browseClearHistoryMessage(historyCards),
+        detail = s.browseClearHistoryDetail,
+    ) {
+        runHistoryEdit(scope, state, undoToast, toast, { s.browseHistoryCleared }, s.browseUndo) { st, w -> com.tmplayer.data.HistoryEdits.clear(st, w) }
     }
 
     // What opens first, in the same card as which videos show, as on the phone and the TV.
@@ -380,11 +508,66 @@ internal fun LibraryRows(state: ShellState, chatList: List<com.tmplayer.data.Cha
             scope.launch {
                 settings.forgetLastChat()
                 // The row goes away on success, so the toast is the only sign.
-                toast(s.settingsForgotLastChat)
+                toast(s.settingsForgotLastChat, ToastKind.Success)
             }
         }
     }
     // The carousel and Home's other rows are on Settings' Home page (HomeLayoutRows).
+
+    // Video size limits: the one-press switch (also in a chat's Sort menu, R1) and the numbers under it, the
+    // smallest and the largest video shown (2026-12, the rows R1 took out came back as choices). All three
+    // write the two stored values; the switch reads on from 50 MB up. A choice that would put the smallest
+    // at or above the largest is refused with a plain line and keeps the old value.
+    Group(s.settingsSizeLimits)
+    val sizeMin by settings.minSizeBytes.collectAsState(initial = com.tmplayer.data.SizeFilter.DEFAULT_MIN)
+    val sizeMax by settings.maxSizeBytes.collectAsState(initial = com.tmplayer.data.SizeFilter.DEFAULT_MAX)
+    val hidingSmall = com.tmplayer.data.SizeFilter.hidesSmallClips(sizeMin)
+    val sizeWarn: (com.tmplayer.data.SizeFilter.SizeCheck) -> Unit = { check -> check.refusal?.let { toast(it, ToastKind.Warning) } }
+    Toggle(
+        s.settingsHideSmallClips,
+        if (hidingSmall) s.settingsHideSmallClipsOn else s.settingsHideSmallClipsOff,
+        hidingSmall,
+        icon = TmIcons.FilterHorizontal,
+    ) { on -> scope.launch { runCatching { settings.setHideSmallClips(on) }.onSuccess(sizeWarn).onFailure { toast(com.tmplayer.data.Failures.humanise(it)) } } }
+    ChoiceSetting(
+        s.settingsSmallest,
+        s.settingsSizeSmallestDetail,
+        TmIcons.FilterHorizontal,
+        com.tmplayer.data.SizeFilter.minLabel(sizeMin),
+        com.tmplayer.data.SizeFilter.minChoices(sizeMin).map { bytes ->
+            MenuChoice(com.tmplayer.data.SizeFilter.minLabel(bytes), null, bytes == sizeMin) {
+                scope.launch { runCatching { settings.setMinSizeBytes(bytes) }.onSuccess(sizeWarn).onFailure { toast(com.tmplayer.data.Failures.humanise(it)) } }
+            }
+        },
+    )
+    ChoiceSetting(
+        s.settingsLargest,
+        s.settingsSizeLargestDetail,
+        TmIcons.FilterHorizontal,
+        com.tmplayer.data.SizeFilter.maxLabel(sizeMax),
+        com.tmplayer.data.SizeFilter.maxChoices(sizeMax).map { bytes ->
+            MenuChoice(com.tmplayer.data.SizeFilter.maxLabel(bytes), null, bytes == sizeMax) {
+                scope.launch { runCatching { settings.setMaxSizeBytes(bytes) }.onSuccess(sizeWarn).onFailure { toast(com.tmplayer.data.Failures.humanise(it)) } }
+            }
+        },
+    )
+    // Reset only while a limit is set, so the row is never a button that does nothing.
+    if (!com.tmplayer.data.SizeFilter.isDefault(sizeMin, sizeMax)) {
+        Action(
+            s.settingsSizeReset,
+            s.settingsSizeLimitsResetDetail(
+                com.tmplayer.data.SizeFilter.describe(com.tmplayer.data.SizeFilter.DEFAULT_MIN, com.tmplayer.data.SizeFilter.DEFAULT_MAX),
+            ),
+            TmIcons.Refresh,
+            end = RowEnd.None,
+        ) { scope.launch { runCatching { settings.resetSizeLimits() }.onFailure { toast(com.tmplayer.data.Failures.humanise(it)) } } }
+    }
+    Text(
+        com.tmplayer.data.SizeFilter.hiddenLine(sizeMin, sizeMax),
+        style = MaterialTheme.typography.bodySmall,
+        color = Tone.muted,
+        modifier = Modifier.padding(start = SETTING_INSET, end = SETTING_INSET, top = 4.dp),
+    )
 
     // The lists TMPlayer keeps: recent searches, then a clear for each list with anything in it.
     Group(s.settingsLists)
@@ -395,19 +578,6 @@ internal fun LibraryRows(state: ShellState, chatList: List<com.tmplayer.data.Cha
         rememberSearches,
         icon = TmIcons.Search,
     ) { on -> scope.launch { settings.setRememberSearches(on) } }
-    // Resume across devices: opt in, the row saying what it writes and where (ResumeSync).
-    Toggle(
-        s.settingsResumeSync,
-        if (resumeSync) s.settingsResumeSyncOn else s.settingsResumeSyncOff,
-        resumeSync,
-        icon = TmIcons.History,
-    ) { on ->
-        scope.launch {
-            settings.setResumeSync(on)
-            // The switch and its line say it is on; nothing more to say.
-            if (on) com.tmplayer.data.ResumeSync.syncSoon(settings, afterMs = 0)
-        }
-    }
     // The picker: the chats added decide what Chats, Home and search show (HX27). The one list of
     // which chats TMPlayer shows: a chat's "Remove from TMPlayer" unticks a chat here (2026-11-01).
     val added by com.tmplayer.data.AddedChats.choice.collectAsState()
@@ -425,16 +595,14 @@ internal fun LibraryRows(state: ShellState, chatList: List<com.tmplayer.data.Cha
             scope.launch {
                 val count = favourites.size
                 settings.clearFavorites(allowedChats)
-                toast(s.settingsFavouritesCleared(count))
+                toast(s.settingsFavouritesCleared(count), ToastKind.Success)
             }
         }
     }
     // One Clear history, as History's own: Continue watching and Watched together, Watch later
-    // kept, done at once and said with Undo.
+    // kept, asked first (HX59) and said with Undo.
     if (history.isNotEmpty() || watchedList.isNotEmpty()) {
-        Action(s.browseClearHistory, s.browseClearHistoryDetail, TmIcons.Close, end = RowEnd.None) {
-            runHistoryEdit(scope, state, undoToast, toast, { s.browseHistoryCleared }, s.browseUndo) { st, w -> com.tmplayer.data.HistoryEdits.clear(st, w) }
-        }
+        Action(s.browseClearHistory, s.browseClearHistoryDetail, TmIcons.Close, end = RowEnd.None, onClick = clearHistory)
     }
 
     OnlineMetadataGroup(Modifier.jumpTarget(jumps.getValue(SetupStep.Posters)))
@@ -444,7 +612,8 @@ internal fun LibraryRows(state: ShellState, chatList: List<com.tmplayer.data.Cha
             title = asked.title,
             message = asked.message,
             detail = asked.detail,
-            confirmLabel = s.commonClear,
+            confirmLabel = asked.confirmLabel ?: s.commonClear,
+            destructive = asked.destructive,
             onConfirm = {
                 confirm = null
                 asked.action()
@@ -460,12 +629,11 @@ internal fun LibraryRows(state: ShellState, chatList: List<com.tmplayer.data.Cha
  * their own on the list before.
  */
 @Composable
-internal fun AccountRows(state: ShellState, onPin: (DesktopPinFlow) -> Unit, onKidsChats: () -> Unit) {
+internal fun PrivacyRows(state: ShellState, onPin: (DesktopPinFlow) -> Unit, onKidsChats: () -> Unit) {
     val s = LocalStrings.current
     val settings = state.settings
     val scope = rememberCoroutineScope()
     val appLock by settings.appLock.collectAsState(initial = AppLockSettings())
-    var confirmSignOut by remember { mutableStateOf(false) }
 
     Group(s.lockTitle)
     if (!appLock.pinSet) {
@@ -490,8 +658,24 @@ internal fun AccountRows(state: ShellState, onPin: (DesktopPinFlow) -> Unit, onK
         }
     }
     Action(s.lockAllowedChats, s.lockAllowedChatsDetail(count = appLock.kidsChats.size), TmIcons.List) { onKidsChats() }
+    // 18+ videos stay blurred unless this is on AND Telegram's own account allows it (LG7); disabled with the reason when the account decides.
+    val showSensitive by settings.showSensitive.collectAsState(initial = false)
+    val locked = com.tmplayer.ui.components.SensitiveGate.accountLocked
+    Toggle(
+        s.settingsShowSensitive,
+        if (locked) s.settingsShowSensitiveAccount else s.settingsShowSensitiveDetail,
+        showSensitive && !locked,
+        icon = TmIcons.VisibilityOff,
+        enabled = !locked,
+    ) { on -> scope.launch { settings.setShowSensitive(on) } }
     if (appLock.pinSet) {
-        Action(s.lockRemovePin, s.lockRemovePinDetail, TmIcons.Close) { onPin(DesktopPinFlow.Remove) }
+        Action(
+            s.lockRemovePin,
+            s.lockRemovePinDetail,
+            TmIcons.Close,
+            titleColor = MaterialTheme.colorScheme.error,
+            hue = TileHue.Red,
+        ) { onPin(DesktopPinFlow.Remove) }
     }
     Text(
         s.lockForgot,
@@ -499,20 +683,224 @@ internal fun AccountRows(state: ShellState, onPin: (DesktopPinFlow) -> Unit, onK
         color = Tone.muted,
         modifier = Modifier.padding(horizontal = SETTING_INSET),
     )
+    // What leaves this computer and what the privacy page says about it (moved from About and help
+    // by U20): the one switch that sends anything, beside the page explaining it.
+    Group(s.settingsPrivacy)
+    Action(s.settingsPrivacy, s.settingsPrivacyComputer, TmIcons.Lock, end = RowEnd.External) {
+        OpenExternal.browse(About.PRIVACY)
+    }
+    // The one setting that sends anything anywhere but Telegram and GitHub, off until it is asked
+    // for (CP102g). A build with no DSN has nowhere to send a report, so the row is not drawn.
+    if (com.tmplayer.desktop.DesktopCrashReports.available) {
+        val crashReports by settings.crashReports.collectAsState(initial = false)
+        Toggle(
+            s.settingsCrashReports,
+            if (crashReports) s.settingsCrashReportsOn else s.settingsCrashReportsOff,
+            crashReports,
+            icon = TmIcons.Warning,
+        ) { on ->
+            scope.launch {
+                val _ = runCatching { settings.setCrashReports(on) }
+                withContext(Dispatchers.IO) {
+                    if (on) com.tmplayer.desktop.DesktopCrashReports.start(true) else com.tmplayer.desktop.DesktopCrashReports.stop()
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Account (WP-08): who is signed in, where (the devices), keeping the place on every device, the
+ * profiles on this computer and Sign out, which asks first. The page is behind Settings' PIN, so a
+ * profile's sign out stays behind it too.
+ */
+@Composable
+internal fun AccountRows(state: ShellState) {
+    val s = LocalStrings.current
+    val settings = state.settings
+    val scope = rememberCoroutineScope()
+    var confirmSignOut by remember { mutableStateOf(false) }
     Group(s.settingsAccountSignedIn)
     // Where the account is signed in, and ending a session (CP83): behind this page's PIN.
     Action(s.settingsDevices, s.settingsDevicesDetail, TmIcons.Phone) { com.tmplayer.ui.settings.DevicesScreenState.open = true }
+    // Keep my place on all my devices (FQ12, moved here from Library): the one switch for the sync
+    // file in the viewer's own Saved Messages, the privacy line as its words. Turning it on is the
+    // answer to the question, so it asks nothing more; off keeps the file, which the row below
+    // takes away.
+    val toast = rememberToast()
+    val resumeSync by settings.resumeSync.collectAsState(initial = false)
+    val resumeSyncStatus by settings.resumeSyncStatus.collectAsState(initial = null)
+    val resumeSyncAt by settings.resumeSyncAt.collectAsState(initial = 0L)
+    val resumeSyncRunning by com.tmplayer.data.ResumeSync.running.collectAsState()
+    val syncBackupAt by com.tmplayer.data.SyncAnswerBackup.savedAt.collectAsState()
+    var syncConfirm by remember { mutableStateOf<Confirm?>(null) }
+    Toggle(s.syncplaceSwitch, if (resumeSync) s.syncplaceSwitchOn else s.syncplaceSwitchOff, resumeSync, icon = TmIcons.History) { on ->
+        if (on) {
+            scope.launch {
+                settings.setResumeSync(true)
+                settings.setKeepPlaceCardSeen()
+                com.tmplayer.data.ResumeSync.syncSoon(settings, afterMs = 0)
+            }
+            toast(s.syncplaceStarted)
+        } else {
+            scope.launch { settings.setResumeSync(false) }
+        }
+    }
+    // What goes into the file, in one plain line, in full under the switch.
+    Text(
+        s.syncplacePrivacy,
+        style = MaterialTheme.typography.bodySmall,
+        color = Tone.muted,
+        modifier = Modifier.padding(horizontal = SETTING_INSET),
+    )
+    // Where the file and the backups are kept: Saved Messages, or a private channel of the viewer's
+    // own with only them in it (HX87). Its page has the guide.
+    val syncChannel by settings.syncChannel.collectAsState(initial = null)
+    val syncChannelBlock by settings.syncChannelBlock.collectAsState(initial = null)
+    Action(
+        s.syncchannelRowTitle,
+        com.tmplayer.ui.settings.syncChannelRowLine(s, syncChannel, syncChannelBlock),
+        TmIcons.Account,
+    ) { com.tmplayer.ui.settings.SyncChannelScreenState.open = true }
+    if (resumeSync) {
+        // Sync now, with how the last sync went under it; Replace when the file there could not
+        // be read, which asks first. Run in the app's own scope, so leaving Settings does not
+        // stop it half way.
+        Action(
+            com.tmplayer.data.SyncWords.action(resumeSyncStatus),
+            com.tmplayer.data.SyncWords.status(resumeSyncStatus, resumeSyncAt, resumeSyncRunning),
+            TmIcons.Refresh,
+            end = RowEnd.None,
+            enabled = !resumeSyncRunning,
+        ) {
+            if (resumeSyncStatus?.kind == com.tmplayer.data.SyncStatus.Kind.Unreadable) {
+                syncConfirm = Confirm(
+                    title = s.settingsResumeSyncReplaceTitle,
+                    message = s.settingsResumeSyncReplaceMessage,
+                    detail = null,
+                    confirmLabel = s.settingsResumeSyncReplace,
+                ) {
+                    com.tmplayer.platform.Background.scope.launch {
+                        com.tmplayer.data.ResumeSync.sync(settings, manual = true, replace = true)
+                    }
+                }
+            } else {
+                com.tmplayer.platform.Background.scope.launch { com.tmplayer.data.ResumeSync.sync(settings, manual = true) }
+            }
+        }
+        // The lists from before a destructive answer, put back through a sync (HX96 review).
+        if (com.tmplayer.data.SyncAnswerBackup.fresh(syncBackupAt, System.currentTimeMillis())) {
+            Action(
+                s.syncplaceConflictRestore,
+                s.syncplaceConflictRestoreDetail(s.formatter.dateTime(syncBackupAt)),
+                TmIcons.History,
+                end = RowEnd.None,
+                enabled = !resumeSyncRunning,
+            ) {
+                toast(s.syncplaceConflictRestored, ToastKind.Success)
+                com.tmplayer.platform.Background.scope.launch { runCatching { com.tmplayer.data.ResumeSync.restoreBefore(settings) } }
+            }
+        }
+        Action(
+            s.settingsResumeSyncDelete,
+            s.settingsResumeSyncDeleteDetail,
+            TmIcons.Delete,
+            end = RowEnd.None,
+            titleColor = MaterialTheme.colorScheme.error,
+            hue = TileHue.Red,
+        ) {
+            syncConfirm = Confirm(
+                title = s.settingsResumeSyncDeleteTitle,
+                message = s.settingsResumeSyncDeleteMessage,
+                detail = null,
+                confirmLabel = s.commonDelete,
+            ) {
+                scope.launch {
+                    val deleted = kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        runCatching { com.tmplayer.data.ResumeSync.turnOffAndDelete(settings) }.getOrDefault(false)
+                    }
+                    toast(if (deleted) s.settingsResumeSyncDeleted else s.settingsResumeSyncDeleteFailed, if (deleted) ToastKind.Success else ToastKind.Error)
+                }
+            }
+        }
+    }
+    syncConfirm?.let { asked ->
+        ConfirmDialog(
+            title = asked.title,
+            message = asked.message,
+            detail = asked.detail,
+            confirmLabel = asked.confirmLabel ?: s.commonClear,
+            destructive = asked.destructive,
+            onConfirm = {
+                syncConfirm = null
+                asked.action()
+            },
+            onDismiss = { syncConfirm = null },
+        )
+    }
+    ProfileRows(state)
     // Last, under the card rather than in it: the one press here that ends the session. It asks first.
     SignOutButton(s.settingsSignOut) { confirmSignOut = true }
     if (confirmSignOut) SignOutDialog(state, onDismiss = { confirmSignOut = false })
 }
 
 /**
- * About and help: the version and its updates (only where this build updates itself), the backup,
- * then help, privacy and About TMPlayer, and the privacy note at the end, as the phone's page has them.
+ * The profiles on this computer (HX88): Switch profile and Remove all accounts once there are two,
+ * Add account while there is room (one profile too: it is how a second one is added). Each press
+ * goes through the process's [com.tmplayer.ui.lock.ProfileFlow], which draws what it asks (the app
+ * lock's PIN, the question while a video plays, the picker) over this page.
  */
 @Composable
-internal fun AboutRows(state: ShellState, version: String, onShowAbout: () -> Unit) {
+internal fun ProfileRows(state: ShellState) {
+    val s = LocalStrings.current
+    val flow = remember { com.tmplayer.desktop.profiles.DesktopProfiles.flow() }
+    val list by remember(flow) {
+        flow?.switcher?.profiles ?: kotlinx.coroutines.flow.MutableStateFlow(com.tmplayer.data.AccountRules.adopted(0L))
+    }.collectAsState()
+    val several = com.tmplayer.data.ProfilePicker.atLaunch(list)
+    var confirmRemoveAll by remember { mutableStateOf(false) }
+    if (several) {
+        Action(s.profilesSwitchProfile, list.active?.shownName.orEmpty(), TmIcons.Person) { flow?.ask() }
+    }
+    if (com.tmplayer.data.AccountRules.canAdd(list)) {
+        Action(s.profilesAdd, s.profilesAddDetail(count = com.tmplayer.data.AccountRules.MAX), TmIcons.PersonAdd) { flow?.add() }
+    }
+    if (several) {
+        Action(
+            s.profilesRemoveAll,
+            s.profilesRemoveAllDetail,
+            TmIcons.Delete,
+            titleColor = MaterialTheme.colorScheme.error,
+            hue = SettingsHues.ofRow("remove_all_accounts", SettingsGroup.Accounts),
+        ) { confirmRemoveAll = true }
+    }
+    if (confirmRemoveAll) {
+        ConfirmDialog(
+            title = s.profilesRemoveAllTitle,
+            message = s.profilesRemoveAllBody,
+            confirmLabel = s.profilesRemoveAll,
+            destructive = true,
+            onDismiss = { confirmRemoveAll = false },
+            onConfirm = {
+                confirmRemoveAll = false
+                flow?.removeAll(deleteDownloads = false) { result ->
+                    if (result is com.tmplayer.data.SignOutResult.SignedOut) {
+                        java.awt.EventQueue.invokeLater {
+                            state.showChats(com.tmplayer.ui.browse.BrowseSection.of(com.tmplayer.ui.browse.BrowseTab.Chats))
+                        }
+                    }
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Downloads and data, under the storage rows (WP-08): the backup, to a file and back. Settings,
+ * lists and resume points, never the Telegram sign in.
+ */
+@Composable
+internal fun BackupRows(state: ShellState, version: String) {
     val s = LocalStrings.current
     val settings = state.settings
     val scope = rememberCoroutineScope()
@@ -522,15 +910,169 @@ internal fun AboutRows(state: ShellState, version: String, onShowAbout: () -> Un
     val backups = remember(settings, state.watched, version) {
         BackupService(settings, state.watched, OnlineMetadata.current?.store, version, bookmarks = state.bookmarks)
     }
+    Group(s.backupSection)
+    Action(s.backupBackUp, s.backupBackUpDetail, TmIcons.Download) {
+        scope.launch {
+            val file = FilePicker.save(s.backupSaveTitle, backups.fileName(), "json") ?: return@launch
+            val saved = withContext(Dispatchers.IO) { runCatching { file.writeText(backups.export()) }.isSuccess }
+            toast(if (saved) s.backupSavedTo(file.absolutePath) else s.backupFailed, if (saved) ToastKind.Success else ToastKind.Error)
+        }
+    }
+    // A restore under way (WP-97): the row says so and does nothing when pressed again.
+    val restoring by com.tmplayer.data.RestoreRun.running.collectAsState()
+    Action(s.backupRestore, if (restoring) s.backupRestoring else s.backupRestoreDetail, TmIcons.Refresh, enabled = !restoring) {
+        scope.launch {
+            val file = FilePicker.open(s.backupPickTitle, "json") ?: return@launch
+            val text = withContext(Dispatchers.IO) {
+                // No backup comes near this; a video picked by mistake is not read whole.
+                runCatching { file.takeIf { it.length() <= 32L * 1024 * 1024 }?.readText() }.getOrNull()
+            }
+            if (text == null) {
+                toast(s.backupReadFailed, ToastKind.Error)
+                return@launch
+            }
+            when (val read = backups.read(text)) {
+                is BackupRead.Ok -> {
+                    val plan = backups.plan(read.backup)
+                    if (plan.nothing) toast(s.backupRestoreNothing) else restorePlan = plan
+                }
+                else -> BackupWords.refusal(read)?.let { toast(it) }
+            }
+        }
+    }
+
+    restorePlan?.let { plan ->
+        ConfirmDialog(
+            title = s.backupRestoreTitle,
+            message = BackupWords.restoreMessage(plan),
+            detail = s.backupRestoreUntouched,
+            confirmLabel = s.backupRestoreConfirm,
+            destructive = false,
+            onConfirm = {
+                restorePlan = null
+                // Once at a time, off the window's thread, and the truth when it fails (RestoreRun); for
+                // the profile open now, so a switch from the profile menu part way stops it (SEC2-04).
+                com.tmplayer.data.RestoreRun.start(
+                    work = { withContext(Dispatchers.IO) { backups.restore(plan.backup) } },
+                ) { outcome ->
+                    when (outcome) {
+                        com.tmplayer.data.RestoreRun.Outcome.Done -> toast(s.backupRestored, ToastKind.Success)
+                        com.tmplayer.data.RestoreRun.Outcome.Failed -> toast(s.backupRestoreFailed, ToastKind.Error)
+                        com.tmplayer.data.RestoreRun.Outcome.AlreadyRunning -> Unit
+                    }
+                }
+            },
+            onDismiss = { restorePlan = null },
+        )
+    }
+}
+
+/**
+ * Help (WP-08): the tour, what is new, the ways to reach the developer, the keyboard sheet, and the
+ * two pages under it, Redo setup choices and Troubleshooting.
+ */
+@Composable
+internal fun HelpRows(state: ShellState, onOpenPage: (SettingsCategory) -> Unit) {
+    val s = LocalStrings.current
+    val settings = state.settings
+    val scope = rememberCoroutineScope()
+    var whatsNew by remember { mutableStateOf(false) }
+    var reporting by remember { mutableStateOf<com.tmplayer.data.FeedbackReport.Kind?>(null) }
+    Action(s.settingsTour, s.settingsTourBody, TmIcons.Help) { scope.launch { settings.openTour() } }
+    Action(s.settingsWhatsNew, s.settingsWhatsNewDetail(WhatsNew.VERSION), TmIcons.StarOutline) { whatsNew = true }
+    Action(s.settingsChangelog, s.settingsChangelogDetail, TmIcons.List, end = RowEnd.External) {
+        OpenExternal.browse(WhatsNew.CHANGELOG)
+    }
+    val inbox = com.tmplayer.data.FeedbackReports.available
+    Action(s.settingsReportProblem, if (inbox) s.settingsReportProblemDetailInbox else s.settingsReportProblemDetail, TmIcons.Bug) {
+        reporting = com.tmplayer.data.FeedbackReport.Kind.Problem
+    }
+    // HX64: an idea, written here with the inbox, else on GitHub's feature request page.
+    Action(s.settingsRequestFeature, s.settingsRequestFeatureDetail, TmIcons.Send) {
+        reporting = com.tmplayer.data.FeedbackReport.Kind.Feature
+    }
+    // The shell's keys, as the sheet "?" and F1 open (WP-51).
+    Action(s.settingsKeyboardShortcuts, s.keysShellTitle, TmIcons.List) { state.shortcutsOpen = true }
+    Action(s.settingsRedoSetupChoices, s.setupChoicesSummary, TmIcons.Checklist, hue = SettingsHues.ofRow("setup_choices", SettingsGroup.Help)) { onOpenPage(SettingsCategory.SetupChoices) }
+    Action(s.settingsPageTroubleshooting, s.settingsPageTroubleshootingSummary, TmIcons.Logs, hue = SettingsHues.ofRow("troubleshooting", SettingsGroup.Help)) { onOpenPage(SettingsCategory.Troubleshooting) }
+
+    if (whatsNew) WhatsNewPopup(onClose = { whatsNew = false })
+    reporting?.let { kind -> FeedbackPopup(onClose = { reporting = null }, kind = kind) }
+}
+
+/**
+ * Troubleshooting, under Help (WP-08): the proxy for a network where Telegram is blocked, the logs
+ * to attach to a report, and for developers the name report.
+ */
+@Composable
+internal fun TroubleshootingRows(state: ShellState) {
+    val s = LocalStrings.current
+    val settings = state.settings
+    val scope = rememberCoroutineScope()
+    val toast = rememberToast()
+    val developerOptions by settings.developerOptions.collectAsState(initial = false)
+    // A proxy (CP77), for a network where Telegram is blocked: the connecting help's own screen.
+    val proxyOn by com.tmplayer.data.Td.proxyOn.collectAsState()
+    Action(s.proxyTitle, if (proxyOn) s.proxyInUse else s.proxySettingsDetailOff, TmIcons.Wifi) {
+        com.tmplayer.ui.connect.ProxyScreenState.open = true
+    }
+    // Beside the proxy (HX112): the viewer's own API ID, for a network that limits or blocks TMPlayer's.
+    val pair by com.tmplayer.data.Td.apiPair.collectAsState()
+    val pairLine = when {
+        pair.damaged -> s.apiidDamagedEnter
+        pair.pending -> s.apiidPending
+        pair.inUse != null -> s.apiidInUseOwn(pair.inUse?.id.toString())
+        else -> s.apiidBuiltIn
+    }
+    Action(s.apiidTitle, pairLine, TmIcons.Lock) {
+        com.tmplayer.ui.connect.ApiIdScreenState.open = true
+    }
+    // The logs to attach to that report (CP59), scrubbed of names and ids before they are written.
+    Action(s.logsSave, s.logsSaveDetail, TmIcons.Logs, end = RowEnd.None) {
+        scope.launch {
+            val lines = withContext(Dispatchers.IO) { DesktopLog.recentLines(LogExport.MAX_LINES) }
+            if (lines.isEmpty()) {
+                toast(s.logsEmpty)
+                return@launch
+            }
+            val file = FilePicker.save(s.logsSaveTitle, LogExport.fileName(), "txt") ?: return@launch
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val known = LogExport.knownNames(settings, state.watched)
+                    file.writeText(LogExport.report(desktopFeedbackFacts(), lines, known))
+                }.isSuccess
+            }
+            toast(if (saved) s.logsSavedTo(file.absolutePath) else s.logsFailed, if (saved) ToastKind.Success else ToastKind.Error)
+        }
+    }
+    // Developers only (see DevOptions): how the last chat's file names were read.
+    if (developerOptions || DevOptions.forced) {
+        Action(s.logsNameReport, s.logsNameReportDetail, TmIcons.Checklist, end = RowEnd.None) {
+            scope.launch {
+                val file = withContext(Dispatchers.IO) { runCatching { saveNameCheck() } }
+                file.onSuccess { toast(if (it == null) s.logsNameReportEmpty else s.logsNameReportSaved(it.absolutePath)) }
+                    .onFailure { toast(s.logsFailed, ToastKind.Error) }
+            }
+        }
+    }
+}
+
+/**
+ * About (WP-08): the version and its updates (only where this build updates itself), the licence
+ * and notices, Support and About TMPlayer, and the privacy note at the end.
+ */
+@Composable
+internal fun AboutRows(state: ShellState, version: String, onShowAbout: () -> Unit) {
+    val s = LocalStrings.current
+    val settings = state.settings
+    val scope = rememberCoroutineScope()
+    val toast = rememberToast()
     val notifyUpdates by settings.updateNotify.collectAsState(initial = true)
     val testVersions by settings.updateTestVersions.collectAsState(initial = false)
     var askTestVersions by remember { mutableStateOf(false) }
     val updateState by Updates.state.collectAsState()
-    val developerOptions by settings.developerOptions.collectAsState(initial = false)
     val supportCounters by settings.supportCounters.collectAsState(initial = SupportReminder.Counters())
     var supporting by remember { mutableStateOf(false) }
-    var whatsNew by remember { mutableStateOf(false) }
-    var reporting by remember { mutableStateOf(false) }
 
     state.extras.updates?.let { updates ->
         Group(s.settingsVersion)
@@ -564,7 +1106,7 @@ internal fun AboutRows(state: ShellState, version: String, onShowAbout: () -> Un
                         toast(after.message)
                         Updates.dismiss()
                     }
-                    else -> toast(s.settingsUpToDate(version))
+                    else -> toast(s.settingsUpToDate(version), ToastKind.Success)
                 }
             }
         }
@@ -606,123 +1148,27 @@ internal fun AboutRows(state: ShellState, version: String, onShowAbout: () -> Un
         )
     }
 
-    // To a file and back: settings, lists and resume points, never the Telegram sign in. Here
-    // rather than on Library since 2026-11-01: it is the whole account's, not the library's.
-    Group(s.backupSection)
-    Action(s.backupBackUp, s.backupBackUpDetail, TmIcons.Download) {
-        scope.launch {
-            val file = FilePicker.save(s.backupSaveTitle, backups.fileName(), "json") ?: return@launch
-            val saved = withContext(Dispatchers.IO) { runCatching { file.writeText(backups.export()) }.isSuccess }
-            toast(if (saved) s.backupSavedTo(file.absolutePath) else s.backupFailed)
-        }
-    }
-    Action(s.backupRestore, s.backupRestoreDetail, TmIcons.Refresh) {
-        scope.launch {
-            val file = FilePicker.open(s.backupPickTitle, "json") ?: return@launch
-            val text = withContext(Dispatchers.IO) {
-                // No backup comes near this; a video picked by mistake is not read whole.
-                runCatching { file.takeIf { it.length() <= 32L * 1024 * 1024 }?.readText() }.getOrNull()
-            }
-            if (text == null) {
-                toast(s.backupReadFailed)
-                return@launch
-            }
-            when (val read = backups.read(text)) {
-                is BackupRead.Ok -> {
-                    val plan = backups.plan(read.backup)
-                    if (plan.nothing) toast(s.backupRestoreNothing) else restorePlan = plan
-                }
-                else -> BackupWords.refusal(read)?.let { toast(it) }
-            }
-        }
-    }
-
-    restorePlan?.let { plan ->
-        ConfirmDialog(
-            title = s.backupRestoreTitle,
-            message = BackupWords.restoreMessage(plan),
-            detail = s.backupRestoreUntouched,
-            confirmLabel = s.backupRestoreConfirm,
-            destructive = false,
-            onConfirm = {
-                restorePlan = null
-                scope.launch {
-                    val done = runCatching { backups.restore(plan.backup) }.isSuccess
-                    toast(if (done) s.backupRestored else s.backupReadFailed)
-                }
-            },
-            onDismiss = { restorePlan = null },
-        )
-    }
-    Group(s.settingsHelp)
-    // A proxy (CP77), for a network where Telegram is blocked: the connecting help's own screen.
-    val proxyOn by com.tmplayer.data.Td.proxyOn.collectAsState()
-    Action(s.proxyTitle, if (proxyOn) s.proxyInUse else s.proxySettingsDetailOff, TmIcons.Wifi) {
-        com.tmplayer.ui.connect.ProxyScreenState.open = true
-    }
-    Action(s.settingsTour, s.settingsTourBody, TmIcons.Help) { scope.launch { settings.openTour() } }
-    Action(s.settingsWhatsNew, s.settingsWhatsNewDetail(WhatsNew.VERSION), TmIcons.StarOutline) { whatsNew = true }
-    Action(s.settingsChangelog, s.settingsChangelogDetail, TmIcons.List, end = RowEnd.External) {
-        OpenExternal.browse(WhatsNew.CHANGELOG)
-    }
-    Action(s.settingsReportProblem, s.settingsReportProblemDetail, TmIcons.Bug) { reporting = true }
-    // The logs to attach to that report (CP59), scrubbed of names and ids before they are written.
-    Action(s.logsSave, s.logsSaveDetail, TmIcons.Logs, end = RowEnd.None) {
-        scope.launch {
-            val lines = withContext(Dispatchers.IO) { DesktopLog.recentLines(LogExport.MAX_LINES) }
-            if (lines.isEmpty()) {
-                toast(s.logsEmpty)
-                return@launch
-            }
-            val file = FilePicker.save(s.logsSaveTitle, LogExport.fileName(), "txt") ?: return@launch
-            val saved = withContext(Dispatchers.IO) {
-                runCatching {
-                    val known = LogExport.knownNames(settings, state.watched)
-                    file.writeText(LogExport.report(desktopFeedbackFacts(), lines, known))
-                }.isSuccess
-            }
-            toast(if (saved) s.logsSavedTo(file.absolutePath) else s.logsFailed)
-        }
-    }
-    // Developers only (see DevOptions): how the last chat's file names were read.
-    if (developerOptions || DevOptions.forced) {
-        Action(s.logsNameReport, s.logsNameReportDetail, TmIcons.Checklist, end = RowEnd.None) {
-            scope.launch {
-                val file = withContext(Dispatchers.IO) { runCatching { saveNameCheck() } }
-                file.onSuccess { toast(if (it == null) s.logsNameReportEmpty else s.logsNameReportSaved(it.absolutePath)) }
-                    .onFailure { toast(s.logsFailed) }
-            }
-        }
-    }
-    Action(s.settingsPrivacy, s.settingsPrivacyComputer, TmIcons.Lock, end = RowEnd.External) {
-        OpenExternal.browse(About.PRIVACY)
-    }
-    // The one setting that sends anything anywhere but Telegram and GitHub, off until it is asked
-    // for (CP102g). A build with no DSN has nowhere to send a report, so the row is not drawn.
-    if (com.tmplayer.desktop.DesktopCrashReports.available) {
-        val crashReports by settings.crashReports.collectAsState(initial = false)
-        Toggle(
-            s.settingsCrashReports,
-            if (crashReports) s.settingsCrashReportsOn else s.settingsCrashReportsOff,
-            crashReports,
-            icon = TmIcons.Warning,
-        ) { on ->
-            scope.launch {
-                runCatching { settings.setCrashReports(on) }
-                withContext(Dispatchers.IO) {
-                    if (on) com.tmplayer.desktop.DesktopCrashReports.start(true) else com.tmplayer.desktop.DesktopCrashReports.stop()
-                }
-            }
-        }
-    }
     Action(s.settingsLawfulUse, s.settingsLawfulUseDetail, TmIcons.Gavel, end = RowEnd.External) {
         OpenExternal.browse(About.LEGAL)
     }
-    if (SupportReminder.enabled) {
+    // The sponsor sheet with one Close (S4a), never the shared clock; left out under the kids lock
+    // or a PIN on the profile. The old window where no shell host is drawn (the render tests).
+    val sponsor = com.tmplayer.ui.sponsor.LocalSponsor.current
+    if (sponsor != null) {
+        if (sponsor.available) {
+            Action(
+                if (supportCounters.supporter) About.SUPPORT_THANKS_TITLE else About.SUPPORT_TITLE,
+                s.supportPlaceCard,
+                TmIcons.Favorite,
+                hue = com.tmplayer.ui.theme.TileHue.Pink,
+            ) { sponsor.openFromSettings() }
+        }
+    } else if (SupportReminder.enabled) {
         Action(
             if (supportCounters.supporter) About.SUPPORT_THANKS_TITLE else About.SUPPORT_TITLE,
             s.settingsSupportDetail,
             TmIcons.Favorite,
+            hue = com.tmplayer.ui.theme.TileHue.Pink,
         ) { supporting = true }
         // The occasional support notification's switch is on the Notifications page (CP76).
     }
@@ -734,9 +1180,7 @@ internal fun AboutRows(state: ShellState, version: String, onShowAbout: () -> Un
         modifier = Modifier.padding(start = SETTING_INSET, end = SETTING_INSET, top = 12.dp),
     )
 
-    if (supporting) SupportPopup(from = "settings", onClose = { supporting = false })
-    if (whatsNew) WhatsNewPopup(onClose = { whatsNew = false })
-    if (reporting) FeedbackPopup(onClose = { reporting = false })
+    if (supporting) SupportPopup(onClose = { supporting = false }, onStarred = { Background.scope.launch { val _ = runCatching { settings.markSupportStarred() } } })
 }
 
 /**

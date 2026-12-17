@@ -40,6 +40,12 @@ data class MediaItem(
      */
     val canBeSaved: Boolean = true,
     /**
+     * Telegram marks the post or its chat 18+ (`RestrictionInfo.hasSensitiveContent`). The video is
+     * still listed and plays; every place its picture shows blurs it until the viewer reveals it,
+     * unless they turned the blur off ([SettingsStore.showSensitive]).
+     */
+    val sensitive: Boolean = false,
+    /**
      * The post's caption, trimmed, or empty. A second source for the episode when the file name
      * does not carry one: see [MediaName.parse].
      */
@@ -106,7 +112,37 @@ data class MediaItem(
     val startSec: Int = 0,
     /** Telegram's seek thumbnails for the video, a sprite and its map, or null. See [StoryboardMaps]. */
     val storyboard: StoryboardFiles? = null,
+    /**
+     * The file id of the photo of the album this video was sent in, when that photo is the picture
+     * [thumbnailFileId] shows (the video had no cover of its own): see [AlbumPosts.fold]. 0 for a
+     * video that is not in an album, whose album has no photo, or one not read yet. An older cache
+     * without it reads 0 and the card keeps the picture it had.
+     */
+    val albumPhotoFileId: Int = 0,
+    /**
+     * True when the uploader chose a cover for this video (`MessageVideo.cover`), which an album's
+     * photo never replaces. False for a video with only the frame Telegram took.
+     */
+    val hasCover: Boolean = false,
+    /**
+     * Telegram's stable id of the picture [thumbnailFileId] names, as the mapper read it. Never read
+     * it for drawing or keeping: [thumbnailKey] is the one to use, empty for a protected video.
+     */
+    internal val pictureKey: String = "",
 ) {
+    /**
+     * Telegram's stable id of the picture [thumbnailFileId] names (`file.remote.uniqueId`), or empty
+     * where there is none. Unlike the file id it names the same picture after a restart and in any
+     * profile, so Home's thumbnails kept on the disk under it ([HomeThumbs]) are drawn sharp on a
+     * cold start's first frame, before Telegram answers. Changed together with [thumbnailFileId].
+     *
+     * Empty whenever [canBeSaved] is false (Telegram's protected content, 2026-12-08): the picture
+     * of a video that may not be saved is never written to the disk cache nor looked up there.
+     * Decided here, on read, so no mapper, cache load or `copy(...)` can hand a protected video a key.
+     */
+    val thumbnailKey: String
+        get() = if (canBeSaved) pictureKey else ""
+
     /**
      * Which byte piece of a cut video this file is, read off its name ([SplitPieces.pieceOf]), or
      * null for a file that is not one.
@@ -135,6 +171,15 @@ data class MediaItem(
     @Volatile private var progressKeyRead: String? = null
     @Volatile private var markersRead: Set<String>? = null
     @Volatile private var captionLinesRead: Set<String>? = null
+    @Volatile private var miniKeyRead: Long = 0
+    @Volatile private var traitsRead: VideoTraits? = null
+
+    /**
+     * What this video is by its names and stated size ([VideoTraits]): the picture, HDR, subtitles
+     * and languages a chat's filters screen by (U6), read once and kept.
+     */
+    val traits: VideoTraits
+        get() = traitsRead ?: VideoTraits.of(this).also { traitsRead = it }
 
     /**
      * This item, made by [from]'s copy(), with what was read off [from]'s names kept where the
@@ -156,6 +201,7 @@ data class MediaItem(
         looseHintRead = from.looseHintRead
         markersRead = from.markersRead
         captionLinesRead = from.captionLinesRead
+        if (width == from.width && height == from.height) traitsRead = from.traitsRead
         if (chatId == from.chatId && messageId == from.messageId) progressKeyRead = from.progressKeyRead
         // The keys also read whether it is an extra, and whether it stands for a cut video's pieces.
         if (extra == from.extra && pieces.isEmpty() == from.pieces.isEmpty()) {
@@ -257,6 +303,18 @@ data class MediaItem(
      */
     val id: String = "$chatId:$messageId"
 
+    /**
+     * [PromoCovers.keyOf] of [miniThumbnail], worked out once: 0 for a video with no preview.
+     * Telegram's tiny JPEG is the same bytes for the same cover, so this tells one picture from
+     * another without decoding either.
+     */
+    internal val miniKey: Long
+        get() {
+            val bytes = miniThumbnail?.takeIf { it.isNotEmpty() } ?: return 0
+            if (miniKeyRead == 0L) miniKeyRead = PromoCovers.keyOf(bytes)
+            return miniKeyRead
+        }
+
     /** [ProgressKeys.of] for this video, the key its place and its Watched mark are stored under. */
     internal val progressKey: String
         get() = progressKeyRead ?: ProgressKeys.of(chatId, messageId).also { progressKeyRead = it }
@@ -292,7 +350,15 @@ data class MediaItem(
      */
     val metaQuery: com.tmplayer.online.MetaQuery?
         get() = read(metaQueryRead) {
-            com.tmplayer.online.MetaQuery.of(nameForParsing, caption).also { metaQueryRead = it ?: NotFound }
+            // A name a camera, a phone or a messenger made up ("IMG_3936.MOV") and no caption to name the video
+            // instead: nothing to ask, where "IMG 3936" went to the providers and came back with another video's poster.
+            val asked = com.tmplayer.online.MetaQuery.of(nameForParsing, caption)
+                ?.takeUnless { MediaText.isGenericName(nameForParsing) && caption.isBlank() }
+                ?.withHints(com.tmplayer.online.ChatLanguageHints.of(chatId))
+            // Kept whether or not the chat is known: Saved Messages and chats past the registry's bound ask without
+            // hints, and the chat list is read (cold start snapshot first) before a chat's videos are.
+            metaQueryRead = asked ?: NotFound
+            asked
         }
 
     /** [MediaName.tileTitle] of the file's name, read once: search screens every item by it per letter. */
@@ -364,6 +430,7 @@ data class MediaItem(
             durationSec == other.durationSec &&
             mimeType == other.mimeType &&
             thumbnailFileId == other.thumbnailFileId &&
+            pictureKey == other.pictureKey &&
             date == other.date &&
             fileName == other.fileName &&
             onDevice == other.onDevice &&
@@ -375,6 +442,7 @@ data class MediaItem(
             topicId == other.topicId &&
             extra == other.extra &&
             albumId == other.albumId &&
+            albumPhotoFileId == other.albumPhotoFileId &&
             playingQuality == other.playingQuality &&
             startSec == other.startSec &&
             qualities == other.qualities &&
@@ -398,6 +466,7 @@ data class MediaItem(
         result = 31 * result + durationSec
         result = 31 * result + mimeType.hashCode()
         result = 31 * result + thumbnailFileId
+        result = 31 * result + pictureKey.hashCode()
         result = 31 * result + date
         result = 31 * result + fileName.hashCode()
         result = 31 * result + onDevice.hashCode()

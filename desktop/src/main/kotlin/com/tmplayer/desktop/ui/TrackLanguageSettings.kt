@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.components.ToastKind
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
@@ -8,6 +9,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.collectAsState
 import com.tmplayer.ui.components.TmAlertDialog
+import com.tmplayer.ui.components.PressIconButton
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.tmplayer.data.SettingsStore
+import com.tmplayer.player.LanguageOrder
 import com.tmplayer.player.SubtitleMode
 import com.tmplayer.player.TrackLanguages
 import com.tmplayer.player.TrackPreferences
@@ -39,31 +42,34 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
 /** One line of a [ChoiceSetting]: what it reads, an optional second line, and whether it is set. */
-private class MenuChoice(val label: String, val detail: String?, val selected: Boolean, val pick: () -> Unit)
+internal class MenuChoice(val label: String, val detail: String?, val selected: Boolean, val pick: () -> Unit)
 
 /**
- * The preferred audio language row, for the Playback page. Each of these rows drops its choices
- * down from its end when it is pressed, as a desktop picks one value from a list; the phone and
- * the TV open a sheet for the same thing.
+ * The preferred audio languages, for the Playback page: an ordered list, the first match winning
+ * ([LanguageOrder]). The row drops down Automatic and the languages not yet in the list (each pick
+ * adds one at the end); under it every chosen language is a row of its own with Move up, Move down
+ * and Remove, all reached by Tab and Enter as well as the pointer.
  */
 @Composable
 internal fun AudioLanguageSetting(settings: SettingsStore, prefs: TrackPreferences, scope: CoroutineScope) {
     val s = LocalStrings.current
     val languages = remember(s.messages.tag) { TrackLanguages.choices() }
     fun save(next: TrackPreferences) = scope.launch { settings.setTrackPreferences(next) }
+    val order = prefs.audioLanguages
     ChoiceSetting(
         s.settingsAudioLanguage,
         s.settingsTrackLanguagesNote,
         TmIcons.Audio,
-        prefs.audioLanguage?.let(TrackLanguages::name) ?: s.settingsLanguageAutomatic,
-        listOf(MenuChoice(s.settingsLanguageAutomatic, s.settingsAudioLanguageAuto, prefs.audioLanguage == null) { save(prefs.copy(audioLanguage = null)) }) +
-            languages.map { code ->
-                MenuChoice(TrackLanguages.name(code), null, prefs.audioLanguage == code) { save(prefs.copy(audioLanguage = code)) }
+        if (order.isEmpty()) s.settingsLanguageAutomatic else prefs.audioSummary,
+        listOf(MenuChoice(s.settingsLanguageAutomatic, s.settingsAudioLanguageAuto, order.isEmpty()) { save(prefs.withAudioLanguages(emptyList())) }) +
+            languages.filter { it !in order }.map { code ->
+                MenuChoice(TrackLanguages.name(code), s.tracksAddLanguage, false) { save(prefs.withAudioLanguages(LanguageOrder.add(order, code))) }
             },
     )
+    OrderedLanguageRows(order) { save(prefs.withAudioLanguages(it)) }
 }
 
-/** When subtitles come on by themselves, and in which language, for the Subtitles page. */
+/** When subtitles come on by themselves, and in which languages, for the Subtitles page. */
 @Composable
 internal fun SubtitleLanguageSettings(settings: SettingsStore, prefs: TrackPreferences, scope: CoroutineScope) {
     val s = LocalStrings.current
@@ -76,7 +82,8 @@ internal fun SubtitleLanguageSettings(settings: SettingsStore, prefs: TrackPrefe
         prefs.mode.label,
         SubtitleMode.entries.map { mode -> MenuChoice(mode.label, mode.detail, prefs.mode == mode) { save(prefs.copy(mode = mode)) } },
     )
-    val auto = prefs.subtitleLanguage == null && !prefs.subtitlesOff
+    val order = prefs.subtitleLanguages
+    val auto = order.isEmpty() && !prefs.subtitlesOff
     val detail = when {
         prefs.subtitlesOff -> s.settingsSubtitleLanguageOff
         auto -> s.settingsSubtitleLanguageAuto
@@ -93,17 +100,49 @@ internal fun SubtitleLanguageSettings(settings: SettingsStore, prefs: TrackPrefe
         },
         listOf(
             MenuChoice(s.settingsLanguageAutomatic, s.settingsSubtitleLanguageAuto, auto) {
-                save(prefs.copy(subtitleLanguage = null, subtitlesOff = false))
+                save(prefs.withSubtitleLanguages(emptyList()))
             },
             MenuChoice(s.commonOff, s.settingsSubtitleLanguageOff, prefs.subtitlesOff) {
-                save(prefs.copy(subtitleLanguage = null, subtitlesOff = true))
+                save(prefs.withSubtitleLanguages(emptyList()).copy(subtitlesOff = true))
             },
-        ) + languages.map { code ->
-            MenuChoice(TrackLanguages.name(code), null, !prefs.subtitlesOff && prefs.subtitleLanguage == code) {
-                save(prefs.copy(subtitleLanguage = code, subtitlesOff = false))
+        ) + languages.filter { it !in order }.map { code ->
+            MenuChoice(TrackLanguages.name(code), s.tracksAddLanguage, false) {
+                save(prefs.withSubtitleLanguages(LanguageOrder.add(order, code)))
             }
         },
     )
+    OrderedLanguageRows(order) { save(prefs.withSubtitleLanguages(it)) }
+}
+
+/**
+ * The chosen languages as rows in their order: the position in the detail, and Move up, Move down
+ * and Remove at the row's end. Nothing is drawn for an empty list.
+ */
+@Composable
+private fun OrderedLanguageRows(order: List<String>, change: (List<String>) -> Unit) {
+    val s = LocalStrings.current
+    order.forEachIndexed { at, code ->
+        val name = TrackLanguages.name(code)
+        Setting(name, "${s.tracksLanguageOrder}: ${at + 1} / ${order.size}", icon = TmIcons.Language) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                com.tmplayer.ui.components.IconTip(s.tracksMoveUp) {
+                    PressIconButton(onClick = { change(LanguageOrder.move(order, code, -1)) }, enabled = at > 0) {
+                        Icon(TmIcons.ChevronUp, contentDescription = "${s.tracksMoveUp}: $name", modifier = Modifier.size(20.dp))
+                    }
+                }
+                com.tmplayer.ui.components.IconTip(s.tracksMoveDown) {
+                    PressIconButton(onClick = { change(LanguageOrder.move(order, code, 1)) }, enabled = at < order.size - 1) {
+                        Icon(TmIcons.ChevronDown, contentDescription = "${s.tracksMoveDown}: $name", modifier = Modifier.size(20.dp))
+                    }
+                }
+                com.tmplayer.ui.components.IconTip(s.commonRemove) {
+                    PressIconButton(onClick = { change(LanguageOrder.remove(order, code)) }) {
+                        Icon(TmIcons.Close, contentDescription = "${s.commonRemove}: $name", modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -111,7 +150,7 @@ internal fun SubtitleLanguageSettings(settings: SettingsStore, prefs: TrackPrefe
  * down from there, the set one ticked.
  */
 @Composable
-private fun ChoiceSetting(title: String, detail: String, icon: ImageVector, current: String, choices: List<MenuChoice>) {
+internal fun ChoiceSetting(title: String, detail: String, icon: ImageVector, current: String, choices: List<MenuChoice>) {
     var open by remember { mutableStateOf(false) }
     Setting(title, detail, icon = icon, onClick = { open = true }) {
         Box {
@@ -157,6 +196,8 @@ internal fun LearntLanguagesSetting(settings: SettingsStore, scope: CoroutineSco
     val s = LocalStrings.current
     val learnt by settings.learntLanguages.collectAsState(initial = emptyList())
     var open by remember { mutableStateOf(false) }
+    var askForgetAll by remember { mutableStateOf(false) }
+    val toast = com.tmplayer.ui.components.rememberToast()
     Action(
         s.settingsLearntLanguages,
         if (learnt.isEmpty()) s.settingsLearntLanguagesEmpty else s.settingsLearntLanguagesCount(learnt.size),
@@ -190,7 +231,23 @@ internal fun LearntLanguagesSetting(settings: SettingsStore, scope: CoroutineSco
         dismissButton = if (learnt.isEmpty()) {
             null
         } else {
-            { TextButton(onClick = { scope.launch { settings.forgetAllLearntLanguages() } }) { Text(s.settingsLearntLanguagesForgetAll) } }
+            { TextButton(onClick = { askForgetAll = true }) { Text(s.settingsLearntLanguagesForgetAll) } }
         },
     )
+    if (askForgetAll) {
+        // Over the list: one click there would otherwise drop every series' languages at once.
+        ConfirmDialog(
+            title = s.settingsLearntLanguagesForgetAllTitle,
+            message = s.settingsLearntLanguagesForgetAllMessage,
+            confirmLabel = s.settingsLearntLanguagesForgetAll,
+            onConfirm = {
+                askForgetAll = false
+                scope.launch {
+                    settings.forgetAllLearntLanguages()
+                    toast(s.settingsLearntLanguagesForgetAllDone, ToastKind.Success)
+                }
+            },
+            onDismiss = { askForgetAll = false },
+        )
+    }
 }

@@ -4,7 +4,9 @@ import {
     Conversion,
     CustomSource,
     EncodedPacketSink,
+    AdtsInputFormat,
     Input,
+    Mp3InputFormat,
     Mp4InputFormat,
     MpegTsInputFormat,
     Mp4OutputFormat,
@@ -18,8 +20,13 @@ import {
     type InputVideoTrack,
     type StreamTargetChunk,
 } from 'mediabunny'
-import type { TgFile } from '../stream/reader'
+import type { MediaFile } from '../stream/reader'
 import type { HevcTranscoder, Transcoded } from './hevc'
+import { hevcAccepted, pictureNames, tvDecodesHevc, withHevc } from './hevcnames.ts'
+import { tvServiceUp } from '../stream/tvservice.ts'
+import { TV_BROWSER, tvNativeOff, tvPlaysNatively } from './tvnative.ts'
+import { mpegAudioLayer, soundDecoderFor } from './libavframes.ts'
+import type { FormatFacts } from './formatline'
 
 export interface Probe {
     input: Input
@@ -42,6 +49,14 @@ export interface Probe {
     videoCodec: string
     /** HEVC this browser cannot decode, turned into H.264 by hevc.js on the way (player/hevc.ts). */
     transcode: boolean
+    /** The HEVC or AV1 name the Media Source took (its own or a stand-in, player/hevcnames.ts); null for other codecs. */
+    hevcAs: string | null
+    /** The names the Source Buffer is asked for, in turn, when `hevcTrusted` (the TV's refusal is only known by trying). */
+    tryNames: string[]
+    /** No name was taken, but this is a TV that decodes HEVC, AV1 and VP9: the Source Buffer is tried without asking. */
+    hevcTrusted: boolean
+    /** What the file's header says of its picture and sound, for the error card's one plain line (formatline.ts). */
+    facts: FormatFacts
 }
 
 /** Why a file cannot play here: the page says "needs the app" with the reason. */
@@ -50,23 +65,94 @@ export type Why =
     | { kind: 'picture'; codec: string }
     | { kind: 'no-picture' }
     | { kind: 'no-mse' }
+    /** Decoded in software here, the picture would not keep up on this device. */
+    | { kind: 'too-heavy'; codec: string }
 
 export class Unplayable extends Error {
-    constructor(readonly why: Why) {
+    readonly why: Why
+    constructor(why: Why) {
         super(`unplayable: ${JSON.stringify(why)}`)
+        this.why = why
     }
 }
 
-const debug = location.hostname === 'localhost'
+const debug = typeof location !== 'undefined' && (location.hostname === 'localhost' || location.hostname === '127.0.0.1')
 const mark = (label: string, since: number) => debug && console.debug('[remux]', label, Math.round(performance.now() - since), 'ms')
 
-/** How long a seek waits for the one before it to wind down, how long a drag must rest, and how long a seek may stall. */
+/** How long a seek waits for the one before it to wind down, how long a drag coalesces, and how long a seek may stall. */
 const PREVIOUS_RUN_WAIT_MS = 1500
 const SEEK_SETTLE_MS = 120
 const STALL_MS = 12_000
 
-const MS: typeof MediaSource | undefined = window.ManagedMediaSource ?? window.MediaSource
-const phone = matchMedia('(pointer: coarse)').matches
+/**
+ * Leading-edge + trailing-edge throttle for player seeks: fires the first seek immediately at
+ * 0 ms, coalesces rapid scrub updates within `windowMs`, and always commits the final target.
+ */
+export class SeekThrottle {
+    private readonly onSeek: (target: number) => void
+    private readonly windowMs: number
+    private readonly clock: () => number
+    private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+    private readonly cancelTimer: (id: ReturnType<typeof setTimeout> | undefined) => void
+    private lastFiredAt = -Infinity
+    private pending: number | null = null
+    private timer: ReturnType<typeof setTimeout> | undefined
+    private gen = 0
+
+    constructor(
+        onSeek: (target: number) => void,
+        windowMs = SEEK_SETTLE_MS,
+        clock: () => number = () => Date.now(),
+        scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout> = (fn, ms) => setTimeout(fn, ms),
+        cancelTimer: (id: ReturnType<typeof setTimeout> | undefined) => void = (id) => clearTimeout(id),
+    ) {
+        this.onSeek = onSeek
+        this.windowMs = windowMs
+        this.clock = clock
+        this.scheduleTimer = scheduleTimer
+        this.cancelTimer = cancelTimer
+    }
+
+    schedule(target: number) {
+        const now = this.clock()
+        const elapsed = now - this.lastFiredAt
+        if (this.timer === undefined && elapsed >= this.windowMs) {
+            const gen = this.gen
+            this.lastFiredAt = now
+            this.pending = null
+            this.onSeek(target)
+            if (this.gen === gen) this.arm(this.windowMs)
+            return
+        }
+        this.pending = target
+        if (this.timer === undefined) {
+            this.arm(Math.max(0, this.windowMs - elapsed))
+        }
+    }
+
+    cancel() {
+        this.gen++
+        this.cancelTimer(this.timer)
+        this.timer = undefined
+        this.pending = null
+    }
+
+    private arm(delayMs: number) {
+        const gen = this.gen
+        this.timer = this.scheduleTimer(() => {
+            this.timer = undefined
+            if (this.gen !== gen || this.pending === null) return
+            const next = this.pending
+            this.pending = null
+            this.lastFiredAt = this.clock()
+            this.onSeek(next)
+            if (this.gen === gen) this.arm(this.windowMs)
+        }, delayMs)
+    }
+}
+
+const MS: typeof MediaSource | undefined = typeof window !== 'undefined' ? (window.ManagedMediaSource ?? window.MediaSource) : undefined
+const phone = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
 
 const CODEC_NAMES: Record<string, string> = {
     avc: 'H.264',
@@ -114,7 +200,7 @@ export function codecName(track: { codec: string | null; internalCodecId: unknow
 }
 
 /** Names the containers mediabunny does not open, from their first bytes. */
-async function sniff(file: TgFile): Promise<string> {
+async function sniff(file: MediaFile): Promise<string> {
     const h = await file.read(0, 12).catch(() => new Uint8Array(0))
     const text = (from: number, to: number) => String.fromCharCode(...h.subarray(from, to))
     if (text(0, 4) === 'RIFF' && text(8, 11) === 'AVI') return 'AVI'
@@ -126,7 +212,7 @@ async function sniff(file: TgFile): Promise<string> {
 }
 
 /** Reads the file's header (not its name) to learn the container and codecs. */
-export async function probe(file: TgFile, durationHint: number): Promise<Probe> {
+export async function probe(file: MediaFile, durationHint: number): Promise<Probe> {
     const input = new Input({
         formats: ALL_FORMATS,
         source: new CustomSource({
@@ -148,6 +234,15 @@ export async function probe(file: TgFile, durationHint: number): Promise<Probe> 
         if (e instanceof UnsupportedInputFormatError) throw new Unplayable({ kind: 'format', format: await sniff(file) })
         throw e
     }
+    // mediabunny 1.66 finds MPEG audio frames deep in a VOB and opens it as an MP3 (or ADTS) file
+    // with no picture: a header of a video container it does not read goes to libav.js as before.
+    if (format instanceof Mp3InputFormat || format instanceof AdtsInputFormat) {
+        const header = await sniff(file)
+        if (header !== 'unknown') {
+            input.dispose()
+            throw new Unplayable({ kind: 'format', format: header })
+        }
+    }
     file.searched = format instanceof MpegTsInputFormat
     const video = await input.getPrimaryVideoTrack()
     const audios = await input.getAudioTracks()
@@ -160,15 +255,47 @@ export async function probe(file: TgFile, durationHint: number): Promise<Probe> 
     // QuickTime files are MP4 to every browser that plays them.
     const asMp4 = mime.replace('video/quicktime', 'video/mp4')
     const probeEl = document.createElement('video')
-    const native = isoOrWebm && probeEl.canPlayType(asMp4) !== '' && !!navigator.serviceWorker?.controller
+    const controlled = !!navigator.serviceWorker?.controller || tvServiceUp()
+    // On an LG or Samsung TV the browser can say no to a codec string its TV decodes: the TV's own
+    // player is tried when the container plays and every codec is on the TV's list (tvnative.ts).
+    const tvNative = TV_BROWSER.test(navigator.userAgent) && !tvNativeOff() && tvPlaysNatively(asMp4, probeEl.canPlayType(asMp4.split(';')[0]) !== '')
+    const native = isoOrWebm && controlled && (probeEl.canPlayType(asMp4) !== '' || tvNative)
     const vcodec = (await video?.getCodecParameterString().catch(() => null)) ?? null
-    let remuxable = !!MS && !!vcodec && MS.isTypeSupported(`video/mp4; codecs="${vcodec.replace(/^hev1/, 'hvc1')}"`)
+    const isHevc = !!vcodec && /^(hev1|hvc1)\./.test(vcodec)
+    const isAv1 = !!vcodec && vcodec.startsWith('av01.')
+    // HEVC and AV1: the first of their names this Media Source takes, a stand-in of the same profile
+    // on a TV that turns the file's own down (hevcnames.ts). The picture is still decoded by the browser.
+    const taken = MS && vcodec && (isHevc || isAv1) ? hevcAccepted(vcodec, (m) => MS.isTypeSupported(m)) : null
+    // Turned down everywhere on an LG or Samsung TV: tried anyway, each name in turn, since the TV
+    // decodes HEVC, AV1 and VP9 in hardware and its canPlayType can say no to what it plays.
+    const tvTrusted = !!MS && !!vcodec && !taken && !native && tvDecodesHevc(navigator.userAgent)
+    const hevcTrusted = tvTrusted && isHevc
+    const isVp9 = !!vcodec && vcodec.startsWith('vp09.')
+    const pictureTrusted = tvTrusted && (isAv1 || isVp9) && !MS!.isTypeSupported(`video/mp4; codecs="${vcodec}"`)
+    const tryNames = hevcTrusted || (pictureTrusted && isAv1) ? pictureNames(vcodec!).map((n) => n.replace(/^hev1/, 'hvc1')) : []
+    const hevcAs = taken ?? tryNames[0] ?? null
+    if (MS && vcodec && (isHevc || isAv1) && !taken && !native) console.warn(`[player] no ${isAv1 ? 'AV1' : 'HEVC'} name taken by Media Source`, vcodec, pictureNames(vcodec).length, 'tried', tvTrusted ? ', trying the TV decoder anyway' : '')
+    let remuxable = !!MS && !!vcodec && (isHevc || isAv1 ? !!hevcAs || pictureTrusted : pictureTrusted || MS.isTypeSupported(`video/mp4; codecs="${vcodec}"`))
     // No HEVC decoder here: hevc.js can stand it in as H.264 where the browser encodes that.
     let transcode = false
     if (!remuxable && !native && vcodec && /^(hev1|hvc1)/.test(vcodec) && (await (await import('./hevc')).canTranscodeHevc())) {
         transcode = remuxable = true
     }
-    return { input, container: format.name, video, audios, duration, base, mime: asMp4, native, remuxable, videoCodec: codecName(video), transcode }
+    // The error card's line, from the header alone: no read of the stream is added to the opening
+    // (the colour transfer, which could cost one, is left out).
+    const sound = audios[0] ?? null
+    const facts: FormatFacts = {
+        videoCodec: video ? (video.codec ?? codecName(video)) : null,
+        videoParams: vcodec,
+        width: video?.displayWidth ?? 0,
+        height: video?.displayHeight ?? 0,
+        transfer: null,
+        audioCodec: sound ? (sound.codec ?? codecName(sound)) : null,
+        audioParams: sound ? ((await sound.getCodecParameterString().catch(() => null)) ?? null) : null,
+        channels: sound?.numberOfChannels ?? 0,
+        container: format.name,
+    }
+    return { input, container: format.name, video, audios, duration, base, mime: asMp4, native, remuxable, videoCodec: codecName(video), transcode, hevcAs: transcode ? null : hevcAs, tryNames: transcode ? [] : tryNames, hevcTrusted: !transcode && (hevcTrusted || pictureTrusted), facts }
 }
 
 /**
@@ -191,6 +318,51 @@ type Sound = { kind: 'copy' } | { kind: 'convert'; to: 'aac' | 'opus'; channels:
 
 let aacRegistered = false
 
+/**
+ * Whether the browser's own audio encoder gives each packet its own time. WebKit on Linux
+ * (GStreamer) stamps every packet an input chunk makes with the chunk's start and length, so the
+ * MP4 gets samples of zero length and the same element cannot seek (a flush ends in "Failed to push
+ * buffer"). A probe of what it does, run once per codec, not a guess from the browser's name: a
+ * browser that encodes right keeps its encoder.
+ */
+const encoderClocks = new Map<'aac' | 'opus', Promise<boolean>>()
+function encoderKeepsTime(codec: 'aac' | 'opus'): Promise<boolean> {
+    let known = encoderClocks.get(codec)
+    if (!known) {
+        known = probeEncoderTime(codec).catch(() => false)
+        encoderClocks.set(codec, known)
+    }
+    return known
+}
+
+async function probeEncoderTime(codec: 'aac' | 'opus'): Promise<boolean> {
+    const W = globalThis as unknown as { AudioEncoder?: typeof AudioEncoder; AudioData?: typeof AudioData }
+    if (!W.AudioEncoder || !W.AudioData) return false
+    const rate = 48000
+    const frames = 4096
+    const times: number[] = []
+    const encoder = new W.AudioEncoder({ output: (chunk) => void times.push(chunk.timestamp), error: () => {} })
+    try {
+        encoder.configure({ codec: codec === 'aac' ? 'mp4a.40.2' : 'opus', sampleRate: rate, numberOfChannels: 2, bitrate: 128000 })
+        for (let i = 0; i < 3; i++) {
+            const data = new W.AudioData({ format: 'f32-planar', sampleRate: rate, numberOfFrames: frames, numberOfChannels: 2, timestamp: Math.round((i * frames * 1e6) / rate), data: new Float32Array(frames * 2) })
+            encoder.encode(data)
+            data.close()
+        }
+        await Promise.race([encoder.flush(), new Promise((_, reject) => setTimeout(reject, 3000))])
+    } finally {
+        if (encoder.state !== 'closed') encoder.close()
+    }
+    // Packets of one input are 1024 frames (AAC) or 20 ms (Opus) apart, so every time is a new one.
+    return times.length >= 3 && times.every((t, i) => i === 0 || t > times[i - 1])
+}
+
+/** AAC that is encoded with the right times: the browser's when it keeps time, or mediabunny's once registered. */
+async function aacOk(config: { numberOfChannels: number; sampleRate: number }): Promise<boolean> {
+    if (!(await canEncodeAudio('aac', config))) return false
+    return aacRegistered || (await encoderKeepsTime('aac'))
+}
+
 /** AC-3, E-AC-3 and DTS decoders, loaded only when a file has that sound. */
 async function registerDecoders(codec: string | null) {
     if (codec === 'ac3' || codec === 'eac3') {
@@ -204,7 +376,8 @@ async function registerDecoders(codec: string | null) {
 
 /**
  * The encoder for converted sound. AAC keeps everything the native player does with the sound on
- * an iPhone (lock screen, AirPlay, background); the browser's own encoder first (Safari 26), else
+ * an iPhone (lock screen, AirPlay, background); the browser's own encoder first (Safari 26), when it
+ * stamps each packet with its own time (WebKit on Linux does not, see [encoderKeepsTime]), else
  * Opus where MP4 Opus plays and the browser encodes it (Chromium on Linux has no AAC encoder),
  * else mediabunny's AAC encoder in WebAssembly.
  */
@@ -212,19 +385,29 @@ export async function encoderFor(channels: number, sampleRate = 48000): Promise<
     const counts = channels > 2 ? [channels, 2] : [channels]
     for (const n of counts) {
         const config = { numberOfChannels: n, sampleRate }
-        if (await canEncodeAudio('aac', config)) return { to: 'aac', channels: n }
-        if (MS!.isTypeSupported('audio/mp4; codecs="opus"') && (await canEncodeAudio('opus', config))) return { to: 'opus', channels: n }
+        if (await aacOk(config)) return { to: 'aac', channels: n }
+        if (MS!.isTypeSupported('audio/mp4; codecs="opus"') && (await canEncodeAudio('opus', config)) && (await encoderKeepsTime('opus'))) return { to: 'opus', channels: n }
         if (!aacRegistered) {
             const { registerAacEncoder } = await import('@mediabunny/aac-encoder')
             registerAacEncoder()
             aacRegistered = true
         }
-        if (await canEncodeAudio('aac', config)) return { to: 'aac', channels: n }
+        if (await aacOk(config)) return { to: 'aac', channels: n }
     }
     return null
 }
 
 const sounds = new WeakMap<InputAudioTrack, Promise<Sound>>()
+
+/**
+ * The MPEG audio layer of a track mediabunny calls `mp3`, from its first packet (3 when it cannot
+ * say). A broadcast recording's MPEG-TS often carries Layer II, which no browser decodes as MP3.
+ */
+async function mpegLayer(track: InputAudioTrack): Promise<number> {
+    if (track.codec !== 'mp3') return 3
+    const first = await new EncodedPacketSink(track).getFirstPacket().catch(() => null)
+    return (first && mpegAudioLayer(first.data)) ?? 3
+}
 
 /** Whether this browser plays a sound track, and how. Asked once per track. */
 export function soundOf(track: InputAudioTrack): Promise<Sound> {
@@ -232,10 +415,16 @@ export function soundOf(track: InputAudioTrack): Promise<Sound> {
     if (!known) {
         known = (async (): Promise<Sound> => {
             const codec = await track.getCodecParameterString().catch(() => null)
-            if (codec && MS?.isTypeSupported(`audio/mp4; codecs="${codec}"`)) return { kind: 'copy' }
+            const layer = await mpegLayer(track)
+            if (codec && layer === 3 && MS?.isTypeSupported(`audio/mp4; codecs="${codec}"`)) return { kind: 'copy' }
             if (!track.codec) return { kind: 'none' }
             await registerDecoders(track.codec)
-            if (!(await track.canDecode().catch(() => false))) return { kind: 'none' }
+            // What the browser cannot decode (no WebCodecs on a TV, Vorbis in old Safari, Layer II
+            // anywhere) goes to FFmpeg's decoder, loaded only now (libavsound.ts).
+            if (layer !== 3 || !(await track.canDecode().catch(() => false))) {
+                const { useLibavSound } = await import('./libavsound')
+                if (!useLibavSound(track.codec) || !(await track.canDecode().catch(() => false))) return { kind: 'none' }
+            }
             const enc = await encoderFor(Math.min(phone ? 2 : 6, track.numberOfChannels || 2))
             return enc ? { kind: 'convert', ...enc } : { kind: 'none' }
         })()
@@ -250,6 +439,28 @@ export async function playableSound(tracks: InputAudioTrack[]): Promise<InputAud
     return null
 }
 
+/**
+ * A file mediabunny opened whose picture it cannot name (MPEG-4 Part 2, MPEG-2, VC-1, H.263 or
+ * Theora in MP4, 3GP, Matroska, MPEG-TS or Ogg), or an MPEG-TS or Ogg file in which it finds no
+ * picture at all (it skips MPEG-2 and Theora streams there): libav.js decodes such pictures
+ * (libav.ts). HEVC, AV1 and VP9 have their own ladder (hevc.js, movi) and never come here.
+ */
+export function pictureForLibav(p: Probe, why: Why): boolean {
+    if (!MS) return false
+    if (why.kind === 'picture') return !!p.video && !p.video.codec
+    return why.kind === 'no-picture' && /Transport Stream|Ogg/.test(p.container)
+}
+
+/**
+ * An H.264 file whose sound mediabunny cannot decode (TrueHD, MLP, ALAC, WMA, RealAudio, MPEG Layer
+ * II in Matroska) and none of whose tracks plays: libav.js reads it, copies the picture and decodes
+ * the sound. Asked after `playableSound` found nothing.
+ */
+export function soundForLibav(p: Probe): boolean {
+    // Whether mediabunny names the codec or not: since 1.66 it names TrueHD, which it still cannot decode.
+    return p.video?.codec === 'avc' && p.audios.some((a) => soundDecoderFor(a.internalCodecId) !== null)
+}
+
 /** A sound track as the menu shows it: mediabunny's, or one libav.js reads (libav.ts). */
 export type SoundTrack = Pick<InputAudioTrack, 'codec' | 'internalCodecId' | 'languageCode' | 'name' | 'numberOfChannels'>
 
@@ -262,20 +473,22 @@ export interface EngineEvents {
 }
 
 export interface Engine {
-    readonly name: 'native' | 'remux' | 'libav' | 'movi'
+    readonly name: 'native' | 'remux' | 'libav' | 'movi' | 'canvas'
     readonly detail: string
     /** Plays another sound track; false when this browser cannot play that one. */
     setAudio?(track: SoundTrack): Promise<boolean>
+    /** Frame counters for an engine that draws the picture itself (the element's own are empty then); see player/stutter.ts. */
+    quality?(): { dropped: number; total: number; underruns?: number }
     destroy(): void
 }
 
 /** The browser decodes the file itself, read through /stream/ by the Service Worker. */
-export function nativeEngine(video: HTMLVideoElement, url: string, start: number): Engine {
+export function nativeEngine(video: HTMLVideoElement, url: string, start: number, detail = 'Played by the browser'): Engine {
     video.src = url
     if (start > 0) video.currentTime = start
     return {
         name: 'native',
-        detail: 'Played by the browser',
+        detail,
         destroy() {
             video.removeAttribute('src')
             video.load()
@@ -301,27 +514,34 @@ export abstract class FeedEngine implements Engine {
     protected destroyed = false
     protected t0 = 0
     private wake: (() => void) | null = null
-    private seekTimer: ReturnType<typeof setTimeout> | undefined
+    private readonly seekThrottle = new SeekThrottle((t) => this.seekTo(t), SEEK_SETTLE_MS)
     private watchdog: ReturnType<typeof setTimeout> | undefined
     private retries = 0
     /** Set by a repack of HEVC this browser cannot decode: each fragment goes through it first. */
     protected transcoder: HevcTranscoder | null = null
+    /** The HEVC name this browser's Media Source took for the file (player/hevcnames.ts), or null. */
+    protected hevcAs: string | null = null
+    /** `hevcAs` is the file's own name, unasked: the TV's Source Buffer answers for it. */
+    protected hevcTrusted = false
+    /** The names the Source Buffer is asked for in turn while `hevcTrusted`. */
+    protected tryNames: string[] = []
     /** Whether the transcoded fragments carry the (AAC) sound too. */
     protected transcodedSound = false
-    // A drag over the seek bar fires `seeking` dozens of times a second: only where it settles is
-    // fed, not every place it passed.
+    // The first seek fires at 0 ms; rapid scrub updates coalesce and commit the final target.
     private readonly onSeeking = () => {
-        clearTimeout(this.seekTimer)
-        this.seekTimer = setTimeout(() => this.seekTo(this.video.currentTime), SEEK_SETTLE_MS)
+        this.seekThrottle.schedule(this.video.currentTime)
     }
     private readonly onTick = () => this.wake?.()
 
-    constructor(
-        protected video: HTMLVideoElement,
-        private length: number,
-        protected ev: EngineEvents,
-    ) {
+    protected video: HTMLVideoElement
+    private length: number
+    protected ev: EngineEvents
+
+    constructor(video: HTMLVideoElement, length: number, ev: EngineEvents) {
         if (!MS) throw new Unplayable({ kind: 'no-mse' })
+        this.video = video
+        this.length = length
+        this.ev = ev
     }
 
     /** Starts feeding at `start` seconds; called once by the subclass when it is ready. */
@@ -395,7 +615,7 @@ export abstract class FeedEngine implements Engine {
         this.gen++
         this.wake?.()
         this.stop().catch(() => {})
-        clearTimeout(this.seekTimer)
+        this.seekThrottle.cancel()
         clearTimeout(this.watchdog)
         this.video.removeEventListener('seeking', this.onSeeking)
         this.video.removeEventListener('timeupdate', this.onTick)
@@ -546,12 +766,33 @@ export abstract class FeedEngine implements Engine {
     }
 
     private async sourceBuffer(output: Output, offset: number, codec: string, as?: string): Promise<SourceBuffer> {
-        const mime = as ?? (await output.getMimeType()).replace(/hev1\./g, 'hvc1.')
+        const own = (await output.getMimeType()).replace(/hev1\./g, 'hvc1.')
+        let mime = as ?? (this.hevcAs ? withHevc(own, this.hevcAs) : own)
         if (!this.sb) {
-            if (!MS!.isTypeSupported(mime)) throw new Unplayable({ kind: 'picture', codec })
-            this.sb = this.ms.addSourceBuffer(mime)
+            const unasked = !as && this.hevcTrusted
+            if (!unasked && !MS!.isTypeSupported(mime)) throw new Unplayable({ kind: 'picture', codec })
+            // Unasked (a TV): the file's own name first, then each stand-in, until the TV's Source Buffer takes one;
+            // the one taken is kept, so every later append (and a sound change) names the picture the same way.
+            const names = unasked && this.tryNames.length ? [...new Set([this.hevcAs, ...this.tryNames])] : [this.hevcAs]
+            let lastError: unknown = null
+            for (const name of names) {
+                const m = name && !as ? withHevc(own, name) : mime
+                try {
+                    this.sb = this.ms.addSourceBuffer(m)
+                    this.mime = m
+                    this.hevcAs = name
+                    break
+                } catch (e) {
+                    lastError = e
+                }
+            }
+            if (!this.sb) {
+                // The TV turned the picture down after all: the next engine, then the reason.
+                if (unasked) throw new Unplayable({ kind: 'picture', codec })
+                throw lastError
+            }
+            mime = this.mime
             this.sb.mode = 'segments'
-            this.mime = mime
         }
         await this.idle(this.sb)
         // Another sound track can mean another codec (AC-3 converted to Opus, then AAC copied).
@@ -570,7 +811,7 @@ export abstract class FeedEngine implements Engine {
      * are in hand (so the first frames always go in).
      */
     private async roomAhead(gen: number) {
-        const limit = phone ? 30 : 60
+        const limit = this.aheadLimit
         for (;;) {
             if (gen !== this.gen) return
             const sb = this.sb!
@@ -587,6 +828,9 @@ export abstract class FeedEngine implements Engine {
         }
     }
 
+    /** How many seconds ahead of the playhead are read: 30 on a phone, 60 elsewhere, less where the Source Buffer is small (a TV's, for 4K). */
+    private aheadLimit = phone ? 30 : 60
+
     private async append(sb: SourceBuffer, data: Uint8Array) {
         for (let attempt = 0; ; attempt++) {
             try {
@@ -595,8 +839,17 @@ export abstract class FeedEngine implements Engine {
                 await this.idle(sb)
                 return
             } catch (e) {
-                if ((e as DOMException)?.name !== 'QuotaExceededError' || attempt > 2) throw e
-                const behind = this.video.currentTime - 10
+                if ((e as DOMException)?.name !== 'QuotaExceededError') throw e
+                const t = this.video.currentTime
+                let ahead = 0
+                for (let i = 0; i < sb.buffered.length; i++) if (t >= sb.buffered.start(i) - 1 && t <= sb.buffered.end(i)) ahead = sb.buffered.end(i) - t
+                // A TV's Source Buffer holds a few seconds of 4K, not a minute: with playable seconds in it,
+                // read less far ahead from now on and wait for the picture to use some up, instead of failing.
+                // Nothing playable and still full (or no room after 40 waits) is a real failure.
+                const waiting = ahead >= 3 && attempt < 40
+                if (!waiting && attempt > 2) throw e
+                if (ahead >= 3) this.aheadLimit = Math.max(6, Math.min(this.aheadLimit, Math.floor(ahead) - 1))
+                const behind = t - (attempt > 2 ? 2 : 10)
                 if (behind > 0) {
                     sb.remove(0, behind)
                     await this.idle(sb)
@@ -639,15 +892,17 @@ export class RemuxEngine extends FeedEngine {
     private conversion: Conversion | null = null
     private keySink: EncodedPacketSink
 
+    private p: Probe
+    private audio: InputAudioTrack | null
+
     /** `audio` is a track `soundOf` said plays, or null to play without sound. */
-    constructor(
-        video: HTMLVideoElement,
-        private p: Probe,
-        private audio: InputAudioTrack | null,
-        start: number,
-        ev: EngineEvents,
-    ) {
+    constructor(video: HTMLVideoElement, p: Probe, audio: InputAudioTrack | null, start: number, ev: EngineEvents) {
         super(video, p.duration, ev)
+        this.p = p
+        this.audio = audio
+        this.hevcAs = p.hevcAs
+        this.hevcTrusted = p.hevcTrusted
+        this.tryNames = p.tryNames
         if (!p.video) throw new Unplayable({ kind: 'no-picture' })
         this.keySink = new EncodedPacketSink(p.video)
         this.begin(start)
@@ -783,13 +1038,13 @@ export function keyFrames(p: Probe, budgetMs = 2000): ((t: number) => Promise<nu
 /** An AAC encoder for `channels`: the browser's, else mediabunny's in WebAssembly; the channels it takes, or null. */
 async function aacEncoder(channels: number): Promise<number | null> {
     const config = { numberOfChannels: channels, sampleRate: 48000 }
-    if (await canEncodeAudio('aac', config)) return channels
+    if (await aacOk(config)) return channels
     if (!aacRegistered) {
         const { registerAacEncoder } = await import('@mediabunny/aac-encoder')
         registerAacEncoder()
         aacRegistered = true
     }
-    return (await canEncodeAudio('aac', config)) ? channels : null
+    return (await aacOk(config)) ? channels : null
 }
 
 /**

@@ -9,6 +9,7 @@ import com.tmplayer.data.NewVideoAlerts
 import com.tmplayer.data.Notice
 import com.tmplayer.data.PieceAlerts
 import com.tmplayer.data.StorageAlerts
+import com.tmplayer.data.SupportRegion
 import com.tmplayer.data.SupportReminder
 import com.tmplayer.data.Td
 import com.tmplayer.data.UpdateAlerts
@@ -57,8 +58,12 @@ private suspend fun checkOnce(state: ShellState) = withContext(Dispatchers.IO) {
     val newVideos = settings.noticeOnNow(Notice.NewVideos)
     val episodes = settings.noticeOnNow(Notice.NewEpisodes)
     val pieces = settings.noticeOnNow(Notice.MissingPieces)
-    if (newVideos || episodes || pieces) {
-        val session = withTimeoutOrNull(CONNECT_WAIT_MS) { Td.awaitConnectedSession() }
+    // A PIN profile hidden (locked, or no window on screen) is not even checked (HX88), as on the
+    // phone: its alerts would name its chats outside the window. The profile is the one open when
+    // the check began, and its own client ([Td.sessionFor]), never the next profile's.
+    val owner = com.tmplayer.data.Accounts.stamp
+    if ((newVideos || episodes || pieces) && com.tmplayer.desktop.os.ProfileOutside.alertsAllowed(com.tmplayer.desktop.os.ProfileOutside.hiddenNow())) {
+        val session = Td.sessionFor(owner, CONNECT_WAIT_MS)
         if (session != null) {
             // The kids lock and the chats the viewer added (HX27): no alert comes from a chat
             // they never added.
@@ -66,7 +71,7 @@ private suspend fun checkOnce(state: ShellState) = withContext(Dispatchers.IO) {
             if (newVideos) {
                 val alert = NewVideoAlerts.check(session.client, settings, allowed)
                 if (alert != null && !focused) {
-                    notices?.notice(alert.title, alert.body) { openChat(state, alert.chatId) }
+                    com.tmplayer.desktop.os.ProfileOutside.profileNotice(notices, owner, alert.title, alert.body, { openChat(state, alert.chatId) })
                 }
             }
             if (episodes) {
@@ -74,7 +79,7 @@ private suspend fun checkOnce(state: ShellState) = withContext(Dispatchers.IO) {
                 if (alert != null && !focused && notices != null) {
                     val play = alert.play
                     val buttons = if (play != null) listOf(NoticeButton(L.commonPlay) { playFromNotice(state, play, alert.chatTitle) }) else emptyList()
-                    notices.notice(alert.title, alert.body, { openChat(state, alert.chatId) }, buttons)
+                    com.tmplayer.desktop.os.ProfileOutside.profileNotice(notices, owner, alert.title, alert.body, { openChat(state, alert.chatId) }, buttons)
                 }
             }
             if (pieces) {
@@ -83,7 +88,8 @@ private suspend fun checkOnce(state: ShellState) = withContext(Dispatchers.IO) {
                     for (alert in alerts) {
                         val play = alert.play
                         val buttons = if (play != null) listOf(NoticeButton(L.commonPlay) { playFromNotice(state, play, alert.chatTitle) }) else emptyList()
-                        notices.notice(alert.title, alert.body, { openChat(state, play?.chatId) }, buttons)
+                        com.tmplayer.desktop.os.ProfileOutside.profileNotice(notices, owner, alert.title, alert.body, { openChat(state, play?.chatId) }, buttons)
+
                     }
                 }
             }
@@ -123,12 +129,30 @@ private suspend fun askForSupport(state: ShellState, notices: DesktopNotices, ru
     val counters = state.settings.supportCountersNow()
     val star = rung == SupportReminder.NudgeRung.Star
     val buttons = buildList {
-        if (!star) add(NoticeButton(L.supportBuyCoffee) { OpenExternal.browse(About.COFFEE) })
+        // By region (SupportRegion): in India the first button is Pay by UPI and opens the support
+        // window, where UPI is paid from; elsewhere Buy me a coffee opens its page.
+        val upiFirst = SupportRegion.order(java.util.Locale.getDefault().country, null).first == SupportRegion.Method.Upi
+        if (!star && upiFirst) {
+            add(
+                NoticeButton(L.supportPayUpi) {
+                    DesktopTransferNotifier.raise()
+                    SupportReminder.requestOpen()
+                },
+            )
+        } else if (!star) {
+            add(NoticeButton(L.supportBuyCoffee) {
+                Background.scope.launch { if (SupportReminder.mayLinkOut()) OpenExternal.browse(About.COFFEE) }
+            })
+        }
         if (SupportReminder.offersStar(counters, rung)) {
             add(
                 NoticeButton(L.supportStarGithub) {
-                    OpenExternal.browse(About.SOURCE)
-                    Background.scope.launch { runCatching { state.settings.markSupportStarred() } }
+                    Background.scope.launch {
+                        if (SupportReminder.mayLinkOut()) {
+                            OpenExternal.browse(About.SOURCE)
+                            val _ = runCatching { state.settings.markSupportStarred() }
+                        }
+                    }
                 },
             )
         }
@@ -163,7 +187,7 @@ private fun playFromNotice(state: ShellState, item: MediaItem, chatTitle: String
     }
 }
 
-private fun openFreeUp(state: ShellState) {
+internal fun openFreeUp(state: ShellState) {
     DesktopTransferNotifier.raise()
     java.awt.EventQueue.invokeLater {
         state.go(Destination.Downloads)

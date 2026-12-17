@@ -9,7 +9,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -25,7 +24,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,12 +41,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsPropertyKey
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import com.tmplayer.data.CoverSize
+import com.tmplayer.ui.i18n.LocalStrings
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.tmplayer.ui.theme.Avatar
 import com.tmplayer.ui.theme.Corner
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.Tv
+import kotlinx.coroutines.delay
 
 /**
  * The sweep that every placeholder in one screen shares.
@@ -81,19 +97,63 @@ class Shimmer internal constructor(
 }
 
 /**
+ * What the placeholders under this point stand for ("Loading your chats…"): the scaffold that draws
+ * them ([UiState.Loading.label]) provides it, so each skeleton says what loads without every caller
+ * passing the words down. Null where nothing provides it; a skeleton then says the generic "Loading…".
+ */
+val LocalSkeletonLabel = compositionLocalOf<String?> { null }
+
+/**
+ * Makes a skeleton one thing a screen reader finds: [label] as its description and an indeterminate
+ * progress bar, so TalkBack and VoiceOver say what loads instead of walking over grey boxes.
+ */
+fun Modifier.skeletonSemantics(label: String): Modifier = semantics(mergeDescendants = true) {
+    contentDescription = label
+    progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+}
+
+/** An indeterminate progress bar for a screen reader, for a hand-drawn spinner (Material's own already has it). */
+fun Modifier.progressSemantics(): Modifier = semantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate }
+
+/** [label] where a caller gave one, else what the scaffold above provides, else the generic word. */
+@Composable
+fun rememberSkeletonLabel(label: String? = null): String =
+    label ?: LocalSkeletonLabel.current ?: LocalStrings.current.commonLoading
+
+/**
+ * True once a skeleton for [key] has been up for [WorkLadder.LABEL_AFTER_MS] (one second), the
+ * moment its words are drawn: an answer faster than that needs none. One delayed effect per wait,
+ * restarted by a new [key]; nothing runs after it.
+ */
+@Composable
+fun rememberSkeletonLabelDue(key: Any?): Boolean {
+    var due by remember(key) { mutableStateOf(false) }
+    LaunchedEffect(key) {
+        delay(WorkLadder.LABEL_AFTER_MS)
+        due = true
+    }
+    return due
+}
+
+/**
  * One animation for a whole screen of placeholders.
  *
  * Deliberately slow. This is watched from three metres away, where a quick pulse stops reading as
  * "content is on its way" and starts reading as a fault in the picture.
+ *
+ * [raised] draws a step up the tonal scale ([Tone.surfaceHigh] swept with [Tone.surfaceHighest]),
+ * for placeholders that sit on a card of [Tone.surface] (a detail row's poster and words), where
+ * the usual tone would be the card's own colour and only the band would show.
  */
 @Composable
-fun rememberShimmer(): Shimmer {
-    val base = Tone.surface
-    val band = Tone.surfaceHigh
-    // Reduce motion (CP68), and always on a television: the placeholders stand still, drawn once.
-    // A sweep on a TV stick repainted every placeholder on screen every frame while a screen was
-    // loading, the time the stick has least to spare.
-    if (com.tmplayer.ui.theme.Motion.reduced || com.tmplayer.ui.theme.Motion.television) {
+fun rememberShimmer(raised: Boolean = false): Shimmer {
+    val base = if (raised) Tone.surfaceHigh else Tone.surface
+    val band = if (raised) Tone.surfaceHighest else Tone.surfaceHigh
+    // Wherever motion is not allowed (Reduce motion, CP68; the system's animations off; a low-end
+    // device), and always on a television: the placeholders stand still, drawn once. A sweep on a
+    // TV stick repainted every placeholder on screen every frame while a screen was loading, the
+    // time the stick has least to spare.
+    if (!com.tmplayer.ui.theme.rememberMotionAllowed() || com.tmplayer.ui.theme.Motion.television) {
         return remember(base) { Shimmer(null, listOf(base, base, base)) }
     }
     val transition = rememberInfiniteTransition(label = "shimmer")
@@ -110,6 +170,9 @@ fun rememberShimmer(): Shimmer {
     return remember(progress, base, band) { Shimmer(progress, colors) }
 }
 
+/** Marks every [SkeletonBox] in the semantics tree, without touching a caller's own `testTag`. */
+val IsSkeletonBox = SemanticsPropertyKey<Boolean>("SkeletonBox")
+
 /**
  * A single grey placeholder block.
  *
@@ -125,11 +188,13 @@ fun SkeletonBox(
     shape: Shape = RoundedCornerShape(Corner.Small),
 ) {
     Box(
-        modifier.drawWithCache {
-            val outline = shape.createOutline(size, layoutDirection, this)
-            val still = if (shimmer.moving) null else shimmer.brush(size.width)
-            onDrawBehind { drawOutline(outline, still ?: shimmer.brush(size.width)) }
-        },
+        modifier
+            .semantics { this[IsSkeletonBox] = true }
+            .drawWithCache {
+                val outline = shape.createOutline(size, layoutDirection, this)
+                val still = if (shimmer.moving) null else shimmer.brush(size.width)
+                onDrawBehind { drawOutline(outline, still ?: shimmer.brush(size.width)) }
+            },
     )
 }
 
@@ -146,17 +211,29 @@ fun ChatListSkeleton(
     modifier: Modifier = Modifier,
     /** Rows side by side: two on a television, whose list is two columns. */
     columns: Int = 1,
+    /** What loads, for a screen reader; the scaffold's own label where null (see [LocalSkeletonLabel]). */
+    label: String? = null,
 ) {
     val shimmer = rememberShimmer()
     val touch = isTouch()
+    val words = rememberSkeletonLabel(label)
+    val density = LocalDensity.current
+    val windowSize = LocalWindowInfo.current.containerSize
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    val effectiveSize = if (boxSize.width > 0 && boxSize.height > 0) boxSize else windowSize
+    val maxHeight = with(density) { effectiveSize.height.toDp() }
 
-    BoxWithConstraints(modifier.fillMaxSize().clipToBounds()) {
+    Box(
+        modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .onSizeChanged { if (it.width > 0 && it.height > 0 && it != boxSize) boxSize = it }
+            .skeletonSemantics(words),
+    ) {
         val start = if (touch) TOUCH_INSET else 28.dp
         val end = if (touch) TOUCH_INSET else 4.dp
         val top = if (touch) TOUCH_TOP else Tv.SafeV
-        // Read here rather than below: inside the Column and Row lambdas the box's scope is no
-        // longer the implicit receiver, so the measurements have to be carried in.
-        val height = maxHeight - top
+        val height = (maxHeight - top).coerceAtLeast(0.dp)
 
         // The rows the real list draws, so the two agree. A phone's chat list is Material's
         // two-line list item: 72dp full bleed, a 56dp avatar, 16dp insets, no gap between rows.
@@ -228,14 +305,26 @@ fun ChatListSkeleton(
  * be given.
  */
 @Composable
-fun MediaGridSkeleton(modifier: Modifier = Modifier) {
+fun MediaGridSkeleton(modifier: Modifier = Modifier, label: String? = null) {
     val shimmer = rememberShimmer()
     val touch = isTouch()
+    val words = rememberSkeletonLabel(label)
+    val density = LocalDensity.current
+    val windowSize = LocalWindowInfo.current.containerSize
+    var boxSize by remember { mutableStateOf(IntSize.Zero) }
+    val effectiveSize = if (boxSize.width > 0 && boxSize.height > 0) boxSize else windowSize
+    val maxWidth = with(density) { effectiveSize.width.toDp() }
+    val maxHeight = with(density) { effectiveSize.height.toDp() }
 
-    BoxWithConstraints(modifier.fillMaxSize().clipToBounds()) {
+    Box(
+        modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .onSizeChanged { if (it.width > 0 && it.height > 0 && it != boxSize) boxSize = it }
+            .skeletonSemantics(words),
+    ) {
         val edge = if (touch) TOUCH_INSET else Tv.SafeH
-        // Carried in for the same reason: the nested lambdas cannot see the box's own scope.
-        val inner = maxWidth - edge * 2
+        val inner = (maxWidth - edge * 2).coerceAtLeast(0.dp)
         val height = maxHeight
         val landscape = maxWidth > maxHeight
 
@@ -248,10 +337,10 @@ fun MediaGridSkeleton(modifier: Modifier = Modifier) {
             Modifier.padding(horizontal = edge),
             verticalArrangement = Arrangement.spacedBy(gridGap),
         ) {
-                val columns = TileGrid.wideColumns(inner, touch, landscape)
+                val columns = TileGrid.wideColumns(inner, touch, landscape, com.tmplayer.ui.theme.LocalCoverSize.current)
                 // The art is 16:9 of whatever a column came out as, and the caption beneath it
                 // is a fixed block, so the tile's height is only known once the width is.
-                val tile = (inner - gridGap * (columns - 1)) / columns * 9f / 16f +
+                val tile = (inner - gridGap * (columns - 1)).coerceAtLeast(0.dp) / columns * 9f / 16f +
                     (if (dense) DENSE_CAPTION_HEIGHT else CAPTION_HEIGHT)
                 repeat(rowsToFill(height, tile + gridGap)) {
                     Row(
@@ -277,9 +366,16 @@ fun MediaGridSkeleton(modifier: Modifier = Modifier) {
  * floated over the last row (user, 2026-10-23). [columns] and [gap] are the grid's own.
  */
 @Composable
-fun MediaGridSkeletonRow(columns: Int, gap: androidx.compose.ui.unit.Dp, dense: Boolean, modifier: Modifier = Modifier) {
+fun MediaGridSkeletonRow(
+    columns: Int,
+    gap: androidx.compose.ui.unit.Dp,
+    dense: Boolean,
+    modifier: Modifier = Modifier,
+    label: String? = null,
+) {
     val shimmer = rememberShimmer()
-    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+    val words = rememberSkeletonLabel(label)
+    Row(modifier.fillMaxWidth().skeletonSemantics(words), horizontalArrangement = Arrangement.spacedBy(gap)) {
         repeat(columns.coerceAtLeast(1)) {
             if (dense) DenseTileSkeleton(shimmer, Modifier.weight(1f)) else MediaTileSkeleton(shimmer, Modifier.weight(1f))
         }
@@ -337,11 +433,13 @@ object TileGrid {
      * three on a phone held upright and six on its side, a poster of about 126 dp; on a tablet as
      * many as keep one under [POSTER_TOUCH_MAX]; on a television about seven.
      */
-    fun posterColumns(width: Dp, touch: Boolean, landscape: Boolean): Int =
+    fun posterColumns(width: Dp, touch: Boolean, landscape: Boolean, fontScale: Float = 1f, cover: CoverSize = CoverSize.DEFAULT): Int =
         if (touch) {
-            maxOf(if (landscape) 6 else 3, across(width, POSTER_TOUCH_MAX, TouchGap))
+            // Two across at a very large font on a phone upright: three broke "Harbour" into "Harbou" and "r" (phone audit, 2026-11-25).
+            maxOf(if (landscape) 6 else if (fontScale >= 1.6f) 2 else 3, across(width, POSTER_TOUCH_MAX, TouchGap))
         } else {
-            across(width, POSTER_TV_MIN, TvGap)
+            // The television's cover size ([CoverSize]) scales the least a poster may be; never fewer than three across.
+            across(width, POSTER_TV_MIN * cover.factor, TvGap).coerceAtLeast(TV_MIN_COLUMNS)
         }
 
     /**
@@ -349,12 +447,22 @@ object TileGrid {
      * upright and four on its side, so a lecture's name has room to be read, and about four on a
      * television.
      */
-    fun wideColumns(width: Dp, touch: Boolean, landscape: Boolean): Int =
+    fun wideColumns(width: Dp, touch: Boolean, landscape: Boolean, cover: CoverSize = CoverSize.DEFAULT): Int =
         if (touch) {
             maxOf(if (landscape) 4 else 2, across(width, WIDE_TOUCH_MAX, TouchGap))
         } else {
-            across(width, WIDE_TV_MIN, TvGap)
+            // A larger cover size never takes a wide card grid below four across where Normal has four (1080p's 960 dp).
+            across(width, WIDE_TV_MIN * cover.factor, TvGap).coerceAtLeast(minOf(WIDE_TV_FLOOR, across(width, WIDE_TV_MIN, TvGap)))
         }
+
+    /**
+     * How many detail rows ([com.tmplayer.ui.browse.DetailListRow]) go across [width], the room inside the
+     * margins: a phone upright has one, a tablet or a phone on its side two or three (a row is never
+     * narrower than about 340 dp), a television two (never narrower than about 520 dp, so the story
+     * keeps its three lines).
+     */
+    fun rowColumns(width: Dp, touch: Boolean): Int =
+        if (touch) across(width, ROW_TOUCH_MIN, TouchGap).coerceAtMost(3) else across(width, ROW_TV_MIN, TvGap).coerceAtMost(2)
 
     /**
      * The grid's own column count when posters and wide cards share it: a count both divide, so a
@@ -366,10 +474,14 @@ object TileGrid {
 
     private tailrec fun gcd(a: Int, b: Int): Int = if (b == 0) a else gcd(b, a % b)
 
+    private const val TV_MIN_COLUMNS = 3
+    private const val WIDE_TV_FLOOR = 4
     private val POSTER_TOUCH_MAX: Dp = 160.dp
     private val POSTER_TV_MIN: Dp = 108.dp
     private val WIDE_TOUCH_MAX: Dp = 280.dp
     private val WIDE_TV_MIN: Dp = 196.dp
+    private val ROW_TOUCH_MIN: Dp = 340.dp
+    private val ROW_TV_MIN: Dp = 520.dp
 }
 
 /**
@@ -383,7 +495,13 @@ private fun rowsToFill(height: Dp, step: Dp): Int {
     return ((height / step).toInt() + 1).coerceIn(1, MAX_ROWS)
 }
 
-private const val SWEEP_MS = 1_400
+/**
+ * One sweep of the band across a placeholder: slow and steady (UX polish, 2026-12-06: a slow
+ * shimmer is felt as a shorter wait than a quick one).
+ */
+const val SHIMMER_SWEEP_MS = 1_600
+
+private const val SWEEP_MS = SHIMMER_SWEEP_MS
 
 /** A ceiling on the row count, so a very tall window cannot ask for a hundred placeholders. */
 private const val MAX_ROWS = 12

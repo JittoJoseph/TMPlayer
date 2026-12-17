@@ -1,10 +1,12 @@
 package com.tmplayer.ui.online
 
+import com.tmplayer.ui.theme.focusEdge
 import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import com.tmplayer.ui.components.scrimDismiss
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -71,6 +73,8 @@ import com.tmplayer.online.MetaScore
 import com.tmplayer.online.ScoreSource
 import com.tmplayer.online.MetaTrailer
 import com.tmplayer.online.OnlineMetadata
+import com.tmplayer.online.TrailerRoute
+import com.tmplayer.online.TrailerRules
 import com.tmplayer.ui.auth.QrCode
 import com.tmplayer.ui.components.MediaArt
 import com.tmplayer.ui.components.isTouch
@@ -81,6 +85,7 @@ import com.tmplayer.ui.theme.Focus
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.roundToInt
 
 /*
@@ -112,10 +117,42 @@ fun rememberMetaExtrasState(info: MetaInfo?, infoSettled: Boolean): MetaState<Me
     val language by Translator.active.collectAsState()
     val known = remember(info.provider, info.kind, info.id, language.tag) { online.peekExtras(info) }
     val done = known?.scoresAsked == true
-    val extras by produceState(MetaState(known, done), info.provider, info.kind, info.id, language.tag) {
-        value = MetaState(known, done)
+    // An anime AniList lists no seasons for: its run, counted straight through, comes from the
+    // episode guide (T11) and is laid in the extras so every page lists it as it lists a TMDB show's.
+    val anime = info.provider == MetaProvider.AniList && info.kind == MetaKind.Show
+    val peeked = known?.let { if (anime) online.peekAnimeExtras(info, it) else it }
+    val extras by produceState(MetaState(peeked, done && (!anime || online.peekAnimeGuide(info) != null)), info.provider, info.kind, info.id, language.tag) {
+        value = MetaState(peeked, done && (!anime || online.peekAnimeGuide(info) != null))
         // An answer kept from before the scores were asked for is shown at once, then refreshed with them.
-        if (!done) value = MetaState(withContext(Dispatchers.IO) { runCatching { online.extras(info) }.getOrNull() } ?: known, true)
+        // An unavailable answer counts as settled for layout while waiting for the next network epoch.
+        var base: MetaExtras? = if (done) known else null
+        if (!done) {
+            online.epoch.untilKnown(
+                ask = { withContext(Dispatchers.IO) { runCatching { online.extras(info) }.getOrNull() } },
+                unknown = { it == null },
+                answer = { got ->
+                    val candidate = got ?: known
+                    base = candidate
+                    if (!anime || candidate == null) value = MetaState(candidate, true)
+                },
+            )
+        }
+        val resolved = base ?: return@produceState
+        if (!anime) return@produceState
+        if (online.peekAnimeGuide(info) != null) {
+            value = MetaState(online.peekAnimeExtras(info, resolved), true)
+            return@produceState
+        }
+        // The page waits a moment for the guide so its first paint already lists the run; a slow
+        // answer lands when it comes, and each source asked so far is kept, so nothing is asked twice.
+        value = MetaState(resolved, false)
+        val quick = withTimeoutOrNull(ANIME_GUIDE_WAIT_MS) { withContext(Dispatchers.IO) { runCatching { online.animeExtras(info, resolved) }.getOrNull() } }
+        if (quick != null) {
+            value = MetaState(quick, true)
+            return@produceState
+        }
+        value = MetaState(resolved, true)
+        value = MetaState(withContext(Dispatchers.IO) { runCatching { online.animeExtras(info, resolved) }.getOrNull() } ?: resolved, true)
     }
     return extras
 }
@@ -130,7 +167,7 @@ fun metaFactsLine(extras: MetaExtras, s: Messages, runtime: Boolean = true, seas
     extras.genres.take(3).joinToString(", ").ifBlank { null },
     extras.runtimeMin?.takeIf { runtime }?.let { s.formatter.duration(it * 60L) },
     extras.seasons?.takeIf { seasons }?.let { s.metadataSeasons(it) },
-    extras.certification,
+    com.tmplayer.online.CertificationText.readable(extras.certification, s.detailRatingAdults, s.detailRatingEveryone),
 ).joinToString("  ·  ").ifBlank { null }
 
 /** "Directed by …" for a film, "Created by …" for a show, or null. */
@@ -160,12 +197,11 @@ fun MetaFactsLines(extras: MetaExtras?, modifier: Modifier = Modifier, maxLines:
 }
 
 /**
- * Each site's score with that site's own mark: IMDb's badge then "7.8", Rotten Tomatoes' tomato
- * (or splat, under 60) then "92%", Metacritic's roundel then "78" on its band's colour, and so on,
- * wrapping to another line when narrow, no more than [maxLines]. [limit] keeps only the first few
- * (the Home carousel's one line), [centered] centres them under centred text. An answer kept from
- * before the scores were asked for has only the provider's rating: it is shown as [provider]'s own
- * score, with that site's mark, like any other.
+ * Each site's score as plain text ("IMDb 7.8", "Rotten Tomatoes 91%", "Metacritic 74",
+ * "AniList 82%"), with TMDB's own attributed mark when shown, wrapping to another line when narrow,
+ * no more than [maxLines]. [limit] keeps only the first few (the Home carousel's one line),
+ * [centered] centres them under centred text. An answer kept from before the scores were asked for
+ * has only the provider's rating: it is shown as [provider]'s own score, like any other.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -193,22 +229,31 @@ fun MetaScoresRow(
 }
 
 /**
+ * [meta]'s one card score ([MetaScore.cardPick]) from what is already on this device, or null: no
+ * lookup, no placeholder. The state behind [CardScore], shared with the detail rows.
+ */
+@Composable
+fun rememberCardScore(meta: MetaInfo?): MetaScore? {
+    meta ?: return null
+    val online = OnlineMetadata.current ?: return null
+    val settings by com.tmplayer.ui.components.rememberMetaSettings(online)
+    if (!settings.enabled) return null
+    val known = remember(meta) { online.peekCardScore(meta) }
+    val score by produceState(known?.score, meta) {
+        if (known == null) value = withContext(Dispatchers.IO) { runCatching { online.cachedCardScore(meta) }.getOrNull() }
+    }
+    return score
+}
+
+/**
  * A card's one score ([MetaScore.cardPick]) with its site's mark, in a small dark pill for the
  * corner of a poster or a tile: only from what is already on this device
  * ([OnlineMetadata.cachedCardScore]), never a lookup per card, and nothing at all, no placeholder,
  * when none is kept. [meta] is the card's match, or null for none.
  */
 @Composable
-fun CardScore(meta: MetaInfo?, modifier: Modifier = Modifier, compact: Boolean = false) {
-    meta ?: return
-    val online = OnlineMetadata.current ?: return
-    val settings by com.tmplayer.ui.components.rememberMetaSettings(online)
-    if (!settings.enabled) return
-    val known = remember(meta) { online.peekCardScore(meta) }
-    val score by produceState(known?.score, meta) {
-        if (known == null) value = withContext(Dispatchers.IO) { runCatching { online.cachedCardScore(meta) }.getOrNull() }
-    }
-    val shown = score ?: return
+fun CardScore(meta: MetaInfo?, modifier: Modifier = Modifier, compact: Boolean = false, markless: Boolean = false) {
+    val shown = rememberCardScore(meta) ?: return
     val style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold)
     Box(
         modifier
@@ -216,7 +261,7 @@ fun CardScore(meta: MetaInfo?, modifier: Modifier = Modifier, compact: Boolean =
             .background(com.tmplayer.ui.components.TileBadgeFill, CircleShape)
             .padding(horizontal = if (compact) 6.dp else 8.dp, vertical = 3.dp),
     ) {
-        ScoreItem(shown, style, ink = Color.White, logoHeight = if (compact) 11.dp else 12.dp, gap = 4.dp)
+        ScoreItem(shown, style, ink = Color.White, logoHeight = if (compact) 11.dp else 12.dp, gap = 4.dp, markless = markless)
     }
 }
 
@@ -227,6 +272,8 @@ private fun ScoreItem(
     ink: Color = Tone.text,
     logoHeight: Dp = LOGO_HEIGHT,
     gap: Dp = 6.dp,
+    /** No site mark or name, a star and the figure: for a tile too narrow for both (the television's Compact cover size). */
+    markless: Boolean = false,
 ) {
     val s = LocalStrings.current
     val site = scoreSiteName(score.source)
@@ -249,28 +296,19 @@ private fun ScoreItem(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val logo = scoreLogo(score)
-        if (logo != null) {
+        if (markless) {
+            Icon(com.tmplayer.ui.icons.TmIcons.Star, contentDescription = null, tint = Tone.accent, modifier = Modifier.size(logoHeight))
+        } else if (logo != null) {
             Image(
                 logo,
                 contentDescription = null,
-                modifier = Modifier.height(if (score.source == ScoreSource.Tmdb) logoHeight * TMDB_SHARE else logoHeight)
+                modifier = Modifier.height(logoHeight * TMDB_SHARE)
                     .aspectRatio(logo.viewportWidth / logo.viewportHeight),
             )
         } else {
-            // TVmaze: no vector mark to hand, so its name in its place.
             Text(site, style = style, color = if (ink == Tone.text) Tone.muted else ink.copy(alpha = 0.8f), maxLines = 1)
         }
-        if (score.source == ScoreSource.Metacritic) {
-            // Metacritic's own way: the number on its band's colour, green, yellow or red.
-            Box(
-                Modifier.clip(RoundedCornerShape(4.dp)).background(metacriticBand(score.value)).padding(horizontal = 5.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(value, style = style, color = Color(0xFF131313), maxLines = 1)
-            }
-        } else {
-            Text(value, style = style, color = ink, maxLines = 1)
-        }
+        Text(value, style = style, color = ink, maxLines = 1)
     }
 }
 
@@ -284,21 +322,11 @@ private fun scoreSiteName(source: ScoreSource): String = when (source) {
     ScoreSource.TvMaze -> "TVmaze"
 }
 
-private fun scoreLogo(score: MetaScore): ImageVector? = when (score.source) {
-    ScoreSource.Imdb -> ScoreLogos.Imdb
-    ScoreSource.RottenTomatoes -> if (score.fresh) ScoreLogos.TomatoFresh else ScoreLogos.TomatoRotten
-    ScoreSource.Metacritic -> ScoreLogos.Metacritic
-    ScoreSource.Tmdb -> com.tmplayer.ui.about.TmdbLogo
-    ScoreSource.AniList -> ScoreLogos.AniList
-    ScoreSource.TvMaze -> null
-}
+private fun scoreLogo(score: MetaScore): ImageVector? =
+    if (score.source == ScoreSource.Tmdb) com.tmplayer.ui.about.TmdbLogo else null
 
-/** Metacritic's bands: 61 and over favourable, 40 to 60 mixed, under 40 unfavourable. */
-private fun metacriticBand(value: Double): Color = when {
-    value >= 61 -> Color(0xFF00CE7A)
-    value >= 40 -> Color(0xFFFFBD3F)
-    else -> Color(0xFFFF6874)
-}
+/** How long a show's page holds its first paint for the anime episode guide (T11), before it lists what it has. */
+private const val ANIME_GUIDE_WAIT_MS = 2_500L
 
 private val LOGO_HEIGHT: Dp = 16.dp
 
@@ -309,18 +337,25 @@ private val SCORE_GAP: Dp = 14.dp
 // ---- the trailer ------------------------------------------------------------------------------
 
 /**
- * Opens trailers. On a television the YouTube app comes first where there is one ([appFirst]):
- * it is made for the remote and plays every trailer, where YouTube's embedded player in a WebView
- * is at its weakest on a TV (no remote keys, codecs the chip decodes badly, trailers not allowed
- * embedded). Otherwise, and on a phone, the app's own player where the platform has one
- * ([playing], drawn by [TrailerHost]), else the YouTube app or the browser. Remembers the one
- * nothing on this device could open, so its QR code can be shown in its place.
+ * Opens trailers, for every trailer button on every platform. With the viewer's
+ * `trailers_in_app` setting on ([inAppSetting]) and a platform player behind [LocalTrailerOpener]
+ * ([seam]), [TrailerRules.route] decides: in the app through [seam], whose fallback is
+ * [openElsewhere]; else outside.
+ *
+ * While a platform has no player of its own ([TrailerOpener.External]), the order from before the
+ * seam stands: on Android the YouTube app first where there is one ([appFirst]), since it is made
+ * for the remote and plays every trailer where a WebView is weakest; then the WebView player where
+ * the system has one ([inApp], [playing], drawn by [TrailerHost]), only with the setting on; else
+ * the YouTube app or the browser. Remembers the one nothing on this device could open, so its QR
+ * code can be shown in its place.
  */
 @Stable
 class TrailerLauncher internal constructor(
     private val opener: (MetaTrailer) -> Boolean,
     private val inApp: Boolean,
     private val appFirst: ((MetaTrailer) -> Boolean)? = null,
+    private val seam: TrailerOpener = TrailerOpener.External,
+    private val inAppSetting: () -> Boolean = { true },
 ) {
     var unopened by mutableStateOf<MetaTrailer?>(null)
         private set
@@ -331,8 +366,25 @@ class TrailerLauncher internal constructor(
 
     fun open(trailer: MetaTrailer) {
         unopened = null
+        val setting = inAppSetting()
+        if (seam !== TrailerOpener.External) {
+            when (TrailerRules.route(setting, trailer.key, seam.online, canEmbed = true)) {
+                TrailerRoute.InApp -> {
+                    // Once only, whatever the platform does: a second call opens nothing more.
+                    var fellBack = false
+                    seam.open(trailer) {
+                        if (!fellBack) {
+                            fellBack = true
+                            openElsewhere(trailer)
+                        }
+                    }
+                }
+                TrailerRoute.External -> openElsewhere(trailer)
+            }
+            return
+        }
         if (appFirst?.invoke(trailer) == true) return
-        if (inApp) {
+        if (TrailerRules.route(setting, trailer.key, online = true, canEmbed = inApp) == TrailerRoute.InApp) {
             playing = trailer
         } else {
             openElsewhere(trailer)
@@ -356,7 +408,11 @@ fun rememberTrailerLauncher(): TrailerLauncher {
     val opener = rememberTrailerOpener()
     val inApp = rememberInAppTrailers()
     val appFirst = rememberTrailerAppFirst()
-    return remember(opener, inApp, appFirst) { TrailerLauncher(opener, inApp, appFirst) }
+    val seam = LocalTrailerOpener.current
+    return remember(opener, inApp, appFirst, seam) {
+        // Read at the tap, so a change in Settings counts without the page recomposing.
+        TrailerLauncher(opener, inApp, appFirst, seam) { OnlineMetadata.current?.settings?.value?.trailersInApp != false }
+    }
 }
 
 /** The in-app trailer player, while [launcher] has one playing. Place it once beside the trailer button. */
@@ -385,7 +441,15 @@ fun TrailerQr(trailer: MetaTrailer, modifier: Modifier = Modifier, text: String?
         ) {
             bitmap?.let { Image(it, contentDescription = s.metadataTrailerQr, modifier = Modifier.fillMaxSize().padding(8.dp)) }
         }
-        Text(text ?: s.metadataTrailerScan, style = MaterialTheme.typography.bodyMedium, color = Tone.text, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // Where the trailer plays: YouTube's tile and name (HX93), drawn only.
+            com.tmplayer.ui.components.ServiceBadge(
+                com.tmplayer.ui.components.Service.YouTube,
+                size = com.tmplayer.ui.components.ServiceBadgeSize.Line,
+                showName = true,
+            )
+            Text(text ?: s.metadataTrailerScan, style = MaterialTheme.typography.bodyMedium, color = Tone.text)
+        }
     }
 }
 
@@ -411,7 +475,8 @@ fun TrailerPill(onClick: () -> Unit, modifier: Modifier = Modifier) {
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         val ink = if (focused) Tone.onFocusFill else Tone.text
-        Icon(TrailerIcon, contentDescription = null, tint = ink, modifier = Modifier.size(20.dp))
+        // The trailer plays from YouTube: its tile leads the pill (HX93), drawn only, never a stop of its own.
+        com.tmplayer.ui.components.ServiceBadge(com.tmplayer.ui.components.Service.YouTube, size = com.tmplayer.ui.components.ServiceBadgeSize.Line)
         Text(s.metadataTrailer, style = MaterialTheme.typography.labelLarge, color = ink, maxLines = 1)
     }
 }
@@ -503,7 +568,7 @@ private fun PersonCard(person: MetaPerson, loadPhoto: Boolean) {
                 .size(face)
                 .clip(CircleShape)
                 .background(Tone.surfaceHigh)
-                .border(if (focused) Focus.Edge else 0.dp, if (focused) Tone.accent else Color.Transparent, CircleShape),
+                .focusEdge(focused, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Text(initials(person.name), style = MaterialTheme.typography.titleMedium, color = Tone.muted)
@@ -546,7 +611,7 @@ private fun PersonEnlarged(person: MetaPerson, onClose: () -> Unit) {
             Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.88f))
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = onClose),
+                .scrimDismiss(onClose),
             contentAlignment = Alignment.Center,
         ) {
             val photoHeight = (maxHeight * 0.7f).coerceAtMost(maxWidth * 1.2f)
@@ -592,7 +657,7 @@ private fun PersonEnlarged(person: MetaPerson, onClose: () -> Unit) {
                 }
             }
         }
-        if (tv) LaunchedEffect(Unit) { runCatching { close.requestFocus() } }
+        if (tv) LaunchedEffect(Unit) { val _ = runCatching { close.requestFocus() } }
     }
 }
 
@@ -645,7 +710,7 @@ fun MoreLikeThisRow(
                 if (back.done) return@LaunchedEffect
                 val placed = if (tv) runCatching { returnFocus.requestFocus() }.isSuccess else true
                 if (placed && back.claim()) {
-                    runCatching { returnView.bringIntoView() }
+                    val _ = runCatching { returnView.bringIntoView() }
                     return@LaunchedEffect
                 }
             }
@@ -692,11 +757,13 @@ private fun KnownPoster(known: KnownTitle, onClick: () -> Unit, modifier: Modifi
                 .aspectRatio(2f / 3f)
                 .clip(shape)
                 .background(Tone.surfaceHigh)
-                .border(if (focused) Focus.Edge else 0.dp, if (focused) Tone.accent else Color.Transparent, shape)
-                .clickable(interactionSource = interactions, indication = if (tv) null else androidx.compose.foundation.LocalIndication.current, onClick = onClick),
+                .focusEdge(focused, shape)
+                .clickable(interactionSource = interactions, indication = if (tv) null else androidx.compose.foundation.LocalIndication.current, onClick = { com.tmplayer.ui.components.SensitiveGate.openOrReveal(known.item, onClick) }),
         ) {
-            MediaArt(known.item.miniThumbnail, known.item.thumbnailFileId, Modifier.fillMaxSize()) {}
-            MetaPicture(known.info.posterUrl, Modifier.fillMaxSize(), maxWidth = 240)
+            com.tmplayer.ui.components.SensitiveShield(known.item) {
+                MediaArt(known.item.miniThumbnail, known.item.thumbnailFileId, Modifier.fillMaxSize()) {}
+                MetaPicture(known.info.posterUrl, Modifier.fillMaxSize(), maxWidth = 240)
+            }
         }
         Text(
             known.info.title + (known.info.year?.takeIf { known.info.kind == MetaKind.Film }?.let { " ($it)" } ?: ""),

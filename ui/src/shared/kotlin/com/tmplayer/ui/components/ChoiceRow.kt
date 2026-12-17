@@ -1,11 +1,19 @@
 package com.tmplayer.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
+import com.tmplayer.ui.theme.headerTextColor
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import com.tmplayer.ui.theme.focusRing
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,8 +46,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tmplayer.data.FormatFacts
 import com.tmplayer.ui.theme.Corner
 import com.tmplayer.ui.theme.LocalDarkTheme
+import com.tmplayer.ui.theme.LocalFocusStyle
+import com.tmplayer.ui.theme.TileHue
 import com.tmplayer.ui.theme.Tone
 
 /**
@@ -60,20 +71,34 @@ fun ChoiceRow(
     selected: Boolean? = null,
     icon: ImageVector? = null,
     enabled: Boolean = true,
+    /** Format pills under the words (a sound track's Atmos, 5.1): text only, not a stop of their own. */
+    tags: List<FormatFacts.Tag> = emptyList(),
+    /** The service this line is about: its [ServiceBadge] takes the [icon]'s place. */
+    service: Service? = null,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(Corner.Medium)
     // A new choice taken is one tick; the one already chosen pressed again is not news.
     val tick = rememberStepTick()
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
     val target = if (selected != null) {
-        Modifier.selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = { if (!selected) tick(); onClick() })
+        Modifier.selectable(
+            selected = selected,
+            interactionSource = interactions,
+            indication = LocalIndication.current,
+            enabled = enabled,
+            role = Role.RadioButton,
+            onClick = { if (!selected) tick(); onClick() },
+        )
     } else {
-        Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        Modifier.clickable(interactionSource = interactions, indication = LocalIndication.current, enabled = enabled, role = Role.Button, onClick = onClick)
     }
     Row(
         modifier
-            .heightIn(min = if (detail == null) 56.dp else 72.dp)
+            .heightIn(min = if (detail == null && tags.isEmpty()) 56.dp else 72.dp)
             .clip(shape)
+            .focusRing(focused, shape, filled = false)
             .then(target)
             .padding(horizontal = LocalChoiceInset.current, vertical = 2.dp)
             .alpha(if (enabled) 1f else DISABLED_ALPHA),
@@ -83,13 +108,20 @@ fun ChoiceRow(
             selected != null -> RadioButton(selected = selected, onClick = null, enabled = enabled)
             // The radio's own 24 dp, so an action's words line up with the choices' above it.
             else -> Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                if (icon != null) Icon(icon, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(22.dp))
+                if (service != null) {
+                    ServiceBadge(service, size = ServiceBadgeSize.Line)
+                } else if (icon != null) {
+                    Icon(icon, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(22.dp))
+                }
             }
         }
         Spacer(Modifier.width(16.dp))
         Column {
-            Text(title, style = MaterialTheme.typography.bodyLarge, color = Tone.text)
-            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
+            // The words take the rest of the row rather than their own measured width: laid out at exactly that width
+            // (rounded), a line of Chinese or Japanese on macOS's fonts counts as not fitting and reads as cut.
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = Tone.text, modifier = Modifier.fillMaxWidth())
+            if (detail != null) Text(detail, style = MaterialTheme.typography.bodySmall, color = Tone.muted, modifier = Modifier.fillMaxWidth())
+            if (tags.isNotEmpty()) FormatBadgeRow(tags, Modifier.padding(top = 4.dp, bottom = 4.dp))
         }
     }
 }
@@ -120,7 +152,15 @@ fun SettingIconChip(
     modifier: Modifier = Modifier,
     tint: Color = Tone.accent,
     inverted: Boolean = false,
+    /** The service the row is about: its [ServiceBadge] fills the chip's place and the icon is unused. */
+    service: Service? = null,
 ) {
+    if (service != null) {
+        Box(modifier.size(SettingIconChipSize), contentAlignment = Alignment.Center) {
+            ServiceBadge(service, size = ServiceBadgeSize.Row)
+        }
+        return
+    }
     val chip = if (inverted) Tone.onFocusFill else tint.copy(alpha = ICON_CHIP_ALPHA)
     val glyph = if (inverted) Tone.focusFill else tint
     Box(
@@ -138,6 +178,47 @@ fun SettingIconChip(
 val SettingIconChipSize = 36.dp
 
 /**
+ * The tile that leads a settings row (UI refresh): [icon] in white on a solid [hue], rounded to
+ * [Corner.Medium]. 36 dp on a phone and a desktop, 40 dp on the television ([LocalFocusStyle]),
+ * the glyph 20 dp, or 24 dp on the television's tile. One fill in every theme, and it is not
+ * inverted under focus: the row's focus fill sits around it, and every hue holds 3:1 on the card.
+ * A row that is not [enabled] dims to [SETTING_TILE_DISABLED_ALPHA]. [size] overrides the side
+ * (the glyph follows: 24 dp from 40 dp up).
+ */
+@Composable
+fun SettingTile(
+    icon: ImageVector,
+    hue: TileHue,
+    modifier: Modifier = Modifier,
+    size: Dp = if (LocalFocusStyle.current.tv) SettingTileSizeTv else SettingTileSize,
+    enabled: Boolean = true,
+) {
+    Box(
+        modifier
+            .size(size)
+            .alpha(if (enabled) 1f else SETTING_TILE_DISABLED_ALPHA)
+            .clip(RoundedCornerShape(Corner.Medium))
+            .background(hue.fill),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = hue.glyph, modifier = Modifier.size(if (size >= SettingTileSizeTv) SettingTileGlyphTv else SettingTileGlyph))
+    }
+}
+
+/** The side of a [SettingTile] on a phone and a desktop. */
+val SettingTileSize = 36.dp
+
+/** The side of a [SettingTile] on the television. */
+val SettingTileSizeTv = 40.dp
+
+/** The glyph on a [SettingTile], and on the television's bigger one. */
+val SettingTileGlyph = 20.dp
+val SettingTileGlyphTv = 24.dp
+
+/** A disabled row's tile: a little dimmer than its text so it reads as part of the row. */
+const val SETTING_TILE_DISABLED_ALPHA = 0.38f
+
+/**
  * The label over a group of settings: small, bold, muted and spaced out, in capitals where the
  * language has them. Upper-casing follows the app's own locale, so a Turkish "i" keeps its dot,
  * and a script with no case (Arabic, Malayalam, Chinese) is left exactly as written.
@@ -152,6 +233,25 @@ fun SettingsSectionLabel(
         text.uppercase(java.util.Locale.forLanguageTag(Locale.current.toLanguageTag())),
         style = style.copy(fontWeight = FontWeight.Bold, letterSpacing = SECTION_TRACKING),
         color = Tone.muted,
+        modifier = modifier,
+    )
+}
+
+/**
+ * The heading over a card of settings (UI refresh): sentence case, semibold, in the accent where
+ * it reads on the page at 4.5:1 and in the text colour where it does not ([headerTextColor]).
+ * [SettingsSectionLabel] stays for the lists that still use the small capitals.
+ */
+@Composable
+fun SettingsSectionHeader(
+    text: String,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.titleSmall,
+) {
+    Text(
+        text,
+        style = style.copy(fontWeight = FontWeight.SemiBold),
+        color = headerTextColor(Tone.accent, Tone.background, Tone.text),
         modifier = modifier,
     )
 }

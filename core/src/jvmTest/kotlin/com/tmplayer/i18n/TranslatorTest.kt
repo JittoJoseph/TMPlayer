@@ -95,6 +95,15 @@ class TranslatorTest {
     }
 
     @Test
+    fun `czech picks one, few and other`() {
+        val m = translate("cs", "a.videos" to "{count, plural, one {# video1} few {# video2} many {# video3} other {# videí}}")
+        assertEquals("1 video1", m.format("a.videos", "count" to 1))
+        assertEquals("3 video2", m.format("a.videos", "count" to 3))
+        assertEquals("5 videí", m.format("a.videos", "count" to 5))
+        assertEquals("21 videí", m.format("a.videos", "count" to 21))
+    }
+
+    @Test
     fun `arabic picks all six categories`() {
         val m = translate("ar", "a.videos" to "{count, plural, zero {z} one {o} two {t} few {f #} many {m #} other {x #}}")
         assertEquals("z", m.format("a.videos", "count" to 0))
@@ -226,10 +235,39 @@ class TranslatorTest {
     }
 
     @Test
+    fun `sizes follow the platform's own form where it installs one`() {
+        val en = Translator.english().formatter
+        try {
+            // Android's settings count in thousands: 1.5 GiB on the disk reads 1.6 GB there.
+            SizeText.platform = { bytes, _ -> "${bytes / 100_000_000 / 10.0} GB" }
+            assertEquals("1.6 GB", en.size(1536L * 1024 * 1024))
+            assertEquals("1.6 GB", en.bytes(1536L * 1024 * 1024))
+            // Nothing and under a kilobyte keep the app's own words.
+            assertEquals("", en.size(0))
+            assertEquals("under 1 KB", en.size(10))
+            assertEquals("0 MB", en.bytes(0))
+            // A platform that fails or says nothing leaves the binary units.
+            SizeText.platform = { _, _ -> error("no resources") }
+            assertEquals("1.5 GB", en.size(1536L * 1024 * 1024))
+            SizeText.platform = { _, _ -> "" }
+            assertEquals("350 MB", en.size(350L * 1024 * 1024))
+        } finally {
+            SizeText.platform = null
+        }
+    }
+
+    @Test
     fun `the formatter writes sizes, durations and numbers in the language`() {
         val en = Translator.english().formatter
         assertEquals("", en.size(0))
         assertEquals("12 KB", en.size(12 * 1024))
+        // Under a kilobyte (a short subtitle file): never "0 KB", which reads as an empty file.
+        assertEquals("under 1 KB", en.size(1))
+        assertEquals("under 1 KB", en.size(511))
+        assertEquals("under 1 KB", en.size(1023))
+        assertEquals("1 KB", en.size(1024))
+        assertEquals("", en.size(-1))
+        assertEquals("", en.size(Long.MIN_VALUE))
         assertEquals("350 MB", en.size(350L * 1024 * 1024))
         assertEquals("1.5 GB", en.size(1536L * 1024 * 1024))
         assertEquals("1h 05m", en.duration(3900))

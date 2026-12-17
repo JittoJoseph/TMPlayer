@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -45,6 +46,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -74,7 +77,9 @@ data class FlowPosition(val index: Int, val groups: List<Int>) {
  * start and the primary button (Next, or Done on the very last step) at the end.
  *
  * [onBack] null hides Back (the first step of all) but keeps its place, so Next never moves.
- * [onSkipAll] null hides Skip all, which the last step's Done already says. [content] gets
+ * [onSkipAll] null hides Skip all, which the last step's Done already says. [onUseRecommended],
+ * on the first step, takes Skip all's place with a button beside Next: one Left press from where a
+ * remote starts takes the recommended settings and ends the setup. [content] gets
  * whether the screen is wide (a television, a desktop window, a phone on its side), where the
  * words go beside the answers or the picture rather than above them.
  */
@@ -89,6 +94,7 @@ internal fun StepFrame(
     modifier: Modifier = Modifier,
     primaryFocus: FocusRequester? = null,
     onPrimaryFocused: () -> Unit = {},
+    onUseRecommended: (() -> Unit)? = null,
     content: @Composable (wide: Boolean) -> Unit,
 ) {
     val s = LocalStrings.current
@@ -118,25 +124,28 @@ internal fun StepFrame(
                 brand()
                 Spacer(Modifier.height(12.dp))
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.padding(end = com.tmplayer.ui.components.LocalWindowControlsInset.current), verticalAlignment = Alignment.CenterVertically) {
                 if (wide) {
                     brand()
                     Spacer(Modifier.width(24.dp))
                 }
-                Row(
+                @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+                androidx.compose.foundation.layout.FlowRow(
                     Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
+                    itemVerticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(group, style = MaterialTheme.typography.labelLarge, color = Tone.accent, maxLines = 1)
+                    // Two lines before a cut: "Step 1 of 6" was clipped with no ellipsis at twice the font on a 320 dp phone.
+                    Text(group, style = MaterialTheme.typography.labelLarge, color = Tone.accent, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     Text(
                         s.setupStep(position.index + 1, position.total),
                         style = MaterialTheme.typography.labelMedium,
                         color = Tone.muted,
-                        maxLines = 1,
+                        maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     )
                 }
-                if (onSkipAll != null) {
+                if (onSkipAll != null && onUseRecommended == null) {
                     QuietButton(s.setupSkipAll, modifier = Modifier.arrowsMoveFocus(), onClick = onSkipAll)
                 } else {
                     // As tall as Skip all, so the bar under it does not move on the last step.
@@ -151,6 +160,17 @@ internal fun StepFrame(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (onBack != null) QuietButton(s.setupBack, icon = true, modifier = Modifier.arrowsMoveFocus(), onClick = onBack)
                 Spacer(Modifier.weight(1f))
+                if (onUseRecommended != null) {
+                    // Beside Next, not over it: the step's one main action stays Next, so this one
+                    // stays tonal even under the focus (D-2).
+                    SetupButton(
+                        s.setupUseRecommended,
+                        tonal = true,
+                        modifier = Modifier.arrowsMoveFocus(),
+                        onClick = onUseRecommended,
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
                 SetupButton(
                     primary,
                     primary = true,
@@ -225,7 +245,7 @@ internal fun Modifier.swipeSteps(onNext: () -> Unit, onBack: () -> Unit): Modifi
  * Quieter than [SetupButton]'s primary, so the step's one main action is never in doubt.
  */
 @Composable
-internal fun QuietButton(label: String, icon: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
+fun QuietButton(label: String, icon: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val interactions = remember { MutableInteractionSource() }
     val shown by interactions.collectIsFocusVisibleAsState()
     val touch = deviceForm() == DeviceForm.Phone
@@ -233,7 +253,7 @@ internal fun QuietButton(label: String, icon: Boolean = false, modifier: Modifie
         modifier
             // Sinks a little under a finger or a click, and comes back up on release.
             .pressScale(interactions, com.tmplayer.ui.components.Micro.PillPressScale)
-            .height(QUIET_HEIGHT)
+            .heightIn(min = QUIET_HEIGHT)
             .clip(CircleShape)
             .background(if (shown) Tone.focusFill else Color.Transparent)
             .focusRing(shown, CircleShape)
@@ -251,7 +271,9 @@ internal fun QuietButton(label: String, icon: Boolean = false, modifier: Modifie
             Icon(TmIcons.ArrowBack, contentDescription = null, tint = color, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(6.dp))
         }
-        Text(label, style = MaterialTheme.typography.labelLarge, color = color, maxLines = 1)
+        // Two lines before an ellipsis: squeezed beside another button at twice the font, "Enter it yourself"
+        // was cut to "Enter it" with nothing to say a word was missing (phone audit, 2026-11-25).
+        Text(label, style = MaterialTheme.typography.labelLarge, color = color, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
     }
 }
 
@@ -259,7 +281,7 @@ internal fun QuietButton(label: String, icon: Boolean = false, modifier: Modifie
 @Composable
 internal fun StepHeading(title: String, body: String?, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, style = MaterialTheme.typography.headlineMedium, color = Tone.text)
+        Text(title, style = MaterialTheme.typography.headlineMedium, color = Tone.text, modifier = Modifier.semantics { heading() })
         if (body != null) Text(body, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
     }
 }
@@ -267,7 +289,8 @@ internal fun StepHeading(title: String, body: String?, modifier: Modifier = Modi
 private val WIDE_FROM = 560.dp
 private val NARROW_MAX = 600.dp
 private val WIDE_MAX = 1200.dp
-private val QUIET_HEIGHT: Dp = 40.dp
+/** Material's 48 dp touch target, and room for the label at the largest font. */
+private val QUIET_HEIGHT: Dp = 48.dp
 private val BAR = 4.dp
 private val STEP_GAP = 3.dp
 private val GROUP_GAP = 12.dp

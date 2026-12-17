@@ -15,6 +15,11 @@ import com.tmplayer.cast.HlsTrackMatch
 import com.tmplayer.cast.LanAddress
 import com.tmplayer.cast.MediaProbe
 import com.tmplayer.cast.MkvHls
+import com.tmplayer.cast.LinkEstimator
+import com.tmplayer.cast.TranscodePlanner
+import com.tmplayer.cast.TranscodeProgress
+import com.tmplayer.cast.TranscodeSlot
+import com.tmplayer.cast.TranscodeStop
 import com.tmplayer.cast.dlna.dlnaServing
 import com.tmplayer.desktop.player.AbLoop
 import com.tmplayer.desktop.player.MediaTrack
@@ -108,6 +113,24 @@ class CastPlaybackEngine(
     private val targetMs: Long get() = place.ms
     private var watcher: Job? = null
 
+    /** The user's ffmpeg, for a video the receiver cannot play otherwise; null when there is none. */
+    private var ffmpeg: DesktopFfmpeg? = null
+
+    /** One transcode at a time; its progress drives the casting panel's card. */
+    private val transcodes = TranscodeSlot(
+        factory = { FfmpegTranscoder(ffmpeg ?: throw IOException(L.castTranscodeNeedsFfmpeg)) },
+        health = DesktopDeviceHealth()::read,
+    )
+
+    /**
+     * How fast the link to the receiver is, for a transcode's bitrate: the OS's word on the
+     * interface the server is bound to until the server has timed the receiver taking a file's bytes.
+     */
+    private val link = LinkEstimator(DesktopLinkSpeed(local = { LanAddress.forReceiver(receiver.address) }))
+
+    /** The running or last transcode, for the casting panel; null when the cast is not converted. */
+    val transcode: StateFlow<TranscodeProgress?> = transcodes.progress
+
     private fun nowMs() = System.nanoTime() / 1_000_000
 
     override suspend fun open(data: MediaData, startAtMs: Long, prefs: OpenPrefs) {
@@ -127,14 +150,17 @@ class CastPlaybackEngine(
                 val p = MediaProbe.of(src, name)
                 probe = p
                 val preferred = prefs.audioLanguage?.let { lang -> p.audio.firstOrNull { sameLanguage(it.language, lang) }?.number }
-                val pl = receiver.adapt(CastFormats.plan(p, receiver.caps, preferred, canConvertAudio = false, canTranscodeVideo = false))
+                ffmpeg = DesktopFfmpeg.detect()
+                val pl = receiver.adapt(CastFormats.plan(p, receiver.caps, preferred, canConvertAudio = false, transcoder = ffmpeg?.ability, linkKbps = link.estimate().kbps, receiverContainers = receiver.containers))
                 plan = pl
                 Logger.i(TAG, "Plan for $name on ${receiver.model} (${receiver.kind}): $pl ($p)")
                 if (!pl.castable) {
                     throw IOException(
-                        when (pl.refusal) {
-                            CastRefusal.VideoCodec -> L.castCannotCastPicture
-                            CastRefusal.Resolution -> L.castPictureTooLarge
+                        when {
+                            // ffmpeg on this computer would have converted it: say so.
+                            ffmpeg?.ability == null && pl.refusal != CastRefusal.Pictures -> L.castTranscodeNeedsFfmpeg
+                            pl.refusal == CastRefusal.VideoCodec -> L.castCannotCastPicture
+                            pl.refusal == CastRefusal.Resolution -> L.castPictureTooLarge
                             else -> L.castCannotCastContainer
                         },
                     )
@@ -162,10 +188,11 @@ class CastPlaybackEngine(
     private fun ensureServer() {
         if (server?.running == true) return
         val bind = LanAddress.forReceiver(receiver.address) ?: throw IOException(L.castConnectFailed(receiver.name))
-        val s = receiver.allowedClient?.let { CastServer(bind, allowed = it) } ?: CastServer(bind)
+        val hear = receiver.onClientRequest?.let { f -> { from: java.net.InetAddress, _: String -> f(from) } }
+        val s = receiver.allowedClient?.let { CastServer(bind, allowed = it, meter = link.meter, onRequest = hear) } ?: CastServer(bind, meter = link.meter)
         s.start()
         server = s
-        streams = if (receiver.kind == ReceiverKind.Dlna) CastStreams(s, serving = ::dlnaServing) else CastStreams(s)
+        streams = if (receiver.kind == ReceiverKind.Dlna) CastStreams(s, serving = ::dlnaServing, transcodes = transcodes) else CastStreams(s, transcodes = transcodes)
     }
 
     /** Loads the plan's current route at [atMs], moving down the plan while the receiver refuses. */
@@ -191,6 +218,8 @@ class CastPlaybackEngine(
             val chosen = when (r) {
                 is CastRoute.Hls -> r.copy(audioTrack = audio?.takeIf { a -> r.audio.any { it.number == a } } ?: r.audioTrack)
                 is CastRoute.Remux -> r.copy(audioTrack = audio?.takeIf { a -> p.audio.firstOrNull { it.number == a }?.codec in CastFormats.MP4_AUDIO })
+                // Planned again with the link as it is now (it may have been measured since the cast began).
+                is CastRoute.Transcode -> ffmpeg?.ability?.let { TranscodePlanner.retarget(r, p, receiver.caps, it, link.estimate().kbps, receiver.containers) } ?: r
                 else -> r
             }
             val pub = st.publish(src, p, chosen, atMs, name)
@@ -218,6 +247,7 @@ class CastPlaybackEngine(
             published = pub
             route = chosen
             loadedAt = System.nanoTime()
+            if (chosen !is CastRoute.Transcode) transcodes.clear()
             mapper.loaded(nowMs(), wantPlaying)
             if (pub.hls) {
                 hlsAudio = pub.renditions.firstOrNull { it.kind == HlsRendition.Kind.Audio && it.trackNumber == audio }
@@ -246,7 +276,7 @@ class CastPlaybackEngine(
         val p = probe ?: return null
         val audioCodec = p.audio.firstOrNull { it.number == audio }?.codec
         return when {
-            r is CastRoute.TranscodeVideo -> L.castConvertingComputer
+            r is CastRoute.Transcode -> L.castConvertingComputer
             r is CastRoute.ConvertAudio -> L.castSoundConvertedComputer
             r is CastRoute.Hls -> if (r.audio.isEmpty() && p.audio.isNotEmpty()) L.castSilent else null
             audioCodec != null && CastFormats.audioSupport(audioCodec, receiver.caps) == com.tmplayer.cast.Support.No -> L.castSilent
@@ -262,6 +292,7 @@ class CastPlaybackEngine(
         watcher = scope.launch {
             launch { receiver.volume.collect { publishState() } }
             launch { receiver.media.collect { m -> onMedia(m) } }
+            launch { transcodes.progress.collect { t -> onTranscode(t) } }
             while (true) {
                 delay(TICK_MS)
                 publishState()
@@ -270,14 +301,45 @@ class CastPlaybackEngine(
         }
     }
 
+    /**
+     * A transcode stopped by itself (too hot, a failure): the TV's player is stopped before it
+     * plays the cut stream to its end, and the panel says why with Try again and Play here.
+     */
+    private fun onTranscode(t: TranscodeProgress?) {
+        val stop = t?.stop ?: return
+        if (route !is CastRoute.Transcode) return
+        val text = transcodeStopText(stop, t.message) ?: return
+        Logger.w(TAG, "Transcode stopped: $stop (${t.message})")
+        val _ = runCatching { receiver.stopMedia() }
+        _state.value = _state.value.copy(error = text)
+        _phase.value = CastPhase.Failed
+    }
+
+    /** What the panel says for a transcode that stopped; null for one that needs no word (replaced, or the TV hung up). */
+    private fun transcodeStopText(stop: TranscodeStop, message: String?): String? = when (stop) {
+        TranscodeStop.Cancelled -> L.castTranscodeCancelled
+        TranscodeStop.TooHot -> L.castTranscodeTooHotComputer
+        TranscodeStop.BatteryLow -> L.castTranscodeBatteryLow
+        TranscodeStop.NoEncoder -> L.castTranscodeNeedsFfmpeg
+        TranscodeStop.Failed -> L.castTranscodeFailed
+        TranscodeStop.ReceiverGone -> null
+    }
+
+    /** The panel's Stop converting: the TV's player stops and the transcode with it. */
+    fun cancelTranscode() {
+        if (!transcodes.running) return
+        val _ = runCatching { receiver.stopMedia() }
+        transcodes.cancel()
+    }
+
     /** A DLNA cast paused with no request from the TV for its limit closes the port; Play starts it again at the place. */
     private fun closeIfIdle() {
         val limit = receiver.idleLimitMs ?: return
         val s = server?.takeIf { it.running } ?: return
         if (_phase.value != CastPhase.Paused || s.idleMs() < limit) return
         Logger.i(TAG, "Paused and untouched for ${s.idleMs() / 1000} s, closing the server")
-        runCatching { receiver.stopMedia() }
-        runCatching { s.stop() }
+        val _ = runCatching { receiver.stopMedia() }
+        val _ = runCatching { s.stop() }
         wantPlaying = false
         _note.value = L.castIdleClosed
     }
@@ -347,7 +409,8 @@ class CastPlaybackEngine(
             playing = view.showsPause,
             buffering = view.busy,
             seekPending = loading,
-            ended = view.phase == CastPhase.Ended,
+            // A transcode cut short ends the TV's stream early: that is not the end of the video.
+            ended = view.phase == CastPhase.Ended && (route !is CastRoute.Transcode || transcodes.progress.value?.stop == null),
             error = error,
             volume = (v.level * 100).toInt(),
             muted = v.muted,
@@ -494,7 +557,12 @@ class CastPlaybackEngine(
                 audio = id
                 publishTracks()
                 val at = _state.value.positionMs
-                scope.launch { load(CastRoute.Remux(id), at) }
+                val p = probe
+                val next = if (r is CastRoute.Transcode && p != null) {
+                    val ability = ffmpeg?.ability
+                    if (ability == null) r else TranscodePlanner.retarget(r.copy(audioTrack = id), p, receiver.caps, ability, link.estimate().kbps, receiver.containers)
+                } else CastRoute.Remux(id)
+                scope.launch { load(next, at) }
             }
             TrackType.Subtitle -> {
                 if (pub?.hls == true) {
@@ -555,25 +623,27 @@ class CastPlaybackEngine(
     val positionMs: Long get() = _state.value.positionMs
 
     override fun close() {
+        transcodes.clear()
         watcher?.cancel()
-        runCatching { receiver.stopMedia() }
+        val _ = runCatching { receiver.stopMedia() }
         scope.cancel()
-        runCatching { server?.stop() }
+        val _ = runCatching { server?.stop() }
         server = null
         closeData()
     }
 
     /** Lets go of the stream and the server without telling the receiver anything (it is gone). */
     fun abandon() {
+        transcodes.clear()
         watcher?.cancel()
         scope.cancel()
-        runCatching { server?.stop() }
+        val _ = runCatching { server?.stop() }
         server = null
         closeData()
     }
 
     private fun closeData() {
-        runCatching { data?.close() }
+        val _ = runCatching { data?.close() }
         data = null
         source = null
         published = null

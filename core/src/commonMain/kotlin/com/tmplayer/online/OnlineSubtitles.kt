@@ -2,6 +2,7 @@ package com.tmplayer.online
 
 import com.tmplayer.data.MediaName
 import com.tmplayer.data.ParsedName
+import com.tmplayer.data.PlayPolicy
 import com.tmplayer.data.valueOrNull
 import com.tmplayer.i18n.L
 import com.tmplayer.i18n.Translator
@@ -50,6 +51,8 @@ class OnlineSubtitles(
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     /** The build's key for TMPlayer's subtitle gateway; blank and MSone is not offered at all. */
     msoneKey: String = "",
+    /** Which subtitle was picked for which video (HX25); null where nothing is remembered (tests, a build without it). */
+    val picks: SubtitlePicks? = null,
 ) {
     private val userAgent = "TMPlayer v$appVersion"
     private val api = OpenSubtitlesApi(
@@ -61,9 +64,25 @@ class OnlineSubtitles(
     )
     private val subdl = SubdlApi(http, RateLimiter(200, now, sleep), userAgent)
     private val msone = MsoneApi(http, RateLimiter(500, now, sleep), userAgent, msoneKey)
+    private val submaker = SubMakerApi(http, RateLimiter(500, now, sleep), userAgent)
+
+    /** The SubMaker translations running now, one per language and video; see [SubMakerJobs]. */
+    val translations = SubMakerJobs(SubMakerTranslator(submaker, sleep), now = now)
+
+    init {
+        // The viewer's address is a secret: from the first moment it is kept out of logs and reports.
+        SubMakerSecret.register(store.now.submakerBase)
+    }
+
+    /** What the screens keep of one list answer, so reopening the picker does not ask again within [SUBMAKER_LIST_MS]. */
+    private class KeptList(val key: String, val at: Long, val hits: List<SubtitleHit>)
+
+    @Volatile
+    private var submakerKept: KeptList? = null
 
     /** Whether this build can reach MSone at all: it has the gateway's key. */
-    val msoneInBuild: Boolean = msoneKey.isNotBlank()
+    private val hasMsoneKey = msoneKey.isNotBlank()
+    val msoneInBuild: Boolean get() = hasMsoneKey && !PlayPolicy.storeBuild
 
     /** Whether the screens offer MSone: a build with the key, and not hidden on this device. */
     val msoneShown: Boolean get() = msoneInBuild && store.now.msoneShown
@@ -127,13 +146,16 @@ class OnlineSubtitles(
     /** Ends the session here and, as a courtesy, at OpenSubtitles. Never fails from the viewer's side. */
     suspend fun signOut() {
         val a = store.now
-        if (a.signedIn && !keyRefused(a)) runCatching { api.logout(a.token, a.host) }
+        if (a.signedIn && !keyRefused(a)) { val _ = runCatching { api.logout(a.token, a.host) } }
         store.update {
             it.copy(username = "", token = "", host = OpenSubtitlesApi.DEFAULT_HOST, allowed = 0, remaining = -1, resetAt = 0, expired = false)
         }
     }
 
     fun setIncludeMachine(value: Boolean) = store.update { it.copy(includeMachine = value) }
+
+    /** Settings' "Find subtitles for me" (U5): off by default, and a viewer's own choice to turn on. */
+    fun setSuggest(value: Boolean) = store.update { it.copy(suggest = value) }
 
     /**
      * Keeps [key] as the viewer's SubDL key. The word `msone` is not a key: it hides MSone's search
@@ -148,6 +170,55 @@ class OnlineSubtitles(
         }
         store.update { it.copy(subdlKey = key.trim(), subdlRefused = false) }
         return null
+    }
+
+    // ---- SubMaker settings ------------------------------------------------------------------
+
+    /** Whether the viewer has set an address for their own SubMaker. */
+    val submakerOn: Boolean get() = store.now.submakerBase.isNotBlank()
+
+    /** What saving the viewer's SubMaker address came to. */
+    enum class SubMakerSet { Saved, Cleared, Invalid }
+
+    /**
+     * Keeps what the viewer pasted as their SubMaker address: a manifest address (`https://` or
+     * `stremio://`), stored as its base. Blank removes it. An address that is not one is
+     * [SubMakerSet.Invalid] and changes nothing. A changed address ends the translations running
+     * and forgets the list kept for the old one.
+     */
+    fun setSubMakerUrl(input: String): SubMakerSet {
+        if (input.isBlank()) {
+            applySubMaker("")
+            return SubMakerSet.Cleared
+        }
+        val base = SubMakerUrl.normalize(input) ?: return SubMakerSet.Invalid
+        applySubMaker(base)
+        return SubMakerSet.Saved
+    }
+
+    private fun applySubMaker(base: String) {
+        if (base == store.now.submakerBase) return
+        SubMakerSecret.register(base)
+        translations.cancelAll()
+        submakerKept = null
+        store.update { it.copy(submakerBase = base) }
+    }
+
+    /** Asks the addon's manifest whether the saved address is one that serves subtitles: null when it is, else why not. */
+    suspend fun checkSubMaker(): SubtitleNotice? {
+        val base = store.now.submakerBase.ifBlank { return SubtitleNotice.SubMakerOff }
+        return when (val answer = submaker.check(base)) {
+            is SubMakerApi.Answer.Ok -> if (answer.value) null else SubtitleNotice.SubMakerRejected
+            is SubMakerApi.Answer.Failed -> submakerNotice(answer.failure)
+        }
+    }
+
+    /** Whether the viewer already agreed to spend their AI quota on a translation into [language]. */
+    fun submakerAsked(language: String): Boolean = language.trim().lowercase(Locale.ROOT) in store.now.submakerAsked
+
+    fun markSubMakerAsked(language: String) {
+        val name = language.trim().lowercase(Locale.ROOT).take(60).takeIf { it.isNotEmpty() } ?: return
+        store.update { it.copy(submakerAsked = it.submakerAsked + name) }
     }
 
     /** What Settings says under "Online subtitles". */
@@ -315,6 +386,66 @@ class OnlineSubtitles(
             SubtitleProvider.OpenSubtitles -> downloadOpenSubtitles(hit)
             SubtitleProvider.Subdl -> downloadSubdl(hit, target)
             SubtitleProvider.Msone -> downloadMsone(hit, target)
+            SubtitleProvider.SubMaker -> downloadSubMaker(hit)
+        }
+    }
+
+    /** What opening a video finds of its remembered subtitle ([restorePick]). */
+    sealed interface Restored {
+        /** Nothing is remembered for this video. */
+        data object None : Restored
+
+        /** The viewer turned subtitles off for this video. */
+        data object Off : Restored
+
+        /** The remembered subtitle, ready to lay over the video; [fromDevice] when no download was needed. */
+        data class Ready(val file: java.io.File, val label: String, val fromDevice: Boolean) : Restored
+
+        /** Remembered but not to be had now: [notice] says why when there is a sentence for it (null: not asked, offline mode). */
+        data class Missing(val hit: SubtitleHit, val notice: SubtitleNotice?) : Restored
+    }
+
+    /** Remembers [hit], downloaded as [file], for the video under [keys]; the file itself is kept apart from the cache. */
+    fun rememberPick(keys: List<String>, hit: SubtitleHit, file: java.io.File?) {
+        runCatching { picks?.remember(keys, hit, file) }
+            .onFailure { com.tmplayer.platform.Logger.w("OnlineSubtitles", "pick not kept: ${it.message}") }
+    }
+
+    /** Remembers that subtitles are off for the video under [keys]. */
+    fun rememberOff(keys: List<String>) {
+        val _ = runCatching { picks?.rememberOff(keys) }
+    }
+
+    /** The viewer chose another subtitle (an embedded track, a file of their own): whatever was remembered for the video no longer stands. */
+    fun forgetPick(keys: List<String>) {
+        val _ = runCatching { picks?.forget(keys) }
+    }
+
+    /** The viewer chose a track again: an "Off" kept for the video no longer stands. */
+    fun clearOff(keys: List<String>) {
+        val _ = runCatching { picks?.clearOff(keys) }
+    }
+
+    /**
+     * The subtitle remembered for the video, in the order that spends least: the cache's file
+     * (the same download costs nothing), else the pick's own copy, else, when [allowDownload],
+     * the download again once (the quota and key rules are the ordinary ones, and a blocked
+     * download is [Restored.Missing] with its sentence rather than an attempt). Never throws.
+     */
+    suspend fun restorePick(keys: List<String>, target: SubtitleTarget? = null, allowDownload: Boolean = true): Restored {
+        val pick = runCatching { picks?.recall(keys) }.getOrNull() ?: return Restored.None
+        val hit = pick.hit ?: return Restored.Off
+        cache.file(hit.provider, hit.id)?.let { return Restored.Ready(it, label(hit), fromDevice = true) }
+        pick.kept?.let { return Restored.Ready(it, label(hit), fromDevice = true) }
+        if (!allowDownload) return Restored.Missing(hit, null)
+        blockedFor(hit)?.let { return Restored.Missing(hit, it) }
+        return when (val done = runCatching { download(hit, target) }.getOrNull()) {
+            is DownloadResult.Done -> {
+                rememberPick(keys, hit, done.file)
+                Restored.Ready(done.file, done.label, fromDevice = false)
+            }
+            is DownloadResult.Failed -> Restored.Missing(hit, done.notice)
+            null -> Restored.Missing(hit, SubtitleNotice.Offline)
         }
     }
 
@@ -328,6 +459,9 @@ class OnlineSubtitles(
         if (hit.provider == SubtitleProvider.Msone) {
             return SubtitleNotice.MsoneOff(a.msoneState, a.msone.message)
                 .takeIf { a.msoneState != MsoneState.On && cache.file(hit.provider, hit.id) == null }
+        }
+        if (hit.provider == SubtitleProvider.SubMaker) {
+            return SubtitleNotice.SubMakerOff.takeIf { a.submakerBase.isBlank() && cache.file(hit.provider, hit.id) == null }
         }
         if (hit.provider != SubtitleProvider.OpenSubtitles || cache.file(hit.provider, hit.id) != null) return null
         if (keyRefused(a)) return SubtitleNotice.Unavailable
@@ -439,6 +573,8 @@ class OnlineSubtitles(
      */
     suspend fun msoneStatus(force: Boolean = false): MsoneStatus = msoneLock.withLock {
         val a = store.now
+        // Google Play: never call the gateway.
+        if (PlayPolicy.storeBuild) return@withLock a.msone
         val t = now()
         val age = t - a.msoneCheckedAt
         val due = a.msoneCheckedAt == 0L || age !in 0 until MSONE_CHECK_MS || (force && age !in 0 until MSONE_FORCE_MS)
@@ -551,6 +687,115 @@ class OnlineSubtitles(
         }
     }
 
+    // ---- SubMaker --------------------------------------------------------------------------
+
+    /**
+     * What the viewer's own SubMaker lists for [target], found by its IMDb id: a movie as
+     * `movie/tt...`, an episode as `series/tt...:season:episode`. Ready subtitles come first, in
+     * the languages wanted, then the "Make <Language>" entries ([SubtitleHit.translateTo]), which
+     * are AI translations to run on the viewer's own key ([translate]). The answer is kept for a
+     * few minutes only and in memory: its addresses hold the viewer's secret.
+     */
+    suspend fun searchSubMaker(target: SubtitleTarget): SearchResult {
+        val base = store.now.submakerBase.ifBlank { return SearchResult(emptyList(), SubtitleNotice.SubMakerOff) }
+        val imdb = target.imdb?.trim()?.lowercase(Locale.ROOT)?.takeIf { SUBMAKER_IMDB.matches(it) }
+            ?: return SearchResult(emptyList(), SubtitleNotice.SubMakerNoId)
+        val parsed = MediaName.parse(target.fileName, target.caption)
+        val series = parsed.episode != null
+        val type = if (series) "series" else "movie"
+        val id = if (series) "$imdb:${parsed.season ?: 1}:${parsed.episode}" else imdb
+        val key = "$type/$id"
+        submakerKept?.takeIf { it.key == key && now() - it.at in 0 until SUBMAKER_LIST_MS }?.let { return SearchResult(it.hits, fromCache = true) }
+        return when (val answer = submaker.list(base, type, id)) {
+            is SubMakerApi.Answer.Failed -> SearchResult(emptyList(), submakerNotice(answer.failure))
+            is SubMakerApi.Answer.Ok -> {
+                val languages = target.languages.mapNotNull(::iso1).distinct().ifEmpty { listOf("en") }
+                val hits = rankSubMaker(answer.value.map(::submakerHit), languages)
+                if (hits.isNotEmpty()) submakerKept = KeptList(key, now(), hits)
+                SearchResult(hits, SubtitleNotice.SubMakerNoResults.takeIf { hits.isEmpty() })
+            }
+        }
+    }
+
+    private fun submakerHit(entry: SubMakerApi.Entry): SubtitleHit {
+        val make = entry.translateTo
+        return SubtitleHit(
+            provider = SubtitleProvider.SubMaker,
+            // The id keeps the file apart in the cache: the addon's own ids are not promised to be unique.
+            id = entry.id.take(100) + "|" + sha(entry.url).take(12),
+            language = if (make == null) entry.lang else "",
+            release = entry.label.ifBlank { entry.lang },
+            fileName = entry.label,
+            link = entry.url,
+            translateTo = make.orEmpty(),
+        )
+    }
+
+    /** Ready subtitles in the order of the languages wanted, then the translations to run, wanted languages first. */
+    private fun rankSubMaker(hits: List<SubtitleHit>, languages: List<String>): List<SubtitleHit> {
+        val order = languages.withIndex().associate { (i, code) -> code to i }
+        val names = languages.associateWith { Locale.forLanguageTag(it).getDisplayLanguage(Locale.ENGLISH).lowercase(Locale.ROOT) }
+        fun rank(hit: SubtitleHit): Int {
+            if (hit.translateTo.isEmpty()) return order[iso1(hit.language)] ?: order.size
+            val wanted = names.entries.firstOrNull { it.value == hit.translateTo.lowercase(Locale.ROOT) }?.key
+            return order.size + 1 + (wanted?.let { order[it] } ?: order.size)
+        }
+        return hits.sortedBy(::rank)
+    }
+
+    private suspend fun downloadSubMaker(hit: SubtitleHit): DownloadResult {
+        // A translation is a job, not a download: [translate] runs it.
+        if (hit.translateTo.isNotEmpty() || hit.link.isBlank()) return DownloadResult.Failed(SubtitleNotice.SubMakerOff)
+        if (store.now.submakerBase.isBlank()) return DownloadResult.Failed(SubtitleNotice.SubMakerOff)
+        return when (val answer = submaker.fetch(hit.link)) {
+            is SubMakerApi.Answer.Ok -> save(hit, SubtitleText.from(answer.value, hit.fileName.ifBlank { "subtitle.srt" }, language = hit.language))
+            is SubMakerApi.Answer.Failed -> DownloadResult.Failed(submakerNotice(answer.failure))
+        }
+    }
+
+    private fun submakerNotice(failure: SubMakerApi.Failure): SubtitleNotice = when (failure) {
+        is SubMakerApi.Failure.Busy -> SubtitleNotice.SubMakerBusy
+        SubMakerApi.Failure.Rejected -> SubtitleNotice.SubMakerRejected
+        SubMakerApi.Failure.Offline -> SubtitleNotice.Offline
+        SubMakerApi.Failure.Unreadable -> SubtitleNotice.Unreadable
+    }
+
+    /** The job key for a translation of [hit] on the video [video] (its hash or name). */
+    fun translationKey(video: String, hit: SubtitleHit): String = SubMakerJobs.keyOf(video, hit.translateTo)
+
+    /** The video part of every job key, for [SubMakerJobs.cancelVideo]. */
+    fun translationPrefix(video: String): String = SubMakerJobs.keyOf(video, "")
+
+    /**
+     * Runs the translation behind a "Make <Language>" [hit] as a background job (the player and the
+     * picker carry on) unless one runs for it already (false). A translation finished before for
+     * this very entry is laid over the video at once. [onTrack] is told of each file to load over
+     * the video, in place of the last one, [final] at the end; it may run on a background thread.
+     */
+    fun translate(video: String, hit: SubtitleHit, endMs: Long?, onTrack: (File, Boolean) -> Unit): Boolean {
+        if (hit.translateTo.isEmpty() || hit.link.isBlank() || store.now.submakerBase.isBlank()) return false
+        val key = translationKey(video, hit)
+        cache.file(hit.provider, hit.id)?.let {
+            translations.finished(key, SubMakerApi.cueCount(runCatching { it.readText() }.getOrDefault("")))
+            onTrack(it, true)
+            return true
+        }
+        return translations.start(
+            key = key,
+            url = hit.link,
+            endMs = endMs,
+            write = { srt, final ->
+                runCatching {
+                    // The half translation lives under its own name, so a stopped job never leaves it as the finished one.
+                    val file = cache.putFile(hit.provider, if (final) hit.id else hit.id + PART, SubtitleText.Text("srt", srt))
+                    if (final) cache.removeFile(hit.provider, hit.id + PART)
+                    file
+                }.onFailure { Logger.w(TAG, "translation not saved: ${it.javaClass.simpleName}") }.getOrNull()
+            },
+            onTrack = onTrack,
+        )
+    }
+
     // ---- shared ----------------------------------------------------------------------------
 
     /**
@@ -651,6 +896,9 @@ class OnlineSubtitles(
         return call()
     }
 
+    private fun sha(text: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+
     private fun refuseKey() {
         Logger.w(TAG, "OpenSubtitles refused the app key; online subtitles are off until it changes")
         store.update { it.copy(rejectedKey = keyPrint, rejectedAt = now()) }
@@ -680,6 +928,11 @@ class OnlineSubtitles(
         const val MSONE_CHECK_MS = 6 * 60 * 60 * 1000L
         const val MSONE_FORCE_MS = 60 * 1000L
 
+        /** How long a SubMaker list is kept in memory, and the name of a half translation in the cache. */
+        private const val SUBMAKER_LIST_MS = 5 * 60 * 1000L
+        private const val PART = "~part"
+        private val SUBMAKER_IMDB = Regex("""tt\d{5,10}""")
+
         /** How long a refused key keeps the feature off before one more try. */
         const val REFUSED_RETRY_MS = SubtitleCache.DAY_MS
 
@@ -692,20 +945,86 @@ class OnlineSubtitles(
 
         /** The track name a downloaded subtitle gets: its language and where it came from. */
         fun label(hit: SubtitleHit): String =
-            L.onlineTrackLabel(languageName(hit.language), hit.provider.label)
+            L.onlineTrackLabel(hit.translateTo.ifEmpty { languageName(hit.language) }, hit.provider.label)
 
         fun languageName(code: String): String =
             Translator.messages.formatter.trackLanguage(code) ?: code.ifBlank { L.onlineUnknownLanguage }
 
         /**
-         * The languages to search in, best first: the one the viewer last chose subtitles in, then
-         * the UI language, then English.
+         * The languages to search in, best first: the picked chip when one is chosen, the one the
+         * viewer last chose subtitles in, the Subtitle languages from Settings in their order, the
+         * UI language, then English. At most [MAX_LANGUAGES], two letter codes, never twice.
          */
-        fun languagesFor(preferred: String?): List<String> =
-            listOfNotNull(preferred, Translator.messages.tag, "en").mapNotNull(::iso1).distinct()
+        fun languagesFor(
+            preferred: String?,
+            settings: List<String> = emptyList(),
+            picked: String? = null,
+        ): List<String> =
+            (listOf(picked, preferred) + settings + listOf(Translator.messages.tag, "en"))
+                .mapNotNull(::iso1).distinct().take(MAX_LANGUAGES)
+
+        /**
+         * Builds the prefilled editable query for [target]: parsed show/film title with season and
+         * episode (or year), falling back to the cleaned file name without its extension.
+         */
+        fun defaultQuery(target: SubtitleTarget): String {
+            val parsed = MediaName.parse(target.fileName, target.caption)
+            val title = parsed.title.trim()
+            if (title.isNotEmpty()) {
+                return buildString {
+                    append(title)
+                    val s = parsed.season
+                    val e = parsed.episode
+                    if (s != null && e != null) {
+                        append(" S")
+                        append(s.toString().padStart(2, '0'))
+                        append('E')
+                        append(e.toString().padStart(2, '0'))
+                    } else if (parsed.year != null) {
+                        append(' ')
+                        append(parsed.year)
+                    }
+                }
+            }
+            return target.fileName
+                .substringBeforeLast('.')
+                .replace(Regex("[._]+"), " ")
+                .trim()
+        }
+
+        /**
+         * Groups [hits] by normalized language code, placing languages in [order] first and sorting
+         * hash matches ("Fits this file") ahead of other hits within each group.
+         */
+        fun groupByLanguage(
+            hits: List<SubtitleHit>,
+            order: List<String> = emptyList(),
+        ): List<Pair<String, List<SubtitleHit>>> {
+            if (hits.isEmpty()) return emptyList()
+            val byLang = linkedMapOf<String, MutableList<SubtitleHit>>()
+            hits.forEach { hit ->
+                val code = iso1(hit.language) ?: hit.language.trim().lowercase(Locale.ROOT).ifEmpty { "und" }
+                byLang.getOrPut(code) { mutableListOf() }.add(hit)
+            }
+            val rank = order.mapNotNull(::iso1).distinct().withIndex().associate { it.value to it.index }
+            return byLang.entries
+                .sortedWith(compareBy<Map.Entry<String, MutableList<SubtitleHit>>> { rank[it.key] ?: Int.MAX_VALUE }.thenBy { languageName(it.key) })
+                .map { (code, list) ->
+                    code to list.sortedWith(compareByDescending<SubtitleHit> { it.hashMatch }.thenByDescending { it.downloads })
+                }
+        }
+
+        /** Curated ISO-1 language codes for the "More languages" searchable picker. */
+        val COMMON_LANGUAGES: List<String> = listOf(
+            "en", "es", "fr", "de", "it", "pt", "pt-br", "ru", "ar", "hi", "ml", "ta", "te", "kn",
+            "bn", "ur", "ja", "ko", "zh", "tr", "nl", "pl", "sv", "no", "da", "fi", "el", "he",
+            "id", "ms", "vi", "th", "uk", "cs", "ro", "hu", "bg", "hr", "sr", "sk", "fa",
+        )
+
+        private const val MAX_LANGUAGES = 5
 
         /** A track or UI language as OpenSubtitles' two letter code; Portuguese keeps its two kinds. */
-        internal fun iso1(code: String?): String? {
+        fun iso1(code: String?): String? {
             val raw = code?.trim()?.replace('_', '-')?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
             if (raw == "pt-br" || raw == "pob") return "pt-br"
             val base = raw.substringBefore('-')

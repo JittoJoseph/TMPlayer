@@ -1,7 +1,7 @@
 package com.tmplayer.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
+import com.tmplayer.ui.theme.Motion
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -67,84 +67,8 @@ import com.tmplayer.ui.theme.LocalOnFloating
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
 import com.tmplayer.ui.theme.floatingSurface
+import com.tmplayer.ui.theme.focusFillOver
 import com.tmplayer.ui.theme.focusRing
-
-/**
- * The top of the Downloads page and of Settings' Storage, the same on the phone, the television
- * and the desktop: the small storage ring beside what TMPlayer uses and what is free, and the one
- * Free up space button under them (user, 2026-10-22: "keep one Free up space button").
- *
- * The button opens the review ([FreeUpReviewDialog]). It is off, with a line saying so, when there
- * is nothing at all to free, and while a run is going ([busy]); after one, [result] says what it
- * freed. [focus] goes on the button, for a television page that lands the remote there.
- */
-@Composable
-fun StorageOverview(
-    figures: StorageChart.Figures,
-    measured: Boolean,
-    nothingToFree: Boolean,
-    onFreeUp: () -> Unit,
-    modifier: Modifier = Modifier,
-    busy: Boolean = false,
-    result: String? = null,
-    large: Boolean = !isTouch(),
-    focus: FocusRequester? = null,
-) {
-    val s = LocalStrings.current
-    val f = s.formatter
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (large) 16.dp else 14.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            StorageRing(figures, measured, if (large) 76.dp else 64.dp)
-            Spacer(Modifier.width(if (large) 20.dp else 16.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    if (measured) s.downloadsOverviewUsing(size = f.bytes(figures.app)) else s.storageMeasuring,
-                    style = (if (large) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium).merge(Tabular),
-                    fontWeight = FontWeight.SemiBold,
-                    color = Tone.text,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (measured && figures.deviceTotal > 0) {
-                    Text(
-                        s.downloadsStorageFree(free = f.bytes(figures.deviceFree), total = f.bytes(figures.deviceTotal)),
-                        style = (if (large) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodyMedium).merge(Tabular),
-                        color = Tone.muted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-        ReviewButton(
-            label = if (busy) s.downloadsReviewFreeing else s.downloadsFreeUpSpace,
-            icon = TmIcons.Delete,
-            onClick = onFreeUp,
-            kind = ButtonKind.Primary,
-            // Not greyed while the figures are measured or when nothing is listed: the press opens the
-            // review, which says so itself, and a dimmed button read as broken (user, 2026-10-27).
-            enabled = !busy,
-            busy = busy,
-            large = large,
-            modifier = Modifier.fillMaxWidth().then(if (focus != null) Modifier.focusRequester(focus) else Modifier),
-        )
-        val line = when {
-            busy -> null
-            result != null -> result
-            measured && nothingToFree -> s.downloadsOverviewNothing
-            else -> null
-        }
-        if (line != null) {
-            Text(
-                line,
-                style = MaterialTheme.typography.bodyMedium,
-                color = Tone.muted,
-                modifier = Modifier.fillMaxWidth(),
-                textAlign = TextAlign.Center,
-            )
-        }
-    }
-}
 
 /**
  * Free up space's review, in a window of its own over the page: each group of what can go with
@@ -196,8 +120,8 @@ fun freeUpResult(outcome: FreeUpReview.Outcome): String {
     return if (outcome.skipped > 0) freed + ". " + com.tmplayer.i18n.L.downloadsReviewSkipped(count = outcome.skipped) else freed
 }
 
-/** Low storage mode as the review offers it: [on] once it has been turned on from here. */
-class LowStorageOffer(val mode: String, val windowBytes: Long, val on: Boolean, val onTurnOn: () -> Unit)
+/** "Playing videos: Stream" as the review offers it: [on] once it has been switched on from here. */
+class LowStorageOffer(val windowBytes: Long, val on: Boolean, val onTurnOn: () -> Unit)
 
 /**
  * The review's panel without its window, so a test can draw it as it stands. [confirming] is the
@@ -360,7 +284,7 @@ fun FreeUpReviewPanel(
  * a few times. Nothing on a touch screen.
  */
 @Composable
-private fun FocusWhenUp(requester: FocusRequester, key: Any) {
+internal fun FocusWhenUp(requester: FocusRequester, key: Any) {
     if (isTouch()) return
     LaunchedEffect(key) {
         repeat(6) {
@@ -501,7 +425,7 @@ private fun TickLine(
     val lit = tv && focused
     val shape = RoundedCornerShape(Corner.Medium)
     val tick = rememberToggleTick()
-    val fill by animateColorAsState(if (lit) Tone.focusFill else Color.Transparent, tween(140), label = "reviewLine")
+    val fill by animateColorAsState(if (lit) Tone.focusFill else Color.Transparent, Motion.standard(Motion.Fast), label = "reviewLine")
     Row(
         Modifier
             .fillMaxWidth()
@@ -531,7 +455,7 @@ private fun TickLine(
     }
 }
 
-/** Low storage mode at the head of the review, while it is off and the device is short of room. */
+/** Stream at the head of the review, while Playing videos is on Download while playing and the device is short of room. */
 @Composable
 private fun LowStorageLine(offer: LowStorageOffer, pad: Dp, focus: FocusRequester?) {
     val s = LocalStrings.current
@@ -545,17 +469,17 @@ private fun LowStorageLine(offer: LowStorageOffer, pad: Dp, focus: FocusRequeste
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (offer.on) {
-            Text(s.downloadsFreeLowStorageDone(mode = offer.mode), style = MaterialTheme.typography.bodyMedium, color = Tone.text)
+            Text(s.downloadsFreeSaveSpaceDone, style = MaterialTheme.typography.bodyMedium, color = Tone.text)
             return@Column
         }
-        Text(s.downloadsFreeLowStorage(mode = offer.mode), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = Tone.text)
+        Text(s.downloadsFreeSaveSpace, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = Tone.text)
         Text(
             s.downloadsFreeLowStorageDetail(size = s.formatter.bytes(offer.windowBytes)),
             style = MaterialTheme.typography.bodySmall,
             color = Tone.muted,
         )
         ReviewButton(
-            s.confirmTurnOn,
+            s.downloadsFreeSwitch,
             null,
             offer.onTurnOn,
             ButtonKind.Quiet,
@@ -583,17 +507,23 @@ internal fun ReviewButton(
     enabled: Boolean = true,
     busy: Boolean = false,
     large: Boolean = false,
+    /** Shrinks a little under a finger, as a pill does (Storage use's Clear). */
+    press: Boolean = false,
 ) {
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusVisibleAsState()
+    // Off and not working: drawn as a quiet button with muted words, never the accent fill at a lower
+    // alpha, which on a television still read as a button to press (Mi TV, 2026-12-07).
+    val off = !enabled && !busy
+    val rest = if (kind == ButtonKind.Primary && !off) Tone.accent else Tone.surfaceHigh
     val target = when {
         focused && kind == ButtonKind.Danger -> Tone.danger
-        focused && !isTouch() -> Tone.focusFill
-        kind == ButtonKind.Primary -> Tone.accent
-        else -> Tone.surfaceHigh
+        focused && !isTouch() -> focusFillOver(rest)
+        else -> rest
     }
-    val background by animateColorAsState(target, tween(140), label = "reviewButton")
+    val background by animateColorAsState(target, Motion.standard(Motion.Fast), label = "reviewButton")
     val foreground = when {
+        off -> Tone.muted
         focused && kind == ButtonKind.Danger -> Color.White
         focused && !isTouch() -> Tone.onFocusFill
         kind == ButtonKind.Primary -> Tone.onAccent
@@ -602,15 +532,16 @@ internal fun ReviewButton(
     }
     Row(
         modifier
-            .heightIn(min = if (large) 48.dp else 44.dp)
+            .heightIn(min = 48.dp)
+            .then(if (press) Modifier.pressScale(interactions, Micro.PillPressScale) else Modifier)
             .clip(CircleShape)
-            .focusRing(focused && kind != ButtonKind.Danger, CircleShape)
+            .focusRing(focused && kind != ButtonKind.Danger, CircleShape, rest = rest)
             .background(background)
             // A quiet button keeps an edge, so it still reads as a button on a fill of its own
             // colour (Low storage mode's box in the review).
-            .then(if (kind != ButtonKind.Primary && !focused) Modifier.border(1.dp, Tone.outline, CircleShape) else Modifier)
+            .then(if ((kind != ButtonKind.Primary || off) && !focused) Modifier.border(1.dp, Tone.buttonEdge, CircleShape) else Modifier)
             .clickable(interactionSource = interactions, indication = LocalIndication.current, enabled = enabled, role = Role.Button, onClick = onClick)
-            .alpha(if (enabled || busy) 1f else 0.45f)
+            .alpha(if (off) 0.6f else 1f)
             .padding(horizontal = 20.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
@@ -632,4 +563,4 @@ internal fun ReviewButton(
     }
 }
 
-private val Tabular = TextStyle(fontFeatureSettings = "tnum")
+internal val Tabular = TextStyle(fontFeatureSettings = "tnum")

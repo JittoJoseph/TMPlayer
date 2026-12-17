@@ -4,17 +4,10 @@ name: Web player
 # (the iPhone's engine). Nothing deploys by itself: a deploy is a manual run (Actions, Web player,
 # Run workflow) with "deploy" set to preview or production, and it is the user's call. Cloudflare
 # Pages keeps every earlier deployment, so the earlier build stays one Rollback away.
+# The e2e jobs run the normal set: Chromium, the Safari behaviour specs on WebKit (WEBKIT_SPECS in
+# webapp/playwright.config.ts) and the iPhone specs. The nightly set (input nightly, which nightly.yml
+# sets) adds the screen sweep and the whole suite on WebKit: E2E_NIGHTLY=1, see docs/CI.md.
 on:
-  push:
-    branches: [main, webapp-solid]
-    paths:
-      - "webapp/**"
-      - "core/**"
-      - "gradle/**"
-      - "build.gradle.kts"
-      - "settings.gradle.kts"
-      - "gradle.properties"
-      - ".github/workflows/webapp.yml"
   pull_request:
     branches: [main]
     paths:
@@ -28,6 +21,10 @@ on:
         type: choice
         options: [none, preview, production]
         default: none
+      nightly:
+        description: "Also run the nightly set: the screen sweep and every spec on WebKit (about 30 minutes; nightly.yml starts it this way)"
+        type: boolean
+        default: false
 
 concurrency:
   group: webapp-${{ github.ref }}
@@ -42,23 +39,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The app's rules come from :core's JS target (pnpm rules, ./gradlew :core:webRules).
       - name: Set up JDK 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       # pnpm and Node from webapp/package.json (packageManager, engines).
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: webapp/package.json
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: pnpm
@@ -76,6 +73,15 @@ jobs:
       # The poster proxy (webapp/tmdb) over a mocked TMDB, and its port of the apps' match rules.
       - name: Poster worker tests
         run: pnpm -C webapp test:tmdb
+
+      # The screens' own rules (the series page's merge, what the page keeps of an answer).
+      - name: Screen rules tests
+        run: pnpm -C webapp test:screens
+
+      # The player, the stream layer, the UI helpers, sync, Telegram and the TV shell: about 1,000
+      # fast tests that run in seconds. They were never run here until 2026-11-27.
+      - name: Player, stream, UI, sync, Telegram and TV unit tests
+        run: pnpm -C webapp test:player && pnpm -C webapp test:stream && pnpm -C webapp test:ui && pnpm -C webapp test:sync && pnpm -C webapp test:tg && pnpm -C webapp test:tv && pnpm -C webapp test:src
 
       # The Telegram id and hash end up in the page's script, exactly as they are in the APK, so
       # only a push or a manual run gets them; a pull request stops at the type check (a release
@@ -100,7 +106,7 @@ jobs:
           echo "First load, gzip: $(cat webapp/dist/assets/index-*.js webapp/dist/assets/store-*.js webapp/dist/assets/rolldown-runtime-*.js | gzip -9 | wc -c) bytes of JS" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the rules
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webapp-rules
           path: webapp/src/rules/core
@@ -109,7 +115,7 @@ jobs:
 
       - name: Upload the site
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webapp-dist
           path: webapp/dist
@@ -120,21 +126,24 @@ jobs:
   e2e:
     name: End to end (${{ matrix.project }})
     needs: build
+    # A dependency bump (Dependabot) runs the build, the type check and the unit tests above; its browser
+    # run is the nightly set's job, so a pile of version bumps does not queue an hour of browsers each.
+    if: github.event_name != 'pull_request' || github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     # Playwright's own image has both browsers and what they need; its version matches
     # @playwright/test in webapp/package.json.
     container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
       options: --ipc=host
     strategy:
       fail-fast: false
       matrix:
-        project: [chromium, webkit]
+        project: [chromium, webkit, webkit-iphone]
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: webapp/package.json
 
@@ -142,7 +151,7 @@ jobs:
         run: pnpm -C webapp install --frozen-lockfile
 
       - name: Download the rules
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: webapp-rules
           path: webapp/src/rules/core
@@ -155,9 +164,60 @@ jobs:
 
       - name: Upload the traces
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-${{ matrix.project }}
+          path: webapp/test-results
+          retention-days: 7
+
+  # The nightly set, only when asked (nightly.yml passes nightly=true): the screen sweep (tagged @nightly, about
+  # 10 minutes) in Chromium, and every spec on WebKit, which a normal run limits to the Safari behaviour specs.
+  nightly:
+    name: Nightly set (${{ matrix.name }})
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.nightly
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/playwright:v1.65.2-noble
+      options: --ipc=host
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: screen sweep
+            args: --project=chromium e2e/screen-sweep.spec.ts
+          - name: WebKit, every spec
+            args: --project=webkit
+          - name: Heavy specs on Chromium (scale and TV)
+            args: --project=chromium e2e/scale.spec.ts e2e/tv.spec.ts
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: webapp/package.json
+
+      - name: Install
+        run: pnpm -C webapp install --frozen-lockfile
+
+      - name: Download the rules
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: webapp-rules
+          path: webapp/src/rules/core
+
+      - name: Test
+        env:
+          HOME: /root
+          E2E_NIGHTLY: "1"
+        run: pnpm -C webapp exec playwright test ${{ matrix.args }}
+
+      - name: Upload the traces
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-nightly-${{ strategy.job-index }}
           path: webapp/test-results
           retention-days: 7
 
@@ -174,20 +234,21 @@ jobs:
       # webapp/functions (the /tmdb poster proxy) ships with the site: wrangler finds it beside
       # the folder it deploys. Its key is the Pages project's secret TMDB_API_KEY, set once with
       # `wrangler pages secret put TMDB_API_KEY --project-name tmplayer-webapp` (never here).
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # One path per line: on one line they are a single path with a space in it.
           sparse-checkout: |
             webapp/functions
             webapp/tmdb
+            webapp/shared
 
       - name: Download the site
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: webapp-dist
           path: webapp/dist
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -201,7 +262,7 @@ jobs:
         run: |
           set -o pipefail
           ls -la functions/tmdb
-          npx --yes wrangler@4.149.0 pages deploy dist \
+          npx --yes wrangler@4.171.0 pages deploy dist \
             --project-name=tmplayer-webapp \
             --branch=${{ inputs.deploy == 'production' && 'main' || 'solid-preview' }} \
             --commit-hash=${{ github.sha }} \
@@ -212,9 +273,18 @@ jobs:
       - name: The poster proxy and the TV page answer
         run: |
           url=$(grep -oE 'https://[0-9a-f]+\.tmplayer-webapp\.pages\.dev' "$RUNNER_TEMP/deploy.log" | head -1)
-          type=$(curl -sS -o /dev/null -w '%{content_type}' "$url/tmdb/poster?k=film&t=Test&y=2020")
-          echo "$url/tmdb/poster: $type"
-          case "$type" in application/json*) ;; *) echo "::error::/tmdb/ is not the proxy on $url"; exit 1 ;; esac
-          # And a TV's browser gets the TV build's page (it loads assets from /tv/).
-          curl -sS -H 'Accept: text/html' -A 'Mozilla/5.0 (Web0S; Linux/SmartTV) Chrome/68.0.3440.106' "$url/" | grep -q '/tv/assets/' \
-            || { echo "::error::a TV's page load on $url is not the TV build"; exit 1; }
+          # A fresh deployment can take a few seconds to answer with its Functions (the first
+          # check once ran 0.7 s after the deploy and failed on a good build): try 5 times, 5 s apart.
+          for try in 1 2 3 4 5; do
+            type=$(curl -sS -o /dev/null -w '%{content_type}' "$url/tmdb/poster?k=film&t=Test&y=2020" || true)
+            echo "try $try, $url/tmdb/poster: $type"
+            case "$type" in application/json*) proxy=ok ;; *) proxy=no ;; esac
+            # And a TV's browser gets the TV build's page (it loads assets from /tv/).
+            if curl -sS -H 'Accept: text/html' -A 'Mozilla/5.0 (Web0S; Linux/SmartTV) Chrome/68.0.3440.106' "$url/" | grep -q '/tv/assets/'; then tv=ok; else tv=no; fi
+            echo "try $try, TV page: $tv"
+            [ "$proxy" = ok ] && [ "$tv" = ok ] && exit 0
+            sleep 5
+          done
+          [ "$proxy" = ok ] || echo "::error::/tmdb/ is not the proxy on $url"
+          [ "$tv" = ok ] || echo "::error::a TV's page load on $url is not the TV build"
+          exit 1

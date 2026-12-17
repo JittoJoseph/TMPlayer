@@ -21,8 +21,36 @@ object Failures {
 
     fun humanise(message: String?): String {
         val raw = message?.trim().orEmpty()
-        if (raw.isEmpty()) return DEFAULT
+        if (raw.isEmpty() || isPlayerParserText(raw)) return DEFAULT
+        return known(raw) ?: run {
+            Logger.w(TAG, "Unmapped failure: $raw")
+            DEFAULT
+        }
+    }
 
+    /**
+     * Whether [message] is a failure of the line itself (a timeout, a dropped connection, the
+     * network): the ones [humanise] answers with the offline sentence. A flood wait, a revoked
+     * session or a missing chat is not, even when its text mentions a connection.
+     */
+    fun isNetwork(message: String?): Boolean {
+        val raw = message?.trim().orEmpty()
+        return raw.isNotEmpty() && known(raw) == OFFLINE
+    }
+
+    /**
+     * Whether [humanise] would fall back to "Telegram didn't answer" for [message]: blank, or text
+     * no mapping knows (usually TDLib's "Request aborted", a client closed under the request).
+     * Player parser text is not one: it is not a Telegram failure at all.
+     */
+    fun isNoAnswer(message: String?): Boolean {
+        val raw = message?.trim().orEmpty()
+        if (raw.isEmpty()) return true
+        return !isPlayerParserText(raw) && known(raw) == null
+    }
+
+    /** [raw]'s sentence when it is a failure this knows, null for anything else. */
+    private fun known(raw: String): String? {
         floodWaitSeconds(raw)?.let { return floodMessage(it) }
 
         return when {
@@ -33,6 +61,10 @@ object Failures {
 
             raw.contains("CHAT_NOT_FOUND") || raw.contains("PEER_ID_INVALID") ->
                 L.errorsChatGone
+
+            // A viewer's own API ID (HX112) that Telegram does not accept: typed wrong, or revoked.
+            raw.contains("API_ID_INVALID") || raw.contains("API_ID_PUBLISHED_FLOOD") ->
+                L.apiidRefused
 
             raw.contains("CHANNEL_PRIVATE") ->
                 L.errorsChannelPrivate
@@ -48,17 +80,33 @@ object Failures {
             raw.contains("FILE_REFERENCE") || raw.contains("FILE_ID_INVALID") ->
                 L.errorsFileMoved
 
+            // TDLib's readFilePart refusing a file whose copy on the disk is outside TDLib's own
+            // folder (TMP-8H4B, TMP-2SJQ: about twenty a week on one TV, read for a chat's
+            // subtitle file or the resume sync file). Not the network, not Telegram: it said
+            // "Telegram didn't answer" before.
+            isOutsideCache(raw) ->
+                L.errorsFileOutsideCache
+
             raw.contains("Timeout", ignoreCase = true) || // i18n-ok: TDLib text, matched
                 raw.contains("Connection", ignoreCase = true) || // i18n-ok: TDLib text, matched
                 raw.contains("Network", ignoreCase = true) -> // i18n-ok: TDLib text, matched
                 OFFLINE
 
-            else -> {
-                Logger.w(TAG, "Unmapped failure: $raw")
-                DEFAULT
-            }
+            else -> null
         }
     }
+
+    /**
+     * Media3's own words for bytes its parser could not read (a `ParserException`, whose message
+     * ends in `{contentIsMalformed=..., dataType=...}`): the player's error code says it better, and
+     * it is not a Telegram failure to map (TMP-9USY, "String element size" from garbage bytes).
+     */
+    fun isPlayerParserText(message: String?): Boolean =
+        message?.contains("{contentIsMalformed=") == true
+
+    /** TDLib's "File is not inside the cache": the copy on the disk is outside TDLib's folder. */
+    fun isOutsideCache(message: String?): Boolean =
+        message?.contains("not inside the cache", ignoreCase = true) == true // i18n-ok: TDLib text, matched
 
     /**
      * Whether the only useful answer to this error is to ask Telegram for the message again.

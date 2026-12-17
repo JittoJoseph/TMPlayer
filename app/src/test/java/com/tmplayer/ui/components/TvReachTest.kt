@@ -25,6 +25,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
 import com.tmplayer.data.FormFactor
+import com.tmplayer.ui.DrainMainLooperRule
 import com.tmplayer.ui.browse.underTvBar
 import com.tmplayer.ui.connect.ConnectBannerView
 import com.tmplayer.ui.theme.TMPlayerTheme
@@ -32,6 +33,7 @@ import com.tmplayer.ui.theme.Tone
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -49,6 +51,10 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
 class TvReachTest {
+
+    /** A state write left on the looper must not silence Compose for the next test (HX92). */
+    @get:Rule
+    val drain = DrainMainLooperRule()
 
     @After
     fun tearDown() {
@@ -91,7 +97,6 @@ class TvReachTest {
                     if (bannerShown) {
                         ConnectBannerView(
                             text = "Telegram may be blocked on this network.",
-                            proxyOn = false,
                             onRetry = { retried++ },
                             onOpenProxies = { proxies++ },
                             modifier = Modifier.align(Alignment.TopEnd).padding(top = 27.dp, end = 48.dp).widthIn(max = 440.dp),
@@ -140,7 +145,7 @@ class TvReachTest {
         assertEquals(1, retried)
         assertEquals(null, focused)
 
-        // Right walks to Use a proxy; Right again at the banner's edge goes back, never to the page behind.
+        // Right walks to More help (the proxy page, Raju group F); Right again at the banner's edge goes back, never to the page behind.
         key(KeyEvent.KEYCODE_DPAD_RIGHT)
         key(KeyEvent.KEYCODE_DPAD_CENTER)
         assertEquals(1, proxies)

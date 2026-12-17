@@ -40,6 +40,54 @@ object SeekMath {
 
     fun volume(current: Int, delta: Int): Int = (current + delta).coerceIn(0, 100)
 
+    /** What a volume key or wheel notch does: the volume to set, or [boostTo] on or off instead (null: the volume). */
+    data class VolumeMove(val volume: Int, val boostTo: Boolean?)
+
+    /**
+     * Up and the wheel continue past 100 into Volume boost, the one boost of the More menu (mpv's
+     * volume-max goes to 200 with it): from 100 a further step up turns it on, and a step down with
+     * it on turns it off first, as the phone's swipe does. A press that follows another within
+     * [BOOST_QUIET_MS] never crosses (a held key or a fast wheel stops at 100): a lift of the whole
+     * range has to be a decision, not an overshoot. [boostable] is false where the boost cannot act.
+     */
+    fun volumeMove(current: Int, delta: Int, boost: Boolean, quietMs: Long, boostable: Boolean = true): VolumeMove {
+        val at = current.coerceIn(0, 100)
+        if (boostable && at == 100 && delta > 0 && !boost && quietMs >= BOOST_QUIET_MS) return VolumeMove(100, true)
+        if (at == 100 && delta < 0 && boost) return VolumeMove(100, false)
+        return VolumeMove(volume(current, delta), null)
+    }
+
+    /**
+     * The one figure of the heard level, in whole per cent: the HUD, the slider's description and the warning
+     * rule all read it. [volume] is the slider's 0 to 100 (garbage held to that, NaN is 0), lifted to
+     * [BOOSTED_VOLUME_MAX] per cent at the top with [boost] (rounded half up, so slider 67 is the first 101),
+     * and [muted] is silence.
+     */
+    fun heardVolumePercent(volume: Int, boost: Boolean, muted: Boolean): Int {
+        if (muted) return 0
+        return (volume.coerceIn(0, 100) * (if (boost) BOOSTED_VOLUME_MAX else 100) + 50) / 100
+    }
+
+    /** The same for a slider figure that came as a float (a drag's raw value): NaN is 0, infinities are held. */
+    fun heardVolumePercent(volume: Float, boost: Boolean, muted: Boolean): Int =
+        heardVolumePercent(if (volume.isNaN()) 0 else volume.coerceIn(0f, 100f).roundToInt(), boost, muted)
+
+    /** How long the volume must have been left alone before a step up from 100 turns the boost on. */
+    const val BOOST_QUIET_MS = 600L
+
+    /**
+     * Where a key pressed on the focused time bar goes (WP-47): Left and Right step
+     * [PlayerKeys.SEEK_SHORT_MS], Home the start, End the end (kept off the last frame). Null for
+     * any other key, which the bar leaves alone.
+     */
+    fun barKey(key: androidx.compose.ui.input.key.Key, position: Long, duration: Long): Long? = when (key) {
+        androidx.compose.ui.input.key.Key.DirectionLeft -> clampSeek(position, -PlayerKeys.SEEK_SHORT_MS, duration)
+        androidx.compose.ui.input.key.Key.DirectionRight -> clampSeek(position, PlayerKeys.SEEK_SHORT_MS, duration)
+        androidx.compose.ui.input.key.Key.MoveHome -> 0L
+        androidx.compose.ui.input.key.Key.MoveEnd -> clampTarget(duration, duration)
+        else -> null
+    }
+
     /**
      * A wheel turn: volume by default, a seek with Shift held or on a horizontal wheel. [notches]
      * is the scroll delta, positive away from the viewer as Compose reports it (down).
@@ -63,6 +111,17 @@ object SeekMath {
         dx != 0f && shift -> wheel(dx, seek = !wheelSeeks)
         dx != 0f -> wheel(-dx, seek = true)
         else -> null
+    }
+
+    /**
+     * What one wheel event does once [stepper] has counted it (WP-48): the action of
+     * [wheelAction], once for each whole step the event completed (none for the small deltas of a
+     * trackpad swipe until they add up, two at most for one event).
+     */
+    fun wheelActions(stepper: WheelStepper, dx: Float, dy: Float, shift: Boolean, wheelSeeks: Boolean, nowMs: Long): List<PlayerAction> {
+        val (sx, sy) = stepper.feed(dx, dy, nowMs)
+        val action = wheelAction(sx.toFloat(), sy.toFloat(), shift, wheelSeeks) ?: return emptyList()
+        return List(maxOf(abs(sy), if (sy == 0) abs(sx) else 0)) { action }
     }
 
     /** ] and [: a tenth at a time, rounded so 1.1 does not become 1.0999999. */

@@ -24,9 +24,9 @@ class MediaNameTest {
         for (name in listOf("Harbour.Notes.S01E01E02.1080p.mkv", "Harbour.Notes.S01E01-E02.1080p.mkv")) {
             val parsed = parse(name)
             assertEquals(name, "Harbour Notes", parsed.title)
-            assertEquals(name, 1, parsed.season)
-            assertEquals(name, 1, parsed.episode)
-            assertEquals(name, 2, parsed.lastEpisode)
+            assertEquals(name, 1L, parsed.season?.toLong())
+            assertEquals(name, 1L, parsed.episode?.toLong())
+            assertEquals(name, 2L, parsed.lastEpisode?.toLong())
         }
         assertEquals(null, parse("Harbour.Notes.S01E03.1080p.mkv").lastEpisode)
     }
@@ -40,6 +40,44 @@ class MediaNameTest {
         assertEquals(1, parsed.season)
         assertEquals(29, parsed.episode)
         assertEquals(32, parsed.lastEpisode)
+    }
+
+    @Test
+    fun `a bracketed episode range after the season is read as that range`() {
+        // GH #43: Panchayat S05 posted as "S05 [E04-06] COMBiNED".
+        val names = listOf(
+            "Panchayat S05 [E04-06] COMBiNED 1080p WEB-DL.mkv",
+            "Panchayat.S05.[E04-06].COMBiNED.1080p.mkv",
+            "Panchayat (2020) S05 [E04-E06] Combined 1080p.mkv",
+            "Panchayat S05 (E04~06) COMBINED 720p.mkv",
+            "Panchayat S05 [Ep 4-6] COMBiNED 1080p.mkv",
+            "Panchayat S05 E04-06 COMBiNED 1080p.mkv",
+            "Panchayat S05 E04-E06 COMBiNED 1080p.mkv",
+            "Panchayat S05 E04~06 COMBiNED 1080p.mkv",
+            "Panchayat S05 Ep 4-6 COMBiNED 1080p.mkv",
+        )
+        for (name in names) {
+            val parsed = parse(name)
+            assertEquals(name, "Panchayat", parsed.title)
+            assertEquals(name, 5L, parsed.season?.toLong())
+            assertEquals(name, 4L, parsed.episode?.toLong())
+            assertEquals(name, 6L, parsed.lastEpisode?.toLong())
+        }
+        val first = parse("Panchayat S05 [E01-03] COMBiNED 1080p.mkv")
+        assertEquals(1, first.episode)
+        assertEquals(3, first.lastEpisode)
+        val single = parse("Panchayat S05 [E07] 1080p.mkv")
+        assertEquals(7, single.episode)
+        assertNull(single.lastEpisode)
+    }
+
+    @Test
+    fun `a bracketed range with garbage inside never throws and a backwards range has no last`() {
+        assertNull(parse("Panchayat S05 [E06-04] COMBiNED 1080p.mkv").lastEpisode)
+        parse("Panchayat S05 [E-] [[E04-06 ((E1-")
+        parse("S99 [E999999999999-7]")
+        parse("[E04-06]")
+        parse("S05 [" + "E1-".repeat(5000))
     }
 
     @Test
@@ -169,6 +207,20 @@ class MediaNameTest {
     }
 
     /**
+     * Many soft words in a row (HX73: the tail after each is checked in one pass now): the title
+     * ends at the first that only tags follow, and a word of the title between two keeps the first.
+     */
+    @Test
+    fun `a run of soft tags ends the title at its first word`() {
+        assertEquals("Harbour Notes", parse("Harbour Notes Tamil Telugu Hindi Malayalam Kannada Dual Audio Complete Uncut 2022 HDRip.mkv").title)
+        assertEquals("Harbour Notes", parse("Harbour Notes Tamil Telugu Hindi Malayalam Kannada Dual Audio Complete Uncut.mkv").title)
+        assertEquals("Learn Tamil Fast", parse("Learn Tamil Fast 2022 1080p.mkv").title)
+        assertEquals("Tamil Telugu Story", parse("Tamil Telugu Story Hindi Kannada 2022 1080p.mkv").title)
+        assertEquals("Tales of Tamil", parse("Tales of Tamil Telugu 2022 1080p.mkv").title)
+        assertEquals("The Final Cut", parse("The Final Cut Extended 2004 720p.mkv").title)
+    }
+
+    /**
      * A marker at the very front cannot be a boundary because cutting there would leave no title.
      */
     @Test
@@ -205,8 +257,8 @@ class MediaNameTest {
         ).forEach { name ->
             val parsed = parse(name)
             assertEquals(name, "Creative Course", parsed.title)
-            assertEquals(name, 2, parsed.season)
-            assertEquals(name, 4, parsed.episode)
+            assertEquals(name, 2L, parsed.season?.toLong())
+            assertEquals(name, 4L, parsed.episode?.toLong())
         }
     }
 
@@ -334,7 +386,7 @@ class MediaNameTest {
             val parsed = parse(name)
             assertEquals(name, "Kitchen Journal", parsed.title)
             assertNull(name, parsed.season)
-            assertEquals(name, 2, parsed.episode)
+            assertEquals(name, 2L, parsed.episode?.toLong())
             assertTrue(name, parsed.isEpisode)
         }
     }
@@ -428,6 +480,58 @@ class MediaNameTest {
     }
 
     @Test
+    fun `the guests after Ft are read, and garbage gives none`() {
+        assertEquals(listOf("Huma Qureshi", "Krushna Abhishek"), MediaName.guests("Exclusive Episode 9 Ft. Huma Qureshi, Krushna Abhishek...mp4"))
+        assertEquals(listOf("A", "B"), MediaName.guests("Show.S01E02.feat.A.&.B.720p.mkv"))
+        assertEquals(emptyList<String>(), MediaName.guests("Show.S01E02.720p.mkv"))
+        assertEquals(emptyList<String>(), MediaName.guests("Ft. "))
+        assertEquals(emptyList<String>(), MediaName.guests(""))
+        assertTrue(MediaName.guests("Ft. " + "a, ".repeat(5000)).size <= 8)
+        assertEquals(listOf("\u05E9"), MediaName.guests("Ft. \uD83D\uDE00, \u05E9"))
+    }
+
+    @Test
+    fun `a bare E and its number after a title is an episode`() {
+        val a = MediaName.parse("Heartless.City.E09.720p.mkv", maxYear = 2027)
+        assertEquals("Heartless City", a.title)
+        assertEquals(9, a.episode)
+        assertEquals(null, a.season)
+        assertEquals(20, MediaName.parse("Heartless.City.E20.END.720p.mkv", maxYear = 2027).episode)
+        assertEquals(9, MediaName.parse("Heartless City E09", maxYear = 2027).episode)
+        assertEquals(null, MediaName.parse("Room E4 Lighting Guide.mp4", maxYear = 2027).episode)
+        assertEquals(null, MediaName.parse("E09.mkv", maxYear = 2027).episode)
+        assertEquals(null, MediaName.parse("Show E0.720p.mkv", maxYear = 2027).episode)
+        assertEquals(null, MediaName.parse("Show E1234.720p.mkv", maxYear = 2027).episode)
+    }
+
+    @Test
+    fun `a caption of the same title lends its year`() {
+        assertEquals(2023, parse("Jawan.mkv", "Jawan (2023) Hindi").year)
+        assertEquals(null, parse("Jawan.mkv", "Pathaan (2023) Hindi").year)
+        assertEquals(2019, parse("Jawan (2019).mkv", "Jawan (2023) Hindi").year)
+    }
+
+    @Test
+    fun `a caption of the same show and episode lends its season`() {
+        val parsed = parse("Indias Got Latent Episode 9.mp4", "Indias.Got.Latent.S02E09.1080p")
+        assertEquals(2, parsed.season)
+        assertEquals(9, parsed.episode)
+        assertEquals("a spelling with an apostrophe", 2, parse("Indias Got Latent Episode 9.mp4", "India's Got Latent S02E09").season)
+        assertEquals("another show", null, parse("Indias Got Latent Episode 9.mp4", "Other.Show.S02E09").season)
+        assertEquals("another episode", null, parse("Indias Got Latent Episode 9.mp4", "Indias.Got.Latent.S02E10").season)
+    }
+
+    @Test
+    fun `a caption read as garbage lends nothing and does not crash`() {
+        val dots = ".".repeat(5000)
+        for (caption in listOf(dots, "\uD83D\uDE00\uD83D\uDE00", "\u05E9\u05DC\u05D5\u05DD S02E09", "Indias.Got.Latent.S99E9999", "S99E9999")) {
+            val parsed = parse("Indias Got Latent Episode 9.mp4", caption)
+            assertEquals(9, parsed.episode)
+            assertEquals(null, parsed.season)
+        }
+    }
+
+    @Test
     fun `a caption with no episode changes nothing`() {
         val plain = parse("City.Archive.1999.1080p.mkv")
         assertEquals(plain, parse("City.Archive.1999.1080p.mkv", "Watch in HD, link in bio"))
@@ -453,8 +557,317 @@ class MediaNameTest {
         ).forEach { name ->
             val parsed = parse(name, "something else entirely S09E09")
             assertEquals(name, "Studio Sessions", parsed.title)
-            assertEquals(name, 1, parsed.season)
-            assertEquals(name, 2, parsed.episode)
+            assertEquals(name, 1L, parsed.season?.toLong())
+            assertEquals(name, 2L, parsed.episode?.toLong())
         }
+    }
+
+    @Test
+    fun `digits of other scripts never throw, whatever the name`() {
+        // Seen in the field (Sentry, 2026-11-12): \d matches a mathematical bold 02, which Int parsing refuses.
+        val names = listOf(
+            "Show - \uD835\uDFCE\uD835\uDFD0.mkv",
+            "Show \uD835\uDFD0\uD835\uDFCE\uD835\uDFCF\uD835\uDFD7 HDRip.mkv",
+            "Show [\uD835\uDFD0\uD835\uDFCE\uD835\uDFCF\uD835\uDFD7].mkv",
+            "Show 2024 \uD835\uDFCF\uD835\uDFCE 14.mkv",
+            "Show \uFF10\uFF12 - \uFF12\uFF10\uFF11\uFF19.mkv",
+            "\u0660\u0662 \u06F0\u06F2 \u0966\u0968.mp4",
+        )
+        for (name in names) {
+            MediaName.parse(name, maxYear = 2027)
+            MediaName.looseEpisode(name, maxYear = 2027)
+        }
+    }
+
+    @Test
+    fun `a file of several episodes reads its last whatever the separator`() {
+        data class Case(val name: String, val season: Int?, val first: Int?, val last: Int?)
+        val cases = listOf(
+            Case("Harbour.Notes.S01E01-E13.1080p.mkv", 1, 1, 13),
+            Case("Harbour.Notes.S01E01~E04.1080p.mkv", 1, 1, 4),
+            Case("Harbour.Notes.S01E01~04.1080p.mkv", 1, 1, 4),
+            Case("Harbour.Notes.S01E01 to E04.1080p.mkv", 1, 1, 4),
+            // "S01E01.to.04" with dots reads ".to" as a web address and drops it: only the spaced form is a range.
+            Case("Harbour Notes S01E01 to 04 1080p.mkv", 1, 1, 4),
+            Case("Harbour.Notes.S01E01 + E02.1080p.mkv", 1, 1, 2),
+            Case("Harbour.Notes.S01E01 & E02.1080p.mkv", 1, 1, 2),
+            Case("Harbour.Notes.S01E01, E02, E03.1080p.mkv", 1, 1, 3),
+            Case("Harbour.Notes.S01E01,02,03.1080p.mkv", 1, 1, 3),
+            Case("Harbour.Notes.S01E01\u2013E06.1080p.mkv", 1, 1, 6),
+            Case("Harbour.Notes.S01E01\u201306.1080p.mkv", 1, 1, 6),
+            Case("Harbour.Notes.S01E01-S01E04.1080p.mkv", 1, 1, 4),
+            Case("Harbour Notes S01E01 - E02 1080p.mkv", 1, 1, 2),
+            Case("Harbour Notes Ep 1~4 1080p.mkv", null, 1, 4),
+            Case("Harbour Notes Ep 1 to 4 1080p.mkv", null, 1, 4),
+            Case("Harbour Notes Ep 1,2,3 1080p.mkv", null, 1, 3),
+            Case("Harbour Notes Ep 1, 2, 3 1080p.mkv", null, 1, null),
+            // One episode: a resolution, a count or an out of order list is no range.
+            Case("Harbour.Notes.S01E05-720p.mkv", 1, 5, null),
+            Case("Harbour Notes S01E05 - 1080p.mkv", 1, 5, null),
+            Case("Harbour Notes S01E05, 5 Stars.mkv", 1, 5, null),
+            Case("Harbour.Notes.S01E05,03.mkv", 1, 5, null),
+            Case("Harbour.Notes.S01E05-E03.mkv", 1, 5, null),
+            Case("Harbour.Notes.S01E05 to E05.mkv", 1, 5, null),
+            Case("Harbour.Notes.S01E05.mkv", 1, 5, null),
+        )
+        for (case in cases) {
+            val parsed = parse(case.name)
+            assertEquals(case.name, case.season, parsed.season)
+            assertEquals(case.name, case.first, parsed.episode)
+            assertEquals(case.name, case.last, parsed.lastEpisode)
+        }
+    }
+
+    @Test
+    fun `several seasons in one name are no season at all`() {
+        for ((name, end) in listOf(
+            "Harbour.Notes.S01-S03.1080p.mkv" to 3,
+            "Harbour Notes S01 to S03 1080p.mkv" to 3,
+            "Harbour Notes S01~S04 Complete.mkv" to 4,
+            "Harbour Notes Seasons 1-3 1080p.mkv" to 3,
+            "Harbour Notes Season 1 to 2 1080p.mkv" to 2,
+        )) {
+            val parsed = parse(name)
+            assertEquals(name, null, parsed.season)
+            assertEquals(name, null, parsed.episode)
+            assertEquals(name, end, parsed.seasonEnd)
+            assertEquals(name, "Harbour Notes", parsed.title)
+            assertTrue(name, parsed.isSeries)
+        }
+        // One season, an episode of a season, or a bad span stays what it was.
+        assertEquals(null, parse("Harbour.Notes.S01.1080p.mkv").seasonEnd)
+        assertEquals(1, parse("Harbour.Notes.S01.1080p.mkv").season)
+        assertEquals(null, parse("Harbour.Notes.S01E01-S01E04.mkv").seasonEnd)
+        assertEquals(null, parse("Harbour.Notes.S05-S02.mkv").seasonEnd)
+        assertEquals(null, parse("Harbour.Notes.S01-S250.mkv").seasonEnd)
+    }
+
+    @Test
+    fun `a name of endless range separators is read at once`() {
+        val started = System.nanoTime()
+        for (name in listOf("1-1-1-".repeat(20_000), "E01,".repeat(20_000), "S01E01 to E02 ".repeat(5_000), "E1~2~3~".repeat(20_000))) {
+            parse(name)
+        }
+        assertTrue("took ${(System.nanoTime() - started) / 1_000_000} ms", System.nanoTime() - started < 3_000_000_000L)
+    }
+
+    @Test
+    fun `an episode code in front of the title still names the show`() {
+        // The code can lead in any order, with or without a season, and the title is what follows.
+        val cases = listOf(
+            "Ep-06 S2 Harbour Notes [Multi] [HDRip 1080p].mkv" to Triple("Harbour Notes", 2, 6),
+            "Ep 6 - Harbour Notes 720p.mkv" to Triple("Harbour Notes", null, 6),
+            "S2 Ep-06 Harbour Notes [HDRip].mkv" to Triple("Harbour Notes", 2, 6),
+            "Episode 6 Harbour Notes.mkv" to Triple("Harbour Notes", null, 6),
+            "S02E06 Harbour Notes 1080p.mkv" to Triple("Harbour Notes", 2, 6),
+            "EP06.Harbour.Notes.S02.WEB-DL.mkv" to Triple("Harbour Notes", 2, 6),
+            "Ep.06 - S02 - Harbour Notes - 720p.mkv" to Triple("Harbour Notes", 2, 6),
+        )
+        for ((name, want) in cases) {
+            val parsed = parse(name)
+            assertEquals(name, want.first, parsed.title)
+            assertEquals(name, want.second, parsed.season)
+            assertEquals(name, want.third, parsed.episode)
+        }
+    }
+
+    @Test
+    fun `a name that is only an episode code is still that episode`() {
+        assertEquals(1, parse("Episode 1.mkv").episode)
+        assertEquals(6, parse("Ep-06 S2 1080p.mkv").episode)
+        assertEquals(1, parse("S01E01 1080p.mkv").episode)
+    }
+
+    @Test
+    fun `a bare E-code with a title survives garbage, and a caption never lends anything to garbage`() {
+        for (name in listOf("E0", "E999999", "Show E0 720p", "Show E999999 720p", "Show E09 END junk", "E09", "Show E09 END 720p", "\u0000 E09", "Show E" + "9".repeat(5000))) {
+            MediaName.parse("$name.mkv")
+        }
+        assertNull(MediaName.parse("Show E0 720p.mkv").episode)
+        assertNull(MediaName.parse("Show E999999 720p.mkv").episode)
+        assertNull(MediaName.parse("Show E09 END junk.mkv").episode)
+        for (caption in listOf("", "   ", "\n\n", "\u0000", "S99E999", "E0", "x".repeat(5000), "S02E09 ".repeat(500), "\uD800")) {
+            val parsed = MediaName.parse("Indias Got Latent Episode 9.mp4", caption)
+            assertTrue(parsed.title.length <= MediaName.MAX_NAME_CHARS)
+            MediaName.parse("", caption)
+            MediaName.parse("Jawan.mkv", caption)
+        }
+        assertEquals(2, MediaName.parse("Indias Got Latent Episode 9.mp4", "Indias.Got.Latent.S02E09").season)
+    }
+
+    @Test
+    fun `dotted acronyms keep their dots and year while bare short or camera initials stay out of queries`() {
+        val armBare = parse("A.R.M.2024")
+        assertEquals("A.R.M", armBare.title)
+        assertEquals(2024, armBare.year)
+        assertEquals("A.R.M", com.tmplayer.online.MetaQuery.of("A.R.M.2024")?.title)
+
+        val armMkv = parse("A.R.M.2024.Malayalam.1080p.WEB-DL.mkv")
+        assertEquals("A.R.M", armMkv.title)
+        assertEquals(2024, armMkv.year)
+
+        val swat = parse("S.W.A.T.S01E01.1080p.WEB-DL.mkv")
+        assertEquals("S.W.A.T", swat.title)
+        assertEquals(1, swat.season)
+        assertEquals(1, swat.episode)
+        assertEquals("S.W.A.T", com.tmplayer.online.MetaQuery.of("S.W.A.T.S01E01.1080p.WEB-DL.mkv")?.title)
+
+        val mash = parse("M.A.S.H.1970.1080p.BluRay.mkv")
+        assertEquals("M.A.S.H", mash.title)
+        assertEquals(1970, mash.year)
+
+        assertNull(com.tmplayer.online.MetaQuery.of("A.B.mp4"))
+        assertNull(com.tmplayer.online.MetaQuery.of("I.M.G.mp4"))
+
+        // Dot-separated ordinary words ("Episode.I.A.Phantom") must not join "I" and "A" into an acronym.
+        val nonAcronym = parse("Space.Saga.Part.I.A.New.Dawn.1999.1080p.mkv")
+        assertEquals("Space Saga Part I A New Dawn", nonAcronym.title)
+        assertEquals(1999, nonAcronym.year)
+    }
+
+    @Test
+    fun `four digit episodes after Episode or Ep and daily show dates read without misparsing years`() {
+        val ep1045 = parse("One.Piece.Episode.1045.1080p.WEB-DL.mkv")
+        assertEquals("One Piece", ep1045.title)
+        assertEquals(1045, ep1045.episode)
+        assertNull(ep1045.year)
+
+        val ep1122 = parse("One Piece Ep. 1122 720p.mkv")
+        assertEquals("One Piece", ep1122.title)
+        assertEquals(1122, ep1122.episode)
+        assertNull(ep1122.year)
+
+        // "Episode 2026" is episode 2026 after the explicit word, never year 2026.
+        val ep2026 = parse("Daily Chronicle Episode 2026 720p.mkv")
+        assertEquals("Daily Chronicle", ep2026.title)
+        assertEquals(2026, ep2026.episode)
+        assertNull(ep2026.year)
+
+        // Without "Episode" or "Ep", 1050 stays part of the title and 2024 stays a release year.
+        val lecture = parse("Lecture 1050.mp4")
+        assertEquals("Lecture 1050", lecture.title)
+        assertNull(lecture.episode)
+        assertNull(lecture.year)
+
+        val datedFilm = parse("Harbour Archive 2024 1080p.mkv")
+        assertEquals("Harbour Archive", datedFilm.title)
+        assertNull(datedFilm.episode)
+        assertEquals(2024, datedFilm.year)
+
+        val epNo = parse("Harbour Notes Episode No. 9 720p.mkv")
+        assertEquals("Harbour Notes", epNo.title)
+        assertEquals(9, epNo.episode)
+
+        val dayAfterSeason = parse("Reality House S08 Day 50 720p.mkv")
+        assertEquals("Reality House", dayAfterSeason.title)
+        assertEquals(8, dayAfterSeason.season)
+        assertEquals(50, dayAfterSeason.episode)
+
+        val dmy = parse("Evening Report 12th June 2024 720p.mkv")
+        assertEquals("Evening Report", dmy.title)
+        assertEquals("2024-06-12", dmy.airDate)
+        assertEquals(2024, dmy.year)
+        assertNull(dmy.episode)
+
+        val mdy = parse("Evening Report June 12, 2024 720p.mkv")
+        assertEquals("Evening Report", mdy.title)
+        assertEquals("2024-06-12", mdy.airDate)
+
+        val shortDot = parse("Evening.Report.14.10.24.720p.mkv")
+        assertEquals("Evening Report", shortDot.title)
+        assertEquals("2024-10-14", shortDot.airDate)
+        assertEquals(2024, shortDot.year)
+
+        // Regression: EPISODE_RANGE must not swallow resolution tags ("1080p") or release years ("2024"),
+        // while still parsing genuine 4-digit episode ranges and preserving a year between season and episode.
+        val epWithRes = parse("Show Ep 01 - 1080p.mkv")
+        assertEquals("Show", epWithRes.title)
+        assertEquals(1, epWithRes.episode)
+        assertNull(epWithRes.lastEpisode)
+
+        val epWithYear = parse("Show Ep 01 - 2024.mkv")
+        assertEquals("Show", epWithYear.title)
+        assertEquals(1, epWithYear.episode)
+        assertNull(epWithYear.lastEpisode)
+        assertEquals(2024, epWithYear.year)
+
+        val fourDigitRange = parse("One Piece Ep 1045-1046.mkv")
+        assertEquals("One Piece", fourDigitRange.title)
+        assertEquals(1045, fourDigitRange.episode)
+        assertEquals(1046, fourDigitRange.lastEpisode)
+        assertNull(fourDigitRange.year)
+
+        val yearBetween = parse("Show S02 (2023) Episode 1045.mkv")
+        assertEquals("Show", yearBetween.title)
+        assertEquals(2, yearBetween.season)
+        assertEquals(1045, yearBetween.episode)
+        assertEquals(2023, yearBetween.year)
+
+        val yearBetween2024Ep = parse("Show S02 (2023) Episode 2024.mkv")
+        assertEquals("Show", yearBetween2024Ep.title)
+        assertEquals(2, yearBetween2024Ep.season)
+        assertEquals(2024, yearBetween2024Ep.episode)
+        assertEquals(2023, yearBetween2024Ep.year)
+    }
+
+    @Test
+    fun `T1_8 bracketed EP numbers and compact 4-digit ranges`() {
+        val pitt = parse("The Pitt (2025) S01 EP(09) 1080p.mkv")
+        assertEquals("The Pitt", pitt.title)
+        assertEquals(2025, pitt.year)
+        assertEquals(1, pitt.season)
+        assertEquals(9, pitt.episode)
+        assertNull(pitt.lastEpisode)
+
+        val range = parse("Show S01 EP(0106) 720p.mkv")
+        assertEquals("Show", range.title)
+        assertEquals(1, range.season)
+        assertEquals(1, range.episode)
+        assertEquals(6, range.lastEpisode)
+
+        val yearLike = parse("Show EP(2024) 720p.mkv")
+        assertEquals("Show", yearLike.title)
+        assertEquals(2024, yearLike.episode)
+        assertNull(yearLike.lastEpisode)
+
+        // Unbalanced brackets never throw and do not misparse.
+        assertNull(parse("Show EP(09").episode)
+        assertNull(parse("Show EP(0106").episode)
+        assertNull(parse("Show EP[09)").episode)
+    }
+
+    @Test
+    fun `T1_9a duplicate trailing year is dropped without harming year titles`() {
+        val dup = parse("[MM] Iraivan 2023 2023 1080p.mkv")
+        assertEquals("Iraivan", dup.title)
+        assertEquals(2023, dup.year)
+
+        val diffYear = parse("2012 (2009) 1080p.mkv")
+        assertEquals("2012", diffYear.title)
+        assertEquals(2009, diffYear.year)
+    }
+
+    @Test
+    fun `T1_11 standalone aka and a_k_a split keeps head and leaves bare Aka alone`() {
+        val godzilla = parse("Godzilla_Minus_One_A_K_A_Gojira_1_0_2023.mkv")
+        assertEquals("Godzilla Minus One", godzilla.title)
+        assertEquals(2023, godzilla.year)
+
+        val dotted = parse("Godzilla.Minus.One.A.K.A.Gojira.2023.1080p.mkv")
+        assertEquals("Godzilla Minus One", dotted.title)
+        assertEquals(2023, dotted.year)
+
+        val plainAka = parse("Aka (2023).mkv")
+        assertEquals("Aka", plainAka.title)
+        assertEquals(2023, plainAka.year)
+
+        assertEquals("Aka", parse("Aka.mkv").title)
+    }
+
+    @Test
+    fun `T1_28 unmatched tileTitle strips trailing year into facts while keeping numeric titles`() {
+        assertEquals("Unidentified", MediaName.tileTitle("Unidentified (2006).mkv"))
+        assertEquals("Blade Runner 2049", MediaName.tileTitle("Blade Runner 2049.mkv"))
+        assertEquals("1917", MediaName.tileTitle("1917 (2019).mkv"))
     }
 }

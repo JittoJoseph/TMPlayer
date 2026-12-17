@@ -69,6 +69,11 @@ object LocalDownloads {
             presentVideo(runCatching { settings.downloadRecord(chatId, messageId) }.getOrNull())
         }
 
+    /** The records of every download whose file is really there, as Offline Home's "On this phone" row draws them. */
+    suspend fun presentRecords(settings: SettingsStore): List<ResumeRecord> = withContext(Dispatchers.IO) {
+        runCatching { settings.downloadsNow() }.getOrDefault(emptyList()).filter { presentVideo(it) != null }
+    }
+
     /** [MediaItem.id] of every present download, for the grid to tell Downloaded from Cached. */
     suspend fun presentIds(settings: SettingsStore): Set<String> = withContext(Dispatchers.IO) {
         runCatching { settings.downloadsNow() }.getOrDefault(emptyList())
@@ -105,6 +110,7 @@ object LocalDownloads {
      * @return whether the record went.
      */
     suspend fun delete(settings: SettingsStore, record: ResumeRecord): Boolean = withContext(Dispatchers.IO) {
+        val owner = kotlinx.coroutines.currentCoroutineContext()[AccountOwner]?.stamp ?: Accounts.stamp
         val path = record.localPath ?: return@withContext false
         val video = LocalVideo.of(null, path)
         when (video) {
@@ -117,7 +123,7 @@ object LocalDownloads {
             is LocalVideo.InTree -> if (video.exists() && !video.delete()) return@withContext false
             null -> Unit
         }
-        runCatching { settings.forgetDownload(record.chatId, record.messageId) }.isSuccess
+        runCatching { settings.forgetDownload(record.chatId, record.messageId, owner = owner) }.isSuccess
     }
 
     /**
@@ -130,11 +136,15 @@ object LocalDownloads {
     suspend fun deleteAnyKind(settings: SettingsStore, record: ResumeRecord): Boolean {
         if (record.localPath != null) return delete(settings, record)
         return withContext(Dispatchers.IO) {
+            val owner = kotlinx.coroutines.currentCoroutineContext()[AccountOwner]?.stamp ?: Accounts.stamp
             val fileId = runCatching { Td.currentFileId(record.chatId, record.messageId, record.fileId) }
                 .getOrDefault(record.fileId)
-            runCatching { Td.deleteFile(fileId) }
+            // After the lookup, which suspends (HX88): never another profile's file of that id. A
+            // job of a profile no longer open stops here with its record kept.
+            if (runCatching { OwnedSessions.ensure() }.isFailure) return@withContext false
+            val _ = runCatching { Td.deleteFile(fileId) }
             if (runCatching { Td.localDownloadedBytes(fileId) }.getOrDefault(0L) > 0) return@withContext false
-            runCatching { settings.forgetDownload(record.chatId, record.messageId) }.isSuccess
+            runCatching { settings.forgetDownload(record.chatId, record.messageId, owner = owner) }.isSuccess
         }
     }
 

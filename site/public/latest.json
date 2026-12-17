@@ -1,39 +1,39 @@
 {
   "schema": 1,
-  "version": "1.28.3",
-  "versionCode": 1280399,
-  "published": "2026-10-30T17:27:37Z",
-  "releaseUrl": "https://github.com/dracu-lah/TMPlayer/releases/tag/v1.28.3",
-  "notes": "Hotfix: Google Play Protect no longer warns that the Android app may be harmful. Updates on Android ask before installing again, as they did before 1.28.2.",
+  "version": "1.29.5",
+  "versionCode": 1290599,
+  "published": "2026-12-17T10:04:34Z",
+  "releaseUrl": "https://github.com/dracu-lah/TMPlayer/releases/tag/v1.29.5",
+  "notes": "The Google Play version follows Play's rules for online search and subtitles. Desktop tests run on Windows again.",
   "changes": [
-    "Hotfix: Google Play Protect no longer warns that the Android app may be harmful",
-    "Updates on Android ask before installing again, as they did before 1.28.2"
+    "The Google Play version follows Play's rules for online search and subtitles",
+    "Desktop tests run on Windows again"
   ],
   "assets": {
     "android-universal": {
-      "url": "https://github.com/dracu-lah/TMPlayer/releases/download/v1.28.3/TMPlayer-1.28.3-universal.apk",
-      "sha256": "2c69a989e3287f32e9fbfc695e95d0c1cc226fbaac0f00110a4379620324813a",
-      "size": 34081817
+      "url": "https://tmplayer-download-mirror.dracu.workers.dev/download/v1.29.5/TMPlayer-1.29.5-universal.apk",
+      "sha256": "2633444fab0195eb64414c4ed9af3e01307c442abda1706c3c3f21ab00158cf3",
+      "size": 38746448
     },
     "windows-x64-msi-v2": {
-      "url": "https://github.com/dracu-lah/TMPlayer/releases/download/v1.28.3/TMPlayer-1.28.3-windows-x64.msi",
-      "sha256": "5c1257d400ec0d5f3da53790745f553184030f8e36cec7f5083d28b4880c952f",
-      "size": 110642320
+      "url": "https://tmplayer-download-mirror.dracu.workers.dev/download/v1.29.5/TMPlayer-1.29.5-windows-x64.msi",
+      "sha256": "6ab74152dde67b443dbae6c00c3f8d95b4b047ace7b47bd1aac7447516c11244",
+      "size": 120612762
     },
     "macos-arm64-dmg": {
-      "url": "https://github.com/dracu-lah/TMPlayer/releases/download/v1.28.3/TMPlayer-1.28.3-macos-arm64.dmg",
-      "sha256": "aa3c6e7367193060764b02eae36de0f5deef61a5ed6b3ce700372b7d8c857666",
-      "size": 118279959
+      "url": "https://tmplayer-download-mirror.dracu.workers.dev/download/v1.29.5/TMPlayer-1.29.5-macos-arm64.dmg",
+      "sha256": "c8c127434f297a6fb56b3f25fd3ec7bdecd6c12c8ba5d77235cba954bc95825f",
+      "size": 132615680
     },
     "linux-x64-appimage": {
-      "url": "https://github.com/dracu-lah/TMPlayer/releases/download/v1.28.3/TMPlayer-1.28.3-x86_64.AppImage",
-      "sha256": "ed6d60d8b5f979ad6fac033ba74f52e3bd0e2cb44093f919a8aadd2bfe7349a6",
-      "size": 103975416
+      "url": "https://tmplayer-download-mirror.dracu.workers.dev/download/v1.29.5/TMPlayer-1.29.5-x86_64.AppImage",
+      "sha256": "d625aa22af6ca516989b121f62aefa93cbd0d38346481324c28234abb700c84e",
+      "size": 115001848
     },
     "linux-x64-tarball": {
-      "url": "https://github.com/dracu-lah/TMPlayer/releases/download/v1.28.3/TMPlayer-1.28.3-linux-x64.tar.xz",
-      "sha256": "d74291bab03039aa9615cdd8279af5c85bd131a9e18e75ffe450965f1efc5cf0",
-      "size": 74412972
+      "url": "https://tmplayer-download-mirror.dracu.workers.dev/download/v1.29.5/TMPlayer-1.29.5-linux-x64.tar.xz",
+      "sha256": "70a9c72b1283a68af2d370e7c31a76a959c580ef05f7cf3f9717ccfb61bc5778",
+      "size": 85172260
     }
   }
 }

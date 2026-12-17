@@ -31,8 +31,9 @@ import java.util.concurrent.TimeUnit
  * crash in native code are offered the same way, from Android's own list of how the app's
  * processes ended (see [CrashExits]), since no code of the app's runs as they happen.
  *
- * A report contains the stack trace, the app version, the Android version and the device model,
- * and nothing else: no breadcrumbs, sessions, screen names, filenames or chat names. Every
+ * A report contains the stack trace, the app version, the Android version, the device model and
+ * its chipset, and for a crash during a video the engine, decoder, codec, size class and any
+ * stutter verdict ([CrashContext]), and nothing else: no breadcrumbs, sessions, screen names, filenames or chat names. Every
  * automatic breadcrumb source is off, because a breadcrumb is exactly where the name of the video
  * somebody was watching would otherwise turn up.
  *
@@ -142,12 +143,36 @@ object CrashReports {
     private fun gate(event: SentryEvent, hint: Hint?): SentryEvent? {
         // The "could not keep up" report (HX2b): only with the switch on, scrubbed the same way,
         // and under its own daily limit rather than the crash budget.
-        if (StutterReport.isStutter(event)) return if (enabledNow) StutterReport.scrub(event) else null
+        // The chipset goes on it too (S3), so the weekly list can group stutters by chipset.
+        if (StutterReport.isStutter(event)) {
+            return if (enabledNow) StutterReport.withChipset(StutterReport.scrub(event), chipset) else null
+        }
         return gateCrash(event, hint)
     }
 
     private fun gateCrash(event: SentryEvent, hint: Hint?): SentryEvent? =
-        pass(event, hint)?.takeIf { kept -> limits?.admit(kept) != false }
+        if (isNotOurs(event)) null else pass(event, hint)?.takeIf { kept -> limits?.admit(kept) != false }
+
+    /** The heap's ceiling and use as classes (see [CrashContext.heapTags]), made when the report is. */
+    private fun heapNow(): Map<String, String> = runCatching {
+        val runtime = Runtime.getRuntime()
+        CrashContext.heapTags(runtime.maxMemory(), runtime.totalMemory() - runtime.freeMemory())
+    }.getOrDefault(emptyMap())
+
+    /**
+     * Failures that are the system's or one machine's, not ours: the system server died under a
+     * background thread (`DeadSystemException`, Sentry 161276404), or one desktop's JDK has a corrupt
+     * `sun.awt` class (`ClassFormatError`, 161227673). Matched by the exact class on the chain.
+     */
+    internal fun isNotOurs(event: SentryEvent): Boolean = runCatching {
+        event.exceptions.orEmpty().any { e ->
+            val module = e.module.orEmpty()
+            val type = e.type.orEmpty()
+            val name = if (module.isEmpty()) type else "$module.$type"
+            name == "android.os.DeadSystemException" ||
+                (name == "java.lang.ClassFormatError" && e.value.orEmpty().contains("sun/awt/"))
+        }
+    }.getOrDefault(false)
 
     private fun pass(event: SentryEvent, hint: Hint?): SentryEvent? {
         val record = sendingRecord
@@ -155,6 +180,7 @@ object CrashReports {
         // out passes as the viewer's answer.
         if (record != null && event.eventId == record.second) {
             return CrashReportScrubber.scrub(event.apply { threads = null }).also { record.first.stampBuild(it) }
+                .let { CrashContext.tag(it, CrashContext.tagsOf(chipset, playback = null, memory = heapNow())) }
         }
         val exitTime = CrashExits.exitTime(hint)
         if (exitTime != null) {
@@ -163,11 +189,35 @@ object CrashReports {
             if (!CrashExits.allows(exitTime, declined, accepted, enabledNow)) return null
             // The threads stay: an ANR's report is the main thread's stack among the others, and
             // a tombstone's is every thread's, with names and frames only (see the scrubber).
-            return CrashReportScrubber.scrub(event).also { if (exitTime == accepted) exitSent?.countDown() }
+            return CrashReportScrubber.scrub(event)
+                .let { CrashContext.tag(it, CrashContext.tagsOf(chipset, playback = null, memory = heapNow())) }
+                .also { if (exitTime == accepted) exitSent?.countDown() }
         }
         if (!enabledNow) return null
-        return CrashReportScrubber.scrub(event)
+        // A crash or a handled error of this run: what was playing, if anything (S2).
+        return CrashContext.tag(CrashReportScrubber.scrub(event), CrashContext.tagsOf(chipset, CrashContext.playbackNow(), heapNow()))
     }
+
+    /**
+     * The device's chipset for a report (S2): the maker and model Android 12 and newer name
+     * (`Qualcomm SM8550`), else the board's hardware name (`mt8695`, `amlogic`). The same on every
+     * device of that model, so it tells nothing about the viewer.
+     */
+    private val chipset: String by lazy {
+        runCatching {
+            val soc = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                listOf(android.os.Build.SOC_MANUFACTURER, android.os.Build.SOC_MODEL)
+                    .filter { !it.isNullOrBlank() && it != android.os.Build.UNKNOWN }
+                    .joinToString(" ")
+            } else {
+                ""
+            }
+            soc.ifBlank { android.os.Build.HARDWARE.orEmpty() }
+        }.getOrDefault("")
+    }
+
+    /** The in-app engine on Android, as a report names it: Media3's ExoPlayer. */
+    private const val ENGINE = "media3"
 
     /**
      * Writes a crash down on the device while the switch is off, before the process dies.
@@ -187,7 +237,11 @@ object CrashReports {
         this.file = file
         answers = ExitAnswers(File(context.filesDir, "crash/exits.properties"))
         limits = CrashLimits(File(context.filesDir, "crash/limits.json"))
-        stutterReporter = StutterReporter({ enabledNow && started }, StutterLimits(File(context.filesDir, "crash/stutter.json")))
+        stutterReporter = StutterReporter(
+            { enabledNow && started },
+            StutterLimits(File(context.filesDir, "crash/stutter.json")),
+            plays = PlayCounts(File(context.filesDir, "crash/plays.json")),
+        )
         if (file.isFile) {
             val waiting = CrashRecord.read(file)
             _holdShell.value = waiting?.startupLoop == true &&
@@ -200,8 +254,13 @@ object CrashReports {
         }.getOrDefault(emptyList())
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            // TDLib's wrapper failing on an update missing a field (issue 29) is dropped: no crash record, no death.
+            if (com.tmplayer.platform.TdUpdateFailure.contain(error, onMainThread = thread === android.os.Looper.getMainLooper().thread)) {
+                val _ = runCatching { Log.w("tm-crash", "TDLib update could not be decoded, the app carries on: $error") }
+                return@setDefaultUncaughtExceptionHandler
+            }
             if (!enabledNow) {
-                runCatching {
+                val _ = runCatching {
                     // The record still waiting, if nobody answered it, carries the count of
                     // start-up crashes on.
                     CrashRecord.of(
@@ -217,6 +276,16 @@ object CrashReports {
 
     private var file: File? = null
 
+    /**
+     * Lines for a log the viewer sends (Save logs, Send logs): whether this run is a safe one, and
+     * the crash waiting from an earlier run, which the run's own logcat cannot hold. Empty when
+     * there is neither. Reads a small file, so off the main thread.
+     */
+    fun logLines(): List<String> = buildList {
+        if (SafeMode.active) add("Safe mode: on, the last two runs crashed soon after opening")
+        file?.let { CrashRecord.read(it) }?.let { addAll(it.describe()) }
+    }
+
     /** The daily limit of "could not keep up" reports. Set by [watch]. */
     @Volatile
     private var stutterReporter: StutterReporter? = null
@@ -228,7 +297,19 @@ object CrashReports {
      */
     fun reportStutter(facts: StutterReport.Facts): Boolean {
         if (!available) return false
-        return stutterReporter?.report(facts) == true
+        // Kept in memory for a crash that follows (S2); sent only on one, with the switch on.
+        CrashContext.stuttered(facts, ENGINE)
+        return stutterReporter?.report(facts, ENGINE) == true
+    }
+
+    /**
+     * A play started with [decoder] (the stutter rate's denominator, [PlayCounts]): counted only
+     * while the switch is on, sent only as a bucket on a stutter report. Writes a small file, so
+     * off the main thread.
+     */
+    fun notePlayStarted(abi: String, decoder: String) {
+        if (!available) return
+        stutterReporter?.played(abi, decoder, ENGINE)
     }
 
     /** What the viewer has said about ANRs and native crashes. Set by [watch]. */
@@ -347,7 +428,7 @@ object CrashReports {
             sendingRecord = null
         }
         Sentry.flush(FLUSH_MILLIS)
-        if (!wasStarted) runCatching { Sentry.close() }
+        if (!wasStarted) { val _ = runCatching { Sentry.close() } }
         Log.i(TAG, "The last crash was sent, at the viewer's request.")
     }
 
@@ -376,7 +457,7 @@ object CrashReports {
         } finally {
             acceptedExit = null
             exitSent = null
-            runCatching { Sentry.close() }
+            val _ = runCatching { Sentry.close() }
         }
         Log.i(TAG, "The last ${exit.kind} was sent, at the viewer's request.")
     }
@@ -417,8 +498,10 @@ object CrashReports {
     @Synchronized
     fun stop() {
         enabledNow = false
+        // The plays counted for stutter rates were kept for reporting alone.
+        val _ = runCatching { stutterReporter?.forgetPlays() }
         if (!started) return
-        runCatching { Sentry.close() }
+        val _ = runCatching { Sentry.close() }
         started = false
         Log.i(TAG, "Crash reporting is off.")
     }
@@ -432,7 +515,7 @@ object CrashReports {
      */
     fun handled(error: Throwable) {
         if (!available || !enabledNow || !started) return
-        runCatching { Sentry.captureException(error) { scope -> scope.level = SentryLevel.ERROR } }
+        val _ = runCatching { Sentry.captureException(error) { scope -> scope.level = SentryLevel.ERROR } }
     }
 
     @Volatile

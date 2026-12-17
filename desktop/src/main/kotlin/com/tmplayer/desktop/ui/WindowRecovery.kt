@@ -1,11 +1,13 @@
 package com.tmplayer.desktop.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -21,7 +23,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DefaultWindowExceptionHandlerFactory
@@ -33,6 +40,8 @@ import androidx.compose.ui.window.WindowExceptionHandlerFactory
 import androidx.compose.ui.window.WindowState
 import com.tmplayer.desktop.DesktopCrashReports
 import com.tmplayer.ui.components.EmptyArt
+import com.tmplayer.ui.components.PressButton
+import com.tmplayer.ui.components.PressOutlinedButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Tone
@@ -96,7 +105,7 @@ class WindowRecovery(
             passing.addLast(at)
             while (passing.isNotEmpty() && at - passing.first() > WINDOW_MS) passing.removeFirst()
             if (passing.size <= MAX_PASSING) {
-                runCatching {
+                val _ = runCatching {
                     System.err.println(
                         "W/Crash: a popup closed while Compose was laying it out, on ${Thread.currentThread().name}: " +
                             "that event is dropped and the window carries on",
@@ -108,7 +117,7 @@ class WindowRecovery(
             }
             // Over and over: the scene may hold a closed layer for good, so the card is the way out.
         }
-        runCatching {
+        val _ = runCatching {
             System.err.println("E/Crash: contained on ${Thread.currentThread().name}, the window shows its error card")
             error.printStackTrace()
             System.err.flush()
@@ -123,7 +132,7 @@ class WindowRecovery(
             return
         }
         swapping = true
-        runCatching { report(error) }
+        val _ = runCatching { report(error) }
         later {
             synchronized(this) {
                 failure = error
@@ -242,19 +251,33 @@ fun ShellOrFailure(
 }
 
 /** The card itself: what happened in a line, Try again (focused), Settings, and the logs. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WindowFailureCard(onTryAgain: () -> Unit, onSettings: () -> Unit) {
     val s = LocalStrings.current
     val first = remember { FocusRequester() }
-    Centred {
-        EmptyArt(TmIcons.Warning, tone = Tone.danger, modifier = Modifier.padding(bottom = 4.dp))
-        Text(s.errorsScreenFailedTitle, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
-        Text(s.errorsScreenFailed, color = Tone.muted, textAlign = TextAlign.Center)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onTryAgain, modifier = Modifier.focusRequester(first)) { Text(s.commonTryAgain) }
-            OutlinedButton(onClick = onSettings) { Text(s.navSettings) }
+    // The window can still be moved by the card's empty space, and Esc is Try again (WP-51): this
+    // card is all there is to press while the screen under it is down.
+    // Its own background and text colour from the same theme: the card stands where the shell was,
+    // with no surface under it, and a white title on the window's light grey was near invisible.
+    Box(
+        Modifier.fillMaxSize().background(Tone.background).windowDrag().onPreviewKeyEvent { event ->
+            val esc = event.type == KeyEventType.KeyDown && event.key == Key.Escape
+            if (esc) onTryAgain()
+            esc
+        },
+    ) {
+        Centred {
+            EmptyArt(TmIcons.Warning, tone = Tone.danger, modifier = Modifier.padding(bottom = 4.dp))
+            Text(s.errorsScreenFailedTitle, style = MaterialTheme.typography.titleMedium, color = Tone.text, textAlign = TextAlign.Center)
+            Text(s.errorsScreenFailed, color = Tone.muted, textAlign = TextAlign.Center)
+            // Wraps under a long translation or a large interface size rather than running off.
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                PressButton(onClick = onTryAgain, modifier = Modifier.focusRequester(first)) { Text(s.commonTryAgain) }
+                PressOutlinedButton(onClick = onSettings) { Text(s.navSettings) }
+            }
+            SendLogsActions()
         }
-        SendLogsActions()
     }
-    LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
+    LaunchedEffect(Unit) { val _ = runCatching { first.requestFocus() } }
 }

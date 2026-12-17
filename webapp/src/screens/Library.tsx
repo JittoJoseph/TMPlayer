@@ -1,19 +1,28 @@
 // The viewer's own lists behind the "You" menu: Favourites (the starred chats) and History, with
 // the app's tabs (Recent, Continue, Watch later, Watched), each day under its own heading.
+import { onGlobal } from '../ui/globalInput'
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js'
-import { A, useParams } from '@solidjs/router'
-import { CheckmarkCircle02Icon, Clock01Icon, History, PlayIcon, StarIcon, Tick02Icon } from '@hugeicons/core-free-icons'
-import { api, call } from '../tg/rpc'
-import { t } from '../i18n'
-import { laterIds, laterKey, laterList, resumes, starredIds, watchedList, watchedTick } from '../store'
+import { A, useNavigate, useParams } from '@solidjs/router'
+import { CheckmarkCircle02Icon, Clock01Icon, History, LeftToRightListBulletIcon, MoreVerticalIcon, PlayIcon, StarIcon, Tick02Icon } from '@hugeicons/core-free-icons'
+import { api, call, errorText } from '../tg/rpc'
+import { formatDate, t } from '../i18n'
+import { laterIds, laterKey, laterList, resumes, starredIds, watchedIds, watchedList, watchedTick } from '../store'
+import { openVideoMenu } from '../ui/CardMenu'
 import { Icon, type IconData } from '../ui/Icon'
-import { Card, ContinueCard, useLeft, useProgress, videoCard } from './VideoList'
+import { EmptyState } from '../ui/EmptyState'
+import { useObservedCovers } from './promo'
+import { Card, ContinueCard, stableCards, useLeft, useProgress, videoCard, type CardData } from './VideoList'
+import { sameKeys } from './stableCards'
 import { ChatRow } from './Chats'
 import { form } from '../form'
 import { clearHistoryWithUndo } from '../clearHistory'
 import { historyId, removeLaterWithUndo, removeWithUndo } from '../historyEdits'
 import { prune, range, toggleAll } from '../ui/selection'
+import { askConfirm, confirmOpen } from '../ui/Confirm'
 import { chatGone, forgetGone } from '../goneVideos'
+import { showToast } from '../ui/Toast'
+import { randomScope } from '../ui/videoFilter'
+import { playRandomOf } from './randomPlay'
 import type { VideoItem } from '../tg/types'
 
 /** How many videos a tab asks Telegram about at most: the ones further back wait for their own page. */
@@ -31,7 +40,7 @@ export function Favourites() {
                     <p class="muted">{t('browse.loading_chats')}</p>
                 </Match>
                 <Match when={!starredIds().size || (chats() && !starred().length)}>
-                    <Empty icon={StarIcon} text={t('browse.empty_favourites_touch')} />
+                    <EmptyState icon={StarIcon} title={t('browse.empty_favourites_touch')} />
                 </Match>
                 <Match when={chats()}>
                     <ul class="chats favourites-list">
@@ -87,6 +96,7 @@ async function lookUp(list: { chatId: number; messageId: number; time: number }[
 /** History, at `/history[/continue|/later|/watched]`. */
 export function HistoryPage() {
     const params = useParams<{ tab?: string }>()
+    const navigate = useNavigate()
     const tab = (): Tab => (['continue', 'later', 'watched'].includes(params.tab ?? '') ? (params.tab as Tab) : 'recent')
     const meta = () => TABS.find((x) => x.tab === tab())!
     const [entries] = createResource(
@@ -103,18 +113,32 @@ export function HistoryPage() {
             return both.sort((a, b) => b.time - a.time).filter((e) => !seen.has(e.key) && !!seen.add(e.key))
         },
     )
+    // What the account menu used to count in its strip (watching, watched, starred) is said here, once, under the heading.
+    const [tallies] = createResource(
+        () => watchedTick(),
+        async () => ({ watching: (await resumes()).length, watched: (await watchedList()).length }),
+    )
+    const tally = () => (tallies() ? t('profile.summary', { ...tallies()!, starred: starredIds().size }) : '')
     const progress = useProgress()
     const leftOf = useLeft()
-    const days = () => byDay(entries.latest ?? [])
+    const days = createMemo(() => byDay(entries.latest ?? []))
+    const dayLabels = createMemo(() => days().map((d) => d.label), [] as string[], { equals: sameKeys })
+    const dayByLabel = createMemo(() => new Map(days().map((d) => [d.label, d])))
+    const toCards = stableCards<Entry, CardData>((e) => ({ ...videoCard(e.item), key: e.key }))
+    const historyCards = createMemo(() => toCards(entries.latest ?? []))
+    const cardByKey = createMemo(() => new Map(historyCards().map((c) => [c.key, c])))
+    const entryByKey = createMemo(() => new Map((entries.latest ?? []).map((e) => [e.key, e])))
+    useObservedCovers(() => (entries.latest ?? []).map((e) => e.item))
 
     // Select mode: ticks, Select all, Remove (n). On Watch later the ticked lines leave Watch later
     // alone; elsewhere they leave Continue watching and Watched together.
     const [selecting, setSelecting] = createSignal(false)
     const [picked, setPicked] = createSignal<ReadonlySet<string>>(new Set())
     let anchor: string | null = null
-    let confirmDialog!: HTMLDialogElement
     const order = createMemo(() => (entries.latest ?? []).map((e) => e.key))
     const tv = () => form() === 'tv'
+    // Continue watching's own wide cards on a phone, tablet and desktop; every other tab is the space-saving list.
+    const continueGrid = () => tab() === 'continue' && form() !== 'tv'
     const desktop = () => form() === 'desktop'
     const later = () => tab() === 'later'
     // The selection follows what is on the page: an item that vanished (removed, undone away, a tab change) is dropped.
@@ -149,12 +173,43 @@ export function HistoryPage() {
         tick(id, shift)
     }
     // A TV remote cannot reach the toast's Undo, so it is asked first; the phone and the desktop remove at once.
-    const remove = () => (tv() ? confirmDialog.showModal() : void doRemove())
+    const remove = () => (tv() ? void askRemove() : void doRemove())
+    const askRemove = async () => {
+        const count = picked().size
+        const yes = await askConfirm({
+            title: t('browse.remove_selected_title', { count }),
+            message: later() ? t('browse.remove_selected_later_message', { count }) : t('browse.remove_selected_message', { count }),
+            detail: t('browse.remove_selected_detail'),
+            confirm: t('browse.remove_count', { count }),
+            // Nothing ticked any more (the cards went, the tab changed): the question has no subject.
+            closeWhen: () => picked().size === 0,
+        })
+        if (yes) void doRemove()
+    }
+    // Clear Watch later takes the whole list, so it asks first (HX59); Undo still follows.
+    const clearLater = async () => {
+        const count = laterIds().size
+        if (!count) return
+        const yes = await askConfirm({
+            title: t('browse.clear_watch_later_title'),
+            message: t('browse.clear_watch_later_message', { count }),
+            detail: t('browse.clear_watch_later_detail'),
+            confirm: t('browse.clear_watch_later'),
+            closeWhen: () => laterIds().size === 0,
+        })
+        if (yes) void removeLaterWithUndo(null)
+    }
+    const playRandom = async () => {
+        const items = (entries.latest ?? []).map((e) => e.item)
+        if (!items.length) return
+        const done = await watchedIds().catch(() => [] as string[])
+        await playRandomOf({ scope: randomScope('later', 'all'), items, watched: done, verify: true, open: (path, item) => navigate(path, { state: { video: item } }) }).catch((e) => showToast({ kind: 'error', text: errorText(e) }))
+    }
     onMount(() => {
         const keys = (e: KeyboardEvent) => {
             if (form() !== 'desktop') return
             const inField = e.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) && (e.target as HTMLInputElement).type !== 'checkbox'
-            if (inField || confirmDialog.open) return
+            if (inField || confirmOpen()) return
             // Ctrl+A ticks every card, starting select mode when it is not on yet; the rest only act in it.
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
                 if (!order().length) return
@@ -169,18 +224,23 @@ export function HistoryPage() {
                 remove()
             } else if (e.key === 'Escape') leave()
         }
-        addEventListener('keydown', keys)
-        onCleanup(() => removeEventListener('keydown', keys))
+        onCleanup(onGlobal(window, 'keydown', keys))
     })
     return (
         <>
-            <PageHead title={t('browse.tab_history_heading')} blurb={meta().blurb()} />
-            {/* One click, no question, and the toast offers Undo for 8 s: Clear history takes Continue watching and Watched and keeps Watch later; on Watch later, Clear Watch later takes that list alone. */}
+            <PageHead title={t('browse.tab_history_heading')} blurb={meta().blurb()} note={tally()} />
+            {/* A question first (HX59), then the toast offers Undo for 8 s: Clear history takes Continue watching and Watched and keeps Watch later; on Watch later, Clear Watch later takes that list alone. */}
             <Show when={days().length}>
                 <div class="history-actions">
                     <button class="link" type="button" onClick={() => (selecting() ? leave() : setSelecting(true))}>
                         {selecting() ? t('common.cancel') : t('browse.select')}
                     </button>
+                    {/* Play random over Watch later (U16): unwatched first, never the one it played last; a video gone from its chat is let go and another rolled. */}
+                    <Show when={later() && !selecting()}>
+                        <button class="link" type="button" onClick={() => void playRandom()}>
+                            {t('grid.play_random')}
+                        </button>
+                    </Show>
                     <Show when={!selecting()}>
                         <Show
                             when={later()}
@@ -190,7 +250,7 @@ export function HistoryPage() {
                                 </button>
                             }
                         >
-                            <button class="link" type="button" onClick={() => void removeLaterWithUndo(null)}>
+                            <button class="link" type="button" onClick={() => void clearLater()}>
                                 {t('browse.clear_watch_later')}
                             </button>
                         </Show>
@@ -206,71 +266,90 @@ export function HistoryPage() {
                         </A>
                     )}
                 </For>
+                {/* The named lists (HX43), beside History's own lists. */}
+                <A class="history-tab" href="/lists">
+                    <Icon icon={LeftToRightListBulletIcon} size={16} />
+                    {t('lists.open')}
+                </A>
             </nav>
             <Switch>
                 <Match when={entries.loading && !entries.latest}>
                     <p class="muted">{t('common.loading')}</p>
                 </Match>
                 <Match when={!days().length}>
-                    <Empty icon={meta().icon} text={meta().empty()}>
+                    <EmptyState icon={meta().icon} title={meta().empty()}>
                         <A class="outline-button" href="/chats">{t('browse.go_to_chats')}</A>
-                    </Empty>
+                    </EmptyState>
                 </Match>
                 <Match when={days().length}>
-                    <For each={days()}>
-                        {(d) => (
-                            <section class="history-day">
-                                <h2 class="history-day-title">{d.label}</h2>
-                                <div class="cards" classList={{ 'continue-cards': tab() === 'continue' && form() !== 'tv' }}>
-                                    <For each={d.entries}>
-                                        {(e) => {
-                                            const id = e.key
-                                            const card = (
-                                                <Show when={tab() === 'continue' && form() !== 'tv'} fallback={<Card card={videoCard(e.item)} progress={progress(e.item)} direct={tab() === 'continue'} history={tab() !== 'later' && !tv()} />}>
-                                                    <ContinueCard item={e.item} left={leftOf(e.item)} />
-                                                </Show>
-                                            )
-                                            return (
-                                                <Show
-                                                    when={selecting()}
-                                                    fallback={
-                                                        <Show when={desktop()} fallback={card}>
-                                                            <div
-                                                                class="hist-cell"
-                                                                ref={(el) =>
-                                                                    // Caught on the way down, before the card's own link or menu sees the click.
-                                                                    el.addEventListener(
-                                                                        'click',
-                                                                        (ev) => {
-                                                                            if (!(ev.ctrlKey || ev.metaKey || ev.shiftKey)) return
-                                                                            ev.preventDefault()
-                                                                            ev.stopPropagation()
-                                                                            startWith(id, ev.shiftKey)
-                                                                        },
-                                                                        true,
-                                                                    )
-                                                                }
-                                                            >
-                                                                {card}
-                                                                <button class="hover-tick pick-box" type="button" aria-label={`${t('browse.select')}: ${e.item.name}`} onClick={() => startWith(id, false)}>
-                                                                    <Icon icon={Tick02Icon} size={16} />
-                                                                </button>
-                                                            </div>
-                                                        </Show>
-                                                    }
-                                                >
-                                                    <label class="pick" classList={{ on: picked().has(id) }}>
-                                                        <input type="checkbox" checked={picked().has(id)} onClick={(ev) => tick(id, ev.shiftKey)} onChange={(ev) => (ev.currentTarget.checked = picked().has(id))} aria-label={e.item.name} />
-                                                        <span class="pick-box" aria-hidden="true"><Icon icon={Tick02Icon} size={16} /></span>
-                                                        <div class="pick-card" inert>{card}</div>
-                                                    </label>
-                                                </Show>
-                                            )
-                                        }}
-                                    </For>
-                                </div>
-                            </section>
-                        )}
+                    <For each={dayLabels()}>
+                        {(label) => {
+                            const dayKeys = createMemo(() => dayByLabel().get(label)?.entries.map((e) => e.key) ?? [], [] as string[], { equals: sameKeys })
+                            return (
+                                <section class="history-day">
+                                    <h2 class="history-day-title">{label}</h2>
+                                    <div class="cards" classList={{ 'continue-cards': continueGrid(), 'compact-list': !continueGrid() }}>
+                                        <For each={dayKeys()}>
+                                            {(id) => {
+                                                let keptEntry: Entry
+                                                let keptCard: CardData
+                                                const entry = () => (keptEntry = entryByKey().get(id) ?? keptEntry)
+                                                const cardData = () => (keptCard = cardByKey().get(id) ?? keptCard)
+                                                const card = (
+                                                    <Show when={tab() === 'continue' && form() !== 'tv'} fallback={
+                                                        <div class="list-card">
+                                                            <Card card={cardData()} progress={progress(cardData().item)} direct={tab() === 'continue'} history={tab() !== 'later' && !tv()} row />
+                                                            {/* More: the card's own menu (Play, Details, Remove from History and the rest), for whoever does not long press or right click. */}
+                                                            <button class="row-more-button" type="button" aria-label={t('common.more_options')} data-tip={t('common.more_options')} onClick={() => openVideoMenu(entry().item, tab() !== 'later' && !tv())}>
+                                                                <Icon icon={MoreVerticalIcon} size={22} />
+                                                            </button>
+                                                        </div>
+                                                    }>
+                                                        <ContinueCard item={entry().item} left={leftOf(entry().item)} />
+                                                    </Show>
+                                                )
+                                                return (
+                                                    <Show
+                                                        when={selecting()}
+                                                        fallback={
+                                                            <Show when={desktop()} fallback={card}>
+                                                                <div
+                                                                    class="hist-cell"
+                                                                    ref={(el) =>
+                                                                        // Caught on the way down, before the card's own link or menu sees the click.
+                                                                        el.addEventListener(
+                                                                            'click',
+                                                                            (ev) => {
+                                                                                if (!(ev.ctrlKey || ev.metaKey || ev.shiftKey)) return
+                                                                                ev.preventDefault()
+                                                                                ev.stopPropagation()
+                                                                                startWith(id, ev.shiftKey)
+                                                                            },
+                                                                            true,
+                                                                        )
+                                                                    }
+                                                                >
+                                                                    {card}
+                                                                    <button class="hover-tick pick-box" type="button" aria-label={`${t('browse.select')}: ${entry().item.name}`} title={`${t('browse.select')}: ${entry().item.name}`} onClick={() => startWith(id, false)}>
+                                                                        <Icon icon={Tick02Icon} size={16} />
+                                                                    </button>
+                                                                </div>
+                                                            </Show>
+                                                        }
+                                                    >
+                                                        <label class="pick" classList={{ on: picked().has(id) }}>
+                                                            <input type="checkbox" checked={picked().has(id)} onClick={(ev) => tick(id, ev.shiftKey)} onChange={(ev) => (ev.currentTarget.checked = picked().has(id))} aria-label={entry().item.name} />
+                                                            <span class="pick-box" aria-hidden="true"><Icon icon={Tick02Icon} size={16} /></span>
+                                                            <div class="pick-card" inert>{card}</div>
+                                                        </label>
+                                                    </Show>
+                                                )
+                                            }}
+                                        </For>
+                                    </div>
+                                </section>
+                            )
+                        }}
                     </For>
                 </Match>
             </Switch>
@@ -285,24 +364,6 @@ export function HistoryPage() {
                     </button>
                 </div>
             </Show>
-            <dialog class="confirm" ref={confirmDialog} aria-labelledby="remove-title">
-                <h2 id="remove-title">{t('browse.remove_selected_title', { count: picked().size })}</h2>
-                <p>{later() ? t('browse.remove_selected_later_message', { count: picked().size }) : t('browse.remove_selected_message', { count: picked().size })}</p>
-                <p class="muted">{t('browse.remove_selected_detail')}</p>
-                <div class="confirm-buttons">
-                    <button class="link" type="button" onClick={() => confirmDialog.close()}>{t('common.cancel')}</button>
-                    <button
-                        class="primary danger"
-                        type="button"
-                        onClick={() => {
-                            confirmDialog.close()
-                            void doRemove()
-                        }}
-                    >
-                        {t('browse.remove_count', { count: picked().size })}
-                    </button>
-                </div>
-            </dialog>
         </>
     )
 }
@@ -316,7 +377,7 @@ function byDay(entries: Entry[]): { label: string; entries: Entry[] }[] {
         const day = new Date(e.time)
         day.setHours(0, 0, 0, 0)
         const ago = Math.round((today.getTime() - day.getTime()) / 86_400_000)
-        const label = !e.time ? '' : ago <= 0 ? t('watched.today') : ago === 1 ? t('watched.yesterday') : day.toLocaleDateString('en', { day: 'numeric', month: 'long' })
+        const label = !e.time ? '' : ago <= 0 ? t('watched.today') : ago === 1 ? t('watched.yesterday') : formatDate(day, { day: 'numeric', month: 'long' })
         const last = out[out.length - 1]
         if (last && last.label === label) last.entries.push(e)
         else out.push({ label, entries: [e] })
@@ -324,24 +385,15 @@ function byDay(entries: Entry[]): { label: string; entries: Entry[] }[] {
     return out
 }
 
-function PageHead(props: { title: string; blurb: string }) {
+function PageHead(props: { title: string; blurb: string; note?: string }) {
     return (
         <header class="library-head">
             <h1 class="page-title">{props.title}</h1>
             <p class="muted">{props.blurb}</p>
+            <Show when={props.note}>
+                <p class="muted small history-tally" data-history-tally>{props.note}</p>
+            </Show>
         </header>
     )
 }
 
-/** A list with nothing in it: its icon on a disc, a line, and the way on. */
-function Empty(props: { icon: IconData; text: string; children?: JSX.Element }) {
-    return (
-        <div class="empty-state">
-            <span class="empty-disc">
-                <Icon icon={props.icon} size={28} />
-            </span>
-            <p>{props.text}</p>
-            <Show when={props.children}>{props.children}</Show>
-        </div>
-    )
-}

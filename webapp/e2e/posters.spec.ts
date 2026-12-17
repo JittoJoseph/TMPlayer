@@ -3,7 +3,7 @@
 // The worker is mocked here (its own rules are tested in tmdb/*.test.ts).
 import { readFileSync } from 'node:fs'
 import { expect, test, type Page } from '@playwright/test'
-import { noSizeFloor } from './helpers'
+import { fakeCase, noSizeFloor } from './helpers'
 
 const PICTURE = readFileSync(new URL('./media/thumb.jpg', import.meta.url))
 
@@ -110,8 +110,8 @@ test('the Settings switch turns lookups off at once, and stays off after a reloa
     await page.goto('/')
     await page.locator('[data-you]').click()
     await page.getByRole('menuitem', { name: 'Settings' }).click()
-    // Settings is a list of pages; Posters is on Library.
-    await page.getByRole('link', { name: /^Library/ }).click()
+    // Settings is a list of pages; Posters is on Home and library (one page since WB20).
+    await page.getByRole('link', { name: /^Home and library/ }).click()
     await expect(page.getByText('This product uses the TMDB API but is not endorsed or certified by TMDB.')).toBeVisible()
     await expect(page.getByLabel('TMDB').first()).toBeVisible()
     const posters = page.getByRole('switch', { name: /^Posters/ })
@@ -129,4 +129,132 @@ test('the Settings switch turns lookups off at once, and stays off after a reloa
     await page.waitForTimeout(500)
     expect(seen.asks).toHaveLength(asked)
     await expect(page.locator('.card-poster')).toHaveCount(0)
+})
+
+test('a chat that names no language sends no h=, so its keys stay as they were', async ({ page }) => {
+    const seen = await mockTmdb(page, FOUND)
+    await openShows(page)
+    await expect(page.locator('.card-poster')).toHaveCount(1)
+    expect(seen.asks[0].has('h')).toBe(false)
+})
+
+test('the chat title names a language: the question carries it as h= (HX24)', async ({ page, context }) => {
+    // The rules read "Malayalam" in "Test Shows Malayalam" (ChatLanguageHints), noted as the chat list is read.
+    await fakeCase(context, 'hinted')
+    const seen = await mockTmdb(page, FOUND)
+    await openShows(page)
+    await expect(page.locator('.card-poster')).toHaveCount(1)
+    expect(seen.asks[0].get('h')).toBe('ml')
+    expect(seen.asks[0].get('t')).toBe('Harbour Notes')
+    expect(seen.others).toEqual([])
+})
+
+test('Poster 1 never remounts, blinks, replays fade, or shifts when Poster 2 stalls and Home refreshes', async ({ page }) => {
+    await noSizeFloor(page)
+    // The two cards are chosen by name from the first row once it has drawn, never by which ask reaches the mock
+    // first: asks from several rows overlap, so that order differs per run (and per parallel worker's load).
+    let pick!: (names: { first: string; second: string }) => void
+    const picked = new Promise<{ first: string; second: string }>((resolve) => (pick = resolve))
+    let releaseSecond!: () => void
+    const secondReady = new Promise<void>((resolve) => {
+        releaseSecond = resolve
+    })
+    let markSecondStalled!: () => void
+    const secondStalled = new Promise<void>((resolve) => {
+        markSecondStalled = resolve
+    })
+
+    await page.route('**/*', async (route) => {
+        const url = new URL(route.request().url())
+        if (!url.protocol.startsWith('http') || url.hostname !== '127.0.0.1') return route.continue()
+        if (url.pathname === '/tmdb/poster') {
+            const title = url.searchParams.get('t') ?? ''
+            const { first, second } = await picked
+            if (title === second) {
+                markSecondStalled()
+                await secondReady
+            }
+            const id = title === first ? '101' : title === second ? '202' : '303'
+            return route.fulfill({
+                json: { match: true, id, kind: 'film', title, year: 2020, poster: `/p${id}.jpg`, backdrop: null, overview: '' },
+            })
+        }
+        if (url.pathname.startsWith('/tmdb/img/')) {
+            return route.fulfill({ contentType: 'image/jpeg', body: PICTURE })
+        }
+        return route.continue()
+    })
+
+    await page.goto('/')
+    const row = page.locator('.home-row .strip').first()
+    await expect.poll(() => row.locator('.card .card-name').count()).toBeGreaterThanOrEqual(2)
+    const names = await row.locator('.card .card-name').allTextContents()
+    expect(names[0], 'two cards with one name would share an answer').not.toBe(names[1])
+    pick({ first: names[0], second: names[1] })
+    await secondStalled
+
+    // Pinned by its link: a name can repeat or be a part of another.
+    const card1 = row.locator('.card').first()
+    const card1Href = await card1.getAttribute('href')
+    expect(card1Href).toBeTruthy()
+    const img1 = card1.locator('.card-poster')
+    await expect(img1).toHaveCount(1)
+    await expect.poll(() => img1.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0)
+    // Wait past the initial 200ms fade so any replay after this point is caught.
+    await page.waitForTimeout(260)
+
+    const initial = await img1.evaluate((el: HTMLImageElement) => {
+        const art = el.closest('.card-art')!
+        const w = window as unknown as Record<string, unknown>
+        w.__p1Img = el
+        w.__p1Mutations = 0
+        w.__p1Fades = 0
+        const mo = new MutationObserver((records) => {
+            for (const r of records) {
+                if (r.type === 'attributes' && r.target === el && r.attributeName === 'src') {
+                    w.__p1Mutations = (w.__p1Mutations as number) + 1
+                }
+                for (const removed of r.removedNodes) {
+                    if (removed === el || (removed instanceof Element && removed.contains(el))) {
+                        w.__p1Mutations = (w.__p1Mutations as number) + 1
+                    }
+                }
+            }
+        })
+        mo.observe(art, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] })
+        w.__p1Observer = mo
+        art.addEventListener('animationstart', (e) => {
+            if (e.target === el) w.__p1Fades = (w.__p1Fades as number) + 1
+        })
+        return { src: el.src, y: el.getBoundingClientRect().y }
+    })
+
+    // Trigger a progressive Home reload while Poster 2 is still stalled.
+    await page.getByRole('button', { name: 'Refresh' }).click()
+    await page.waitForTimeout(200)
+
+    // Release Poster 2 so it loads into the same row.
+    releaseSecond()
+    await expect.poll(() => row.locator('.card-poster').count()).toBeGreaterThanOrEqual(2)
+    await expect.poll(() => row.locator('.card-poster').nth(1).evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0)
+    await page.waitForTimeout(260)
+
+    const img1After = row.locator(`a.card[href="${card1Href}"]`).locator('.card-poster')
+    const after = await img1After.evaluate((el: HTMLImageElement) => {
+        const w = window as unknown as Record<string, unknown>
+        ;(w.__p1Observer as MutationObserver | undefined)?.disconnect()
+        return {
+            sameNode: el === w.__p1Img,
+            src: el.src,
+            y: el.getBoundingClientRect().y,
+            mutations: w.__p1Mutations as number,
+            fades: w.__p1Fades as number,
+        }
+    })
+
+    expect(after.sameNode).toBe(true)
+    expect(after.src).toBe(initial.src)
+    expect(after.mutations).toBe(0)
+    expect(after.fades).toBe(0)
+    expect(Math.abs(after.y - initial.y)).toBeLessThan(0.5)
 })

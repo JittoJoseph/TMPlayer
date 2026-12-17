@@ -48,6 +48,8 @@ class CastRecovery(
     private val lastReconnect = AtomicLong(NEVER)
 
     companion object {
+        /** Per-attempt read ceiling for cast sources, below [BUDGET_MS] so recovery reconnects before HTTP sockets starve. */
+        const val ATTEMPT_TIMEOUT_MS = 10_000L
         const val BUDGET_MS = 20_000L
         const val FIRST_BACKOFF_MS = 500L
         const val MAX_BACKOFF_MS = 4_000L
@@ -60,7 +62,7 @@ class CastRecovery(
         /** The same reopening of Telegram's connections the player's Try again does. */
         fun reconnectTelegram() {
             Logger.i(TAG, "Reopening the connections to Telegram for a stalled cast read")
-            scope.launch { runCatching { Td.retryConnecting() } }
+            scope.launch { val _ = runCatching { Td.retryConnecting() } }
         }
     }
 }
@@ -101,7 +103,7 @@ class RecoveringCastSource(
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             while (true) {
-                if (closed) throw IOException("Closed")
+                if (closed) throw ReadArbiter.ReaderClosedException()
                 try {
                     val r = reader ?: inner.open(at).also { reader = it }
                     val n = r.read(buffer, offset, length)
@@ -129,7 +131,7 @@ class RecoveringCastSource(
                 throw e
             }
             Logger.i(TAG, "Read at $at failed (${e.message}); trying again in ${backoff}ms")
-            reader?.let { runCatching { it.close() } }
+            val _ = reader?.let { runCatching { it.close() } }
             reader = null
             // Once a stall: the connections take a few seconds to come back, and reopening them
             // on every try would only start that again.
@@ -147,7 +149,7 @@ class RecoveringCastSource(
 
         override fun close() {
             closed = true
-            reader?.let { runCatching { it.close() } }
+            val _ = reader?.let { runCatching { it.close() } }
             reader = null
         }
     }

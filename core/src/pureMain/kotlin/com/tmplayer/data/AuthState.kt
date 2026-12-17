@@ -139,8 +139,9 @@ sealed interface AuthState {
     /**
      * [waitSeconds] when Telegram said how long to wait before trying again (a flood wait), so the
      * screen can count it down rather than offer a Try again that will fail the same way.
+     * [apiPair] when the viewer's own API pair stopped the start (HX112), for the screen's way out.
      */
-    data class Failed(val message: String, val waitSeconds: Int = 0) : AuthState
+    data class Failed(val message: String, val waitSeconds: Int = 0, val apiPair: ApiPairTrouble? = null) : AuthState
 }
 
 /**
@@ -235,9 +236,14 @@ object AuthFlow {
 
         // Only the phone route asks for a code, and only it can answer one: nothing typed on a TV
         // remote reaches the phone that a QR-linked account would be sending the code to.
+        // Undecided is the phone route after the app was closed while the code was on its way: the
+        // choice is not kept across a start, and TDLib still waits for that code. iOS closes an app
+        // in the background while the viewer reads the code in Telegram, and the dead end shown
+        // then sent them to start over, which asked Telegram for another code and lost this one;
+        // a few of those and Telegram stopped sending codes (an iPad, 2026-11-16).
         is TdAuthorization.WaitCode -> when (method) {
-            SignInMethod.Phone -> AuthStep(codeState(state.info), AuthAction.None)
-            else -> AuthStep(AuthState.Failed(UNSUPPORTED_STEP), AuthAction.None)
+            SignInMethod.Phone, SignInMethod.Undecided -> AuthStep(codeState(state.info), AuthAction.None)
+            SignInMethod.Qr -> AuthStep(AuthState.Failed(UNSUPPORTED_STEP), AuthAction.None)
         }
 
         is TdAuthorization.WaitOtherDevice -> AuthStep(AuthState.Qr(state.link), AuthAction.None)
@@ -266,7 +272,7 @@ object AuthFlow {
         // its own apps can do. This used to fall through to Connecting, with no action, so the
         // screen said "Connecting to Telegram" for good on a perfectly good connection. A QR code
         // from the Telegram app needs no code at all.
-        TdAuthorization.WaitPremiumPurchase -> AuthStep(AuthState.Failed(L.errorsPremiumSignIn), AuthAction.None)
+        TdAuthorization.WaitPremiumPurchase -> AuthStep(AuthState.Failed(L.errorsPremiumQr), AuthAction.None)
 
         // A state newer than this app. Waiting on it would be Connecting for ever; saying so at
         // least gives the viewer a Try again and a way to report it.
@@ -316,13 +322,22 @@ object AuthStall {
      * The same count over anything that says whether the sign in is held up
      * ([ConnectAdvice.waiting]). Every emission starts it again, so a caller that wants a retry to
      * count as a fresh start emits once more, and one that does not filters repeats out first.
+     *
+     * [clearAfterMs] is the hysteresis for a banner that must not flash on a flapping line: once
+     * [stalled] is on, the line has to stay up that long before it goes off, and a line that drops
+     * again inside it leaves it on, without a new [timeoutMs] wait. Zero (the default) clears at once.
      */
-    suspend fun watchWaiting(waiting: Flow<Boolean>, stalled: MutableStateFlow<Boolean>, timeoutMs: Long) {
+    suspend fun watchWaiting(waiting: Flow<Boolean>, stalled: MutableStateFlow<Boolean>, timeoutMs: Long, clearAfterMs: Long = 0) {
         waiting.collectLatest { held ->
-            stalled.value = false
             if (held) {
+                // On already, and the line was only up for a blink: it stays on.
+                if (clearAfterMs > 0 && stalled.value) return@collectLatest
+                stalled.value = false
                 delay(timeoutMs)
                 stalled.value = true
+            } else {
+                if (clearAfterMs > 0 && stalled.value) delay(clearAfterMs)
+                stalled.value = false
             }
         }
     }

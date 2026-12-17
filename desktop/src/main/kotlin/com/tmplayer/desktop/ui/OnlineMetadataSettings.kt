@@ -1,5 +1,11 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.components.ToastKind
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -64,23 +70,50 @@ internal fun OnlineMetadataGroup(toggleModifier: Modifier = Modifier) {
         toggleModifier,
         icon = TmIcons.Image,
     ) { online.setEnabled(it) }
-    // The player's skip intro button rides on lookups, so it is offered only while they are on.
-    if (settings.enabled) {
-        Toggle(s.metadataSkipTimes, s.metadataSkipTimesDetail, settings.skipTimes, icon = TmIcons.Episodes) {
-            online.setSkipTimes(it)
+    // A detail page's trailer in YouTube's embedded player here, or in the browser.
+    Toggle(s.metadataTrailersInApp, s.metadataTrailersInAppDetail, settings.trailersInApp, icon = TmIcons.Trailer, service = com.tmplayer.ui.components.Service.YouTube) {
+        online.setTrailersInApp(it)
+    }
+    // The player's skip buttons: the online lists ride on lookups, but a file's chapters and the
+    // viewer's own marks do not, so the switch is there with lookups off too. One line under it
+    // says what is sent; one row per kind of skip under that, while the switch is on.
+    Toggle(s.metadataSkipTimes, s.metadataSkipTimesPrivacy, settings.skipTimes, icon = TmIcons.Episodes) {
+        online.setSkipTimes(it)
+    }
+    if (settings.skipTimes) {
+        for (group in com.tmplayer.online.SkipGroup.entries) {
+            val current = settings.skipModes.of(group)
+            ChoiceSetting(
+                s.skipGroupName(group),
+                s.settingsSkipModeNote,
+                TmIcons.Episodes,
+                s.skipModeName(current),
+                com.tmplayer.online.SkipMode.entries.map { mode ->
+                    MenuChoice(s.skipModeName(mode), s.skipModeDetail(mode), mode == current) { online.setSkipMode(group, mode) }
+                },
+            )
         }
     }
+    // Search lists the videos of the viewer's chats alone: no online titles, no Where to watch (issue 44).
+    Toggle(
+        s.metadataSearchOnlyMine,
+        if (settings.searchOnlyMine) s.metadataSearchOnlyMineOn else s.metadataSearchOnlyMineOff,
+        settings.searchOnlyMine,
+        icon = TmIcons.Search,
+    ) { online.setSearchOnlyMine(it) }
     Action(
         s.metadataKey,
         MetaWords.key(state),
         TmIcons.Lock,
         titleColor = if (state == TmdbState.AppKey || state == TmdbState.OwnKey) Color.Unspecified else Tone.caution,
+        service = if (state == TmdbState.AppKey || state == TmdbState.OwnKey) com.tmplayer.ui.components.Service.Tmdb else null,
     ) { editingKey = true }
     Action(
         s.metadataOmdbKey,
         MetaWords.omdbKey(omdbState),
         TmIcons.Lock,
         titleColor = if (omdbState == OmdbState.OwnKeyRefused) Tone.caution else Color.Unspecified,
+        service = if (omdbState == OmdbState.OwnKeyRefused) null else com.tmplayer.ui.components.Service.Omdb,
     ) { editingOmdbKey = true }
     Action(
         s.metadataClearCache,
@@ -100,7 +133,7 @@ internal fun OnlineMetadataGroup(toggleModifier: Modifier = Modifier) {
                 scope.launch {
                     withContext(Dispatchers.IO) { online.purge() }
                     bytes = 0
-                    toast(s.metadataCacheCleared)
+                    toast(s.metadataCacheCleared, ToastKind.Success)
                 }
             },
         )
@@ -115,24 +148,35 @@ internal fun MetadataKeyDialog(onClose: () -> Unit) {
     val s = LocalStrings.current
     val online = OnlineMetadata.current ?: return
     var key by remember { mutableStateOf(online.store.now.ownKey) }
+    val field = remember { FocusRequester() }
+    fun save() {
+        online.setOwnKey(key)
+        onClose()
+    }
     TmAlertDialog(
         onDismissRequest = onClose,
         title = { Text(s.metadataKeyTitle) },
         text = {
             Column(Modifier.width(420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(MetaWords.keyMessage(online.buildHasKey))
-                OutlinedTextField(key, { key = it }, label = { Text(s.metadataKey) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    key,
+                    { key = it },
+                    label = { Text(s.metadataKey) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(field),
+                )
                 Text(MetaWords.key(online.tmdbState()), style = MaterialTheme.typography.bodySmall, color = Tone.muted)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                online.setOwnKey(key)
-                onClose()
-            }) { Text(s.commonOk) }
+            TextButton(onClick = { save() }) { Text(s.commonOk) }
         },
         dismissButton = { TextButton(onClick = onClose) { Text(s.commonCancel) } },
     )
+    FocusWhenShown(field)
 }
 
 /** The viewer's own OMDb key, for IMDb's score. Empty goes back to the build's. */
@@ -141,22 +185,52 @@ internal fun OmdbKeyDialog(onClose: () -> Unit) {
     val s = LocalStrings.current
     val online = OnlineMetadata.current ?: return
     var key by remember { mutableStateOf(online.store.now.omdbKey) }
+    val field = remember { FocusRequester() }
+    fun save() {
+        online.setOmdbKey(key)
+        onClose()
+    }
     TmAlertDialog(
         onDismissRequest = onClose,
         title = { Text(s.metadataOmdbKeyTitle) },
         text = {
             Column(Modifier.width(420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(MetaWords.omdbKeyMessage(online.buildHasOmdbKey))
-                OutlinedTextField(key, { key = it }, label = { Text(s.metadataOmdbKey) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    key,
+                    { key = it },
+                    label = { Text(s.metadataOmdbKey) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(field),
+                )
                 Text(MetaWords.omdbKey(online.omdbState()), style = MaterialTheme.typography.bodySmall, color = Tone.muted)
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                online.setOmdbKey(key)
-                onClose()
-            }) { Text(s.commonOk) }
+            TextButton(onClick = { save() }) { Text(s.commonOk) }
         },
         dismissButton = { TextButton(onClick = onClose) { Text(s.commonCancel) } },
     )
+    FocusWhenShown(field)
+}
+
+internal fun com.tmplayer.i18n.Strings.skipGroupName(group: com.tmplayer.online.SkipGroup): String = when (group) {
+    com.tmplayer.online.SkipGroup.Recap -> settingsSkipRecap
+    com.tmplayer.online.SkipGroup.Intro -> settingsSkipIntro
+    com.tmplayer.online.SkipGroup.Credits -> settingsSkipCredits
+    com.tmplayer.online.SkipGroup.Preview -> settingsSkipPreview
+}
+
+internal fun com.tmplayer.i18n.Strings.skipModeName(mode: com.tmplayer.online.SkipMode): String = when (mode) {
+    com.tmplayer.online.SkipMode.Ask -> settingsSkipModeAsk
+    com.tmplayer.online.SkipMode.Auto -> settingsSkipModeAuto
+    com.tmplayer.online.SkipMode.Off -> commonOff
+}
+
+internal fun com.tmplayer.i18n.Strings.skipModeDetail(mode: com.tmplayer.online.SkipMode): String = when (mode) {
+    com.tmplayer.online.SkipMode.Ask -> settingsSkipModeAskDetail
+    com.tmplayer.online.SkipMode.Auto -> settingsSkipModeAutoDetail
+    com.tmplayer.online.SkipMode.Off -> settingsSkipModeOffDetail
 }

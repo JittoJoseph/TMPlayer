@@ -44,6 +44,10 @@ fun FloatingWindow(
      * screen over the player (a full-screen [ChoiceSheet]); it pads itself clear of a cutout.
      */
     immersive: Boolean = false,
+    /** A panel with a field: the window shrinks above the on-screen keyboard rather than sitting under it. */
+    resizeForKeyboard: Boolean = false,
+    /** Dim what is behind; off for a popover that draws its own scrim ([com.tmplayer.ui.components.ChoicePopover]). */
+    dim: Boolean = true,
     content: @Composable BoxWithConstraintsScope.() -> Unit,
 ) {
     Dialog(
@@ -53,8 +57,14 @@ fun FloatingWindow(
         val view = LocalView.current
         val window = (view.parent as? DialogWindowProvider)?.window
         SideEffect {
-            window?.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
-            window?.setDimAmount(Floating.SCRIM_ALPHA)
+            if (dim) {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                window?.setDimAmount(Floating.SCRIM_ALPHA)
+            } else {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            }
+            @Suppress("DEPRECATION")
+            if (resizeForKeyboard) window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             if (immersive && window != null) {
                 // Cutouts are Android 9's; an older phone has none to draw under.
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {

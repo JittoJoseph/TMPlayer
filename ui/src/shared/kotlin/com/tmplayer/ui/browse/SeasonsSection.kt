@@ -1,5 +1,6 @@
 package com.tmplayer.ui.browse
 
+import com.tmplayer.data.PlayPolicy
 import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -38,6 +39,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -53,8 +55,10 @@ import com.tmplayer.online.MetaExtras
 import com.tmplayer.online.MetaInfo
 import com.tmplayer.online.MetaKind
 import com.tmplayer.online.OnlineMetadata
+import com.tmplayer.ui.components.EdgeStep
 import com.tmplayer.ui.components.MediaArt
 import com.tmplayer.ui.components.ProgressLine
+import com.tmplayer.ui.components.dropStaleRepeats
 import com.tmplayer.ui.components.TileBadgeInset
 import com.tmplayer.ui.components.rememberCover
 import com.tmplayer.ui.icons.TmIcons
@@ -93,6 +97,8 @@ fun SeasonsSection(
     extras: MetaExtras?,
     onOpenItem: ((MediaItem) -> Unit)?,
     modifier: Modifier = Modifier,
+    /** The episode list's widest; a wide desktop page lets it run the width of its column. */
+    listMax: androidx.compose.ui.unit.Dp = 860.dp,
 ) {
     val s = LocalStrings.current
     val tv = !isTouch()
@@ -111,19 +117,27 @@ fun SeasonsSection(
         value = found
     }
     val today = remember { LocalDate.now().toString() }
-    val seasons = remember(series, extras, today) {
-        EpisodeGuide.seasons(series, extras?.seasonList.orEmpty(), extras?.nextEpisode, today)
+    // The provider's seasons only where the chats' episodes sit in them: another show of the same
+    // name, or a release numbered another way, would call everything missing.
+    val numbering = remember(series, extras) { EpisodeGuide.numbering(series, extras) }
+    val listedSeasons = remember(series, numbering) {
+        numbering.seasons.takeIf { EpisodeGuide.agrees(series, it) }.orEmpty()
+    }
+    val seasons = remember(series, listedSeasons, numbering, today) {
+        EpisodeGuide.seasons(series, listedSeasons, numbering.next, today)
     }
     // A lone episode with nothing else to say: the page already shows it.
-    if (seasons.isEmpty() || (series == null && extras?.seasonList.isNullOrEmpty())) return
+    if (seasons.isEmpty() || (series == null && numbering.seasons.isEmpty())) return
 
     val start = parsed.season ?: meta?.episode?.season ?: seasons.firstOrNull { it.state == EpisodeGuide.State.InChat }?.number ?: seasons.first().number
     var selected by remember(item.id) { mutableIntStateOf(start) }
     val online = OnlineMetadata.current
-    val listed by produceState(meta?.let { online?.peekSeason(it, selected) }, meta, selected) {
-        value = if (meta == null || online == null) null else withContext(Dispatchers.IO) { online.season(meta, selected) }
+    val listed by produceState(meta?.let { online?.peekSeason(it, selected, numbering.split) }, meta, selected, numbering.split) {
+        value = if (meta == null || online == null) null else withContext(Dispatchers.IO) { online.season(meta, selected, numbering.split) }
     }
-    val episodes = remember(selected, series, listed, today) { EpisodeGuide.episodes(selected, series, listed, today) }
+    val episodes = remember(selected, series, listed, listedSeasons, today) {
+        EpisodeGuide.episodes(selected, series, listed, today, listedSeasons.firstOrNull { it.number == selected }, numbering.next)
+    }
 
     Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -132,15 +146,20 @@ fun SeasonsSection(
         }
         statusLine(extras, s)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Tone.muted) }
 
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            seasons.forEach { season ->
-                SeasonChip(season, chosen = season.number == selected, tv = tv) { selected = season.number }
+        // 18 listed seasons are wider than the screen: under the remote a chip is brought in at
+        // once and just far enough, as the show page's tabs are ([SeasonTabs]).
+        EdgeStep(start = 24.dp, end = 24.dp, enabled = tv) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                seasons.forEach { season ->
+                    SeasonChip(season, chosen = season.number == selected, tv = tv) { selected = season.number }
+                }
             }
         }
         // Said plainly, in the caution colour: a gap in a season reads as the app losing episodes
         // unless something says they were never posted here. Upcoming ones are not missing.
         val missing = episodes.count { it.state == EpisodeGuide.State.Missing }
-        if (missing > 0) {
+        // The Play build never asks anyone to post the missing episodes, and says nothing of them.
+        if (showsMissingAsk(missing)) {
             Row(
                 Modifier
                     .clip(RoundedCornerShape(Corner.Medium))
@@ -153,10 +172,10 @@ fun SeasonsSection(
                 Text(s.detailMissingCount(missing), style = MaterialTheme.typography.bodyMedium, color = Tone.text)
             }
         } else if (seasons.any { it.state != EpisodeGuide.State.InChat }) {
-            Text(s.detailNotInChatHint, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
+            com.tmplayer.ui.components.DismissibleNote(com.tmplayer.data.CardIds.NOTE_NOT_IN_CHAT, s.detailNotInChatHint)
         }
 
-        Column(Modifier.widthIn(max = 860.dp), verticalArrangement = Arrangement.spacedBy(if (tv) 8.dp else 4.dp)) {
+        Column(Modifier.widthIn(max = listMax).dropStaleRepeats(), verticalArrangement = Arrangement.spacedBy(if (tv) 8.dp else 4.dp)) {
             episodes.forEach { episode ->
                 GuideRow(
                     episode = episode,
@@ -188,7 +207,7 @@ private fun statusLine(extras: MetaExtras?, s: com.tmplayer.i18n.Messages): Stri
 }
 
 /** A provider's `2026-10-14` in the UI language's own way of writing a date. */
-private fun day(iso: String, s: com.tmplayer.i18n.Messages): String =
+fun day(iso: String, s: com.tmplayer.i18n.Messages): String =
     runCatching { s.formatter.date(LocalDate.parse(iso).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()) }.getOrDefault(iso)
 
 /**
@@ -217,6 +236,8 @@ private fun SeasonChip(season: EpisodeGuide.Season, chosen: Boolean, tv: Boolean
             .semantics {
                 role = Role.Tab
                 this.selected = chosen
+                // A season the chat holds nothing of: said as unavailable, not just drawn faint.
+                if (!usable) disabled()
             }
             .then(if (usable) Modifier.clickable(interactionSource = interactions, indication = null, onClick = onSelect) else Modifier)
             .padding(horizontal = if (tv) 20.dp else 16.dp, vertical = if (tv) 10.dp else 8.dp),
@@ -279,13 +300,14 @@ private fun GuideRow(
                     else -> Tone.surface
                 },
             )
-            .border(1.dp, if (current && !focused) Tone.accent.copy(alpha = 0.5f) else if (focused) Color.Transparent else Tone.outline, shape)
+            .border(1.dp, if (current && !focused) Tone.accent.copy(alpha = 0.5f) else if (focused) Color.Transparent else Tone.buttonEdge, shape)
             .focusRing(focused, shape)
             .then(
                 if (onOpen != null) {
                     Modifier.clickable(
                         interactionSource = interactions,
                         indication = if (tv) null else androidx.compose.foundation.LocalIndication.current,
+                        role = Role.Button,
                         onClick = onOpen,
                     )
                 } else {
@@ -306,9 +328,15 @@ private fun GuideRow(
             // The episode's own still from the show's season listing, else the episode file's own
             // match, which is the same show and episode. Never the show's backdrop: a column of one
             // picture tells the episodes apart less than Telegram's frames, which stay underneath.
-            if (inChat != null) MediaArt(inChat.item.miniThumbnail, inChat.item.thumbnailFileId, Modifier.fillMaxSize(), cover = rememberCover(inChat.item), compactCover = true, showCoverTitle = false)
-            val own = inChat?.takeIf { episode.meta?.stillUrl == null }?.let { rememberMeta(it.item) }
-            EpisodeStill(episode.meta?.stillUrl ?: own?.episode?.stillUrl, Modifier.fillMaxSize())
+            // An 18+ episode in the chat is its blurred minithumbnail until revealed (LG7), the still included.
+            val hidden = inChat?.item?.let { com.tmplayer.ui.components.SensitiveGate.hidden(it) } == true
+            if (hidden && inChat != null) {
+                com.tmplayer.ui.components.SensitiveCover(inChat.item.miniThumbnail, Modifier.fillMaxSize())
+            } else {
+                if (inChat != null) MediaArt(inChat.item.miniThumbnail, inChat.item.thumbnailFileId, Modifier.fillMaxSize(), cover = rememberCover(inChat.item), compactCover = true, showCoverTitle = false)
+                val own = inChat?.takeIf { episode.meta?.stillUrl == null }?.let { rememberMeta(it.item) }
+                EpisodeStill(episode.meta?.stillUrl ?: own?.episode?.stillUrl, Modifier.fillMaxSize())
+            }
             val fraction = if (finished) 1f else point?.fraction ?: 0f
             if (fraction > 0f) {
                 Box(Modifier.matchParentSize().background(Scrims.tileFoot))
@@ -363,3 +391,6 @@ private fun StateBadge(label: String, tint: Color) {
             .padding(horizontal = 8.dp, vertical = 2.dp),
     )
 }
+
+/** The caution line that asks the chat's admin to post missing episodes: every build but Google Play, which says nothing of them. */
+internal fun showsMissingAsk(missing: Int): Boolean = missing > 0 && !PlayPolicy.storeBuild

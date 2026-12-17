@@ -44,7 +44,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.tmplayer.data.DeviceForm
+import com.tmplayer.ui.components.bottomFade
 import com.tmplayer.ui.components.deviceForm
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.nav.BackHandler
@@ -71,6 +73,7 @@ fun TourScreen(
     before: Int = 0,
     groups: List<Int> = listOf(state.pages.size),
     onBackFromFirst: (() -> Unit)? = null,
+    onSkip: (() -> Unit)? = null,
 ) {
     val s = LocalStrings.current
     val form = deviceForm()
@@ -83,7 +86,9 @@ fun TourScreen(
 
     val forward: () -> Unit = { if (!state.next()) onDone() }
     val backward: (() -> Unit)? = if (!state.isFirst) ({ state.back() }) else onBackFromFirst
-    BackHandler { backward?.invoke() ?: onDone() }
+    // Leaving before the last page is a skip: [onSkip] says so (the hint registry counts it), else it ends as done.
+    val skip = onSkip ?: onDone
+    BackHandler { backward?.invoke() ?: skip() }
 
     StepFrame(
         group = s.tourLabel,
@@ -91,7 +96,7 @@ fun TourScreen(
         primary = if (state.isLast) s.setupDone else s.setupNext,
         onPrimary = forward,
         onBack = backward,
-        onSkipAll = if (state.isLast) null else onDone,
+        onSkipAll = if (state.isLast) null else skip,
         modifier = modifier,
         primaryFocus = next,
         onPrimaryFocused = { focusedOn = page },
@@ -123,8 +128,11 @@ fun TourScreen(
                 }
             }
         } else {
+            // The page scrolls under the Back and Next row: its foot melts into the ground while there is more,
+            // so a line is never cut through its middle by a hard edge (phone audit, 2026-11-25).
+            val scroll = rememberScrollState()
             Column(
-                Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                Modifier.fillMaxSize().bottomFade(scroll, 28.dp, Tone.background).verticalScroll(scroll),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 StepHeading(copy.title, body = null)
@@ -142,7 +150,7 @@ fun TourScreen(
                 withFrameNanos { }
                 if (it > 0) delay(FOCUS_RETRY_MS)
                 if (focusedOn == page) return@LaunchedEffect
-                runCatching { next.requestFocus() }
+                val _ = runCatching { next.requestFocus() }
             }
         }
     }
@@ -179,9 +187,11 @@ private fun Picture(page: TourPage, badges: List<androidx.compose.ui.geometry.Of
 /** A number in a filled circle: on the picture and in front of the line it belongs to. */
 @Composable
 private fun Badge(number: String, marked: Boolean) {
+    // As big as its number: a fixed 28 dp disc cut the digit at twice the font (phone audit, 2026-11-25).
+    val disc = with(androidx.compose.ui.platform.LocalDensity.current) { maxOf(BADGE, BADGE.value.sp.toDp()) }
     Box(
         Modifier
-            .size(BADGE)
+            .size(disc)
             .clip(CircleShape)
             .background(if (marked) Tone.accent else Tone.surfaceHigh),
         contentAlignment = Alignment.Center,
@@ -199,3 +209,11 @@ private val BADGE = 28.dp
 
 /** How much of a badge sits outside its mark's corner: most of it, so it touches the circle's edge. */
 private const val OUTSIDE = 0.85f
+
+/** The quick tour on its own: taken from the Tips card on Home, or opened from Settings. */
+@Composable
+fun TourOnly(onDone: () -> Unit, modifier: Modifier = Modifier, onSkip: (() -> Unit)? = null) {
+    val form = deviceForm()
+    val tour = remember(form) { TourProgress(Tour.pages(form)) }
+    TourScreen(tour, onDone = onDone, modifier = modifier, onSkip = onSkip)
+}

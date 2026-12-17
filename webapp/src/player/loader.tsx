@@ -1,14 +1,16 @@
 import { createSignal, onCleanup, onMount, Show } from 'solid-js'
 import { ArrowLeft02Icon } from '@hugeicons/core-free-icons'
-import { answer, keptExtras, keptLogo, loadBackdropLightFirst, loadPoster, type Extras } from '../screens/posters'
+import { answer, askOf, keptExtras, keptLogo, loadBackdropLightFirst, loadPoster, type Extras } from '../screens/posters'
 import { TmdbMark } from '../ui/TmdbMark'
 import { loadThumb } from '../screens/thumbs'
 import { shortLength } from '../screens/VideoList'
-import { clock } from './Chrome'
+import { clock } from './chrome/parts'
 import { t } from '../i18n'
 import { Icon } from '../ui/Icon'
 import { settings } from '../store'
+import { blurredNow } from '../ui/sensitive'
 import type { VideoItem, WatchInfo } from '../tg/types'
+import { dot } from '../ui/dot'
 
 /**
  * The short pre-roll while a video opens, the apps' PlayerLoader: TMDB's wide picture for the
@@ -19,8 +21,10 @@ import type { VideoItem, WatchInfo } from '../tg/types'
  * first frame; a stall or a failure hands over to the status sheet.
  *
  * `stage` is how far the opening has come: 0 reading the file, 1 its head read, 2 able to play.
+ * `rate` is the speed (already in words) of a line that keeps sending too slowly to start yet: the
+ * loader says so and does not blame Telegram (U1); `offline` says it is waiting for the connection.
  */
-export function OpeningLoader(props: { item: VideoItem; info: WatchInfo | null; at: number; stage: number; onClose: () => void }) {
+export function OpeningLoader(props: { item: VideoItem; info: WatchInfo | null; at: number; stage: number; converting?: boolean; rate?: string; offline?: boolean; onClose: () => void }) {
     const item = props.item
     const [art, setArt] = createSignal<string | null>(null)
     const [poster, setPoster] = createSignal<string | null>(null)
@@ -30,7 +34,7 @@ export function OpeningLoader(props: { item: VideoItem; info: WatchInfo | null; 
     let wide = false
     onMount(() => {
         if (item.thumb) loadThumb(item.thumb).then((u) => !wide && setArt(u), () => {})
-        const ask = item.poster
+        const ask = askOf(item)
         if (!ask || !settings().posters) return
         let stop = () => {}
         answer(ask).then(
@@ -63,22 +67,33 @@ export function OpeningLoader(props: { item: VideoItem; info: WatchInfo | null; 
     const title = () => found()?.title || ep()?.show || props.info?.title || item.title
     const line = () => {
         const e = ep()
-        if (e) return [e.code, e.name].filter(Boolean).join('  ·  ')
+        if (e) return [e.code, e.name].filter(Boolean).join(dot)
         const genres = (extras()?.genres ?? []).slice(0, 2).join(', ')
-        return [found()?.year?.toString(), genres, shortLength(item.duration)].filter(Boolean).join('  ·  ')
+        return [found()?.year?.toString(), genres, shortLength(item.duration)].filter(Boolean).join(dot)
     }
     // An episode's own words are not in the poster answer: a show's overview would describe the wrong thing.
     const overview = () => (ep() ? '' : (found()?.overview ?? '').trim())
-    const status = () => (props.stage === 0 ? t('player.loader_reading') : props.at > 0 ? t('player.resuming_from', { time: clock(props.at) }) : t('player.loader_starting'))
+    const status = () =>
+        props.offline
+            ? t('player.offline_waiting')
+            : props.rate
+              ? t('player.caching_rate', { rate: props.rate })
+              : props.stage === 0
+                ? t('player.loader_reading')
+                : props.converting
+                  ? t('web.converting')
+                  : props.at > 0
+                    ? t('player.resuming_from', { time: clock(props.at) })
+                    : t('player.loader_starting')
     const progress = () => [0.12, 0.45, 0.85][Math.min(2, Math.max(0, props.stage))]
 
     return (
-        <div class="pc-loader" classList={{ pictured: !!art() }} role="status" aria-label={status()}>
+        <div class="pc-loader" classList={{ pictured: !!art(), blurred: blurredNow(item) }} role="status" aria-label={status()}>
             <Show when={art()} keyed>
                 {(src) => <img class="pc-loader-art" src={src} alt="" />}
             </Show>
             <div class="pc-loader-scrim" />
-            <button type="button" class="pc-loader-back" aria-label={t('common.back')} onClick={() => props.onClose()}>
+            <button type="button" class="pc-loader-back" aria-label={t('common.back')} title={t('common.back')} onClick={() => props.onClose()}>
                 <Icon icon={ArrowLeft02Icon} size={24} />
             </button>
             <div class="pc-loader-words">

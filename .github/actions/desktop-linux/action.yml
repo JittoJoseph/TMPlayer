@@ -1,8 +1,9 @@
 name: Desktop Linux packages
 description: >
   Tests the desktop app, builds the Linux tarball and AppImage into dist/, and runs the packaged
-  app's --self-test from each of them, so that no package whose natives fail to load can leave CI. Shared by ci.yml and release.yml; the caller checks out,
-  sets up JDK 21 and Gradle, and writes local.properties if the build should carry credentials.
+  app's --self-test from each of them, so that no package whose natives fail to load can leave CI. Shared by desktop-check.yml and release.yml; the caller checks out,
+  sets up JDK 21 and Gradle, runs the linux-natives action (it sets TMPLAYER_LINUX_NATIVES, which
+  the Gradle build reads), and writes local.properties if the build should carry credentials.
 
 inputs:
   version:
@@ -12,6 +13,13 @@ inputs:
 runs:
   using: composite
   steps:
+    # Without the rebuilt natives the jars' own TDLib and libmpv would be packaged, which need
+    # glibc 2.38: fail here, before the tests, not at the floor check an hour later.
+    - name: Require the glibc 2.35 natives
+      shell: bash
+      run: |
+        [ -n "${TMPLAYER_LINUX_NATIVES:-}" ] || { echo "::error::TMPLAYER_LINUX_NATIVES is not set: call .github/actions/linux-natives before this action"; exit 1; }
+
     # The libraries the bundled TDLib, libmpv and JVM load from the system (the same list the
     # PKGBUILD declares), plus the tools for validating the desktop entry and AppStream metadata,
     # and zsync, whose zsyncmake appimagetool calls to write the AppImage's delta update file.
@@ -36,10 +44,10 @@ runs:
       run: desktop/build/compose/binaries/main-release/app/TMPlayer/bin/TMPlayer --self-test
 
     # Raises the alarm if a dependency bump ships a native that needs a newer glibc than the
-    # downloads promise (2.38, from the TDLib and libmpv builds).
+    # downloads promise (glibc 2.35 and libstdc++ 3.4.30, Ubuntu 22.04).
     - name: Check the glibc floor
       shell: bash
-      run: desktop/packaging/linux/glibc-floor.sh desktop/build/compose/binaries/main-release/app/TMPlayer
+      run: desktop/packaging/linux/glibc-floor.sh desktop/build/compose/binaries/main-release/app/TMPlayer ${SATELLITE_DIR:+"$SATELLITE_DIR"}
 
     - name: Fetch appimagetool
       shell: bash
@@ -69,6 +77,22 @@ runs:
       run: |
         # No FUSE on the runner: the AppImage unpacks itself and runs from there instead.
         APPIMAGE_EXTRACT_AND_RUN=1 "dist/TMPlayer-${{ inputs.version }}-x86_64.AppImage" --self-test
+
+    # The runner is Ubuntu 26.04, so the self-tests above would pass even if a library needed
+    # glibc 2.38 again. This runs the glibc floor check and the --self-test of the AppImage and
+    # of the tarball inside a plain Ubuntu 22.04 container (glibc 2.35, libstdc++ 3.4.30, only the
+    # desktop libraries a stock install has), where a native built too new does not load. In
+    # release.yml this step is before the upload that hands the AppImage to the publish job, so a
+    # failure stops the release before anything is published. Locally the same script runs with
+    # CONTAINER_ENGINE=podman; test-floor-gate.sh proves it fails on a GCC 13 library.
+    - name: Self-test on plain Ubuntu 22.04 (glibc 2.35)
+      shell: bash
+      env:
+        CONTAINER_ENGINE: docker
+      run: |
+        ${{ github.action_path }}/plain-linux-check.sh \
+          "dist/TMPlayer-${{ inputs.version }}-x86_64.AppImage" \
+          "dist/TMPlayer-${{ inputs.version }}-linux-x64.tar.xz"
 
     # appimagetool skips the .zsync without a word when zsyncmake is missing, and an AppImage that
     # names a .zsync the release does not carry leaves every updater that reads it with nothing.

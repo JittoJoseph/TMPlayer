@@ -1,6 +1,7 @@
 // What the player keeps on this device: bookmarks (BookmarkCodec's limits), the autoplay switch and
 // the subtitle look, through the page's own storage, so signing out clears them too.
 import { kvRead, kvRemove, kvWrite } from '../store'
+import { DEFAULT_LOOK, sanitiseLook, type SubtitleLook } from './look'
 
 // ---- bookmarks -----------------------------------------------------------------------------
 
@@ -54,9 +55,6 @@ export const renameBookmark = (chatId: number, messageId: number, list: Bookmark
 
 export const deleteBookmark = (chatId: number, messageId: number, list: Bookmark[], id: number) => keep(chatId, messageId, list.filter((b) => b.id !== id))
 
-/** Puts one back where it was (the Undo after a delete). */
-export const restoreBookmark = (chatId: number, messageId: number, list: Bookmark[], b: Bookmark) => keep(chatId, messageId, [...list, b])
-
 // ---- the switches this device keeps ---------------------------------------------------------
 
 /** Autoplay the next episode: on unless turned off (Settings: "Play the next episode automatically"). */
@@ -69,23 +67,32 @@ export function writeAutoplay(on: boolean) {
     else kvWrite(AUTOPLAY_KEY, false)
 }
 
-/** How subtitles look (the app's SubtitleSize, SubtitleColour, SubtitleEdge, SubtitleBox, SubtitlePosition). */
-export interface SubtitleLook {
-    size: 'small' | 'medium' | 'large' | 'extra_large'
-    colour: 'white' | 'yellow' | 'cyan' | 'green' | 'pink'
-    edge: 'outline' | 'shadow' | 'none'
-    /** The box behind the text, as an opacity in percent. */
-    box: 0 | 35 | 60 | 80 | 100
-    position: 'bottom' | 'raised' | 'high'
+/** After a video that is not an episode: play the next one in the chat's order (the apps' "play_chat_order"); off unless turned on. */
+export const CHAT_ORDER_KEY = 'player:chat-order'
+export async function readChatOrder(): Promise<boolean> {
+    return (await kvRead<boolean>(CHAT_ORDER_KEY)) === true
 }
-export const DEFAULT_LOOK: SubtitleLook = { size: 'medium', colour: 'white', edge: 'outline', box: 0, position: 'bottom' }
-export const SIZE_FRACTION = { small: 0.052, medium: 0.065, large: 0.08, extra_large: 0.095 }
-export const COLOUR_HEX = { white: '#FFFFFF', yellow: '#FFE14D', cyan: '#5CE6FF', green: '#7CF08A', pink: '#FF9AE0' }
-export const BOTTOM_FRACTION = { bottom: 0.08, raised: 0.16, high: 0.26 }
+export function writeChatOrder(on: boolean) {
+    if (on) kvWrite(CHAT_ORDER_KEY, true)
+    else kvRemove(CHAT_ORDER_KEY)
+}
+
+/** Keep Repeat on for the next video (the apps' "keep_repeat"); off unless turned on. */
+export const KEEP_REPEAT_KEY = 'player:keep-repeat'
+export async function readKeepRepeat(): Promise<boolean> {
+    return (await kvRead<boolean>(KEEP_REPEAT_KEY)) === true
+}
+export function writeKeepRepeat(on: boolean) {
+    if (on) kvWrite(KEEP_REPEAT_KEY, true)
+    else kvRemove(KEEP_REPEAT_KEY)
+}
+
+// How subtitles look and what the look comes to in sizes and colours is look.ts (pure, so it is tested alone).
+export { BOTTOM_FRACTION, COLOUR_HEX, DEFAULT_LOOK, SIZE_FRACTION, type SubtitleLook } from './look'
 const LOOK_KEY = 'player:subtitle-look'
+/** The stored look, with anything missing, wrong typed or out of range read as the default (look.ts sanitiseLook). */
 export async function readLook(): Promise<SubtitleLook> {
-    const saved = await kvRead<Partial<SubtitleLook>>(LOOK_KEY)
-    return { ...DEFAULT_LOOK, ...(saved ?? {}) }
+    return sanitiseLook(await kvRead<unknown>(LOOK_KEY))
 }
 export function writeLook(look: SubtitleLook) {
     if (JSON.stringify(look) === JSON.stringify(DEFAULT_LOOK)) kvRemove(LOOK_KEY)

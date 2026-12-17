@@ -26,14 +26,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -64,6 +67,7 @@ import com.tmplayer.data.PinHash
 import com.tmplayer.data.SettingsStore
 import com.tmplayer.i18n.L
 import com.tmplayer.ui.components.deviceForm
+import com.tmplayer.ui.components.liveMessage
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.nav.BackHandler
@@ -110,6 +114,77 @@ fun PinPad(
     showForgot: Boolean = purpose == PinPurpose.Check,
     /** The app's mark and name over the lock: the pad that stands in for the whole app at its opening. */
     brand: Boolean = false,
+    /**
+     * A fingerprint or face for the app lock's own pad (WP-41), and what an unlock by it does. Only
+     * here: the checker overload below (profile PINs) has no way to take one, and nor has any other
+     * pad of the app lock's PIN (Settings, signing out, Remove the PIN, the kids lock), which leave it
+     * null. Null until the lock and the opt-in have been read, so nothing is offered before then.
+     */
+    biometric: BiometricUnlock? = null,
+    onBiometric: (() -> Unit)? = null,
+) {
+    val checker = remember(settings) { SettingsPinChecker(settings) }
+    PinPadBody(checker, purpose, title, onDone, onCancel, modifier, showForgot, brand, biometric, onBiometric)
+}
+
+/**
+ * Where a [PinPad] checks a PIN: the app lock's ([SettingsPinChecker]) or a profile's
+ * ([ProfilePinChecker], HX88). Each keeps its own count of wrong PINs and its own wait.
+ */
+interface PinChecker {
+    /** The [PinClock] time until which wrong PINs from before the pad opened still make it wait, 0 for none. */
+    suspend fun waitUntil(): Long
+
+    suspend fun check(pin: String): PinCheck
+
+    /** How many more wrong PINs are free before a wait, after [attempts]. */
+    fun freeLeft(attempts: PinAttempts): Int
+
+    /** The line on the only way back from a forgotten PIN, or null for the app lock's own. */
+    val forgot: String? get() = null
+}
+
+/** The app lock's PIN in [SettingsStore], with its back-off. */
+class SettingsPinChecker(private val settings: SettingsStore) : PinChecker {
+    override suspend fun waitUntil(): Long {
+        val attempts = runCatching { settings.pinAttemptsNow() }.getOrDefault(PinAttempts())
+        return if (attempts.waitMs(PinClock.now()) > 0) attempts.waitUntil else 0L
+    }
+
+    override suspend fun check(pin: String): PinCheck = settings.checkPin(pin)
+
+    override fun freeLeft(attempts: PinAttempts): Int = attempts.freeLeft
+}
+
+/**
+ * [PinPad] over any [checker]; with [PinPurpose.Choose] the checker is never asked and may be
+ * null. Everything else is as the app lock's pad.
+ */
+@Composable
+fun PinPad(
+    checker: PinChecker?,
+    purpose: PinPurpose,
+    title: String,
+    onDone: (pin: String) -> Unit,
+    onCancel: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    showForgot: Boolean = purpose == PinPurpose.Check,
+    brand: Boolean = false,
+) = PinPadBody(checker, purpose, title, onDone, onCancel, modifier, showForgot, brand, biometric = null, onBiometric = null)
+
+/** The pad itself; [biometric] is only ever given by the app lock's own overload above. */
+@Composable
+private fun PinPadBody(
+    checker: PinChecker?,
+    purpose: PinPurpose,
+    title: String,
+    onDone: (pin: String) -> Unit,
+    onCancel: (() -> Unit)?,
+    modifier: Modifier,
+    showForgot: Boolean,
+    brand: Boolean,
+    biometric: BiometricUnlock?,
+    onBiometric: (() -> Unit)?,
 ) {
     val s = LocalStrings.current
     val scope = rememberCoroutineScope()
@@ -121,14 +196,27 @@ fun PinPad(
     var waitUntil by remember { mutableLongStateOf(0L) }
     var now by remember { mutableLongStateOf(PinClock.now()) }
     val waiting = waitUntil > now
+    // The fingerprint (WP-41): only while checking the app lock's PIN, only when both the prompt and the
+    // way to act on its success were given.
+    val bio = if (purpose == PinPurpose.Check && biometric != null && onBiometric != null) biometric else null
+    var bioReady by remember(bio) { mutableStateOf(false) }
+    var bioBusy by remember(bio) { mutableStateOf(false) }
+    var bioAuto by remember(bio) { mutableStateOf(false) }
+    val onBio by rememberUpdatedState(onBiometric)
     // A keypad's taps, and the verdict felt before it is read (HAPTICS-PLAN rows 10 to 12).
     val haptic = com.tmplayer.ui.components.rememberHaptics()
 
-    // A wait earned before this pad opened is still a wait.
-    LaunchedEffect(purpose) {
-        if (purpose != PinPurpose.Check) return@LaunchedEffect
-        val attempts = runCatching { settings.pinAttemptsNow() }.getOrDefault(PinAttempts())
-        if (attempts.waitMs(PinClock.now()) > 0) waitUntil = attempts.waitUntil
+    // A wait earned before this pad opened is still a wait. Until it has been read the pad does not know
+    // whether it is waiting, so nothing that skips the PIN (a fingerprint, WP-41) is offered before.
+    var waitRead by remember(purpose, checker) { mutableStateOf(false) }
+    LaunchedEffect(purpose, checker) {
+        if (purpose != PinPurpose.Check || checker == null) {
+            waitRead = true
+            return@LaunchedEffect
+        }
+        val until = runCatching { checker.waitUntil() }.getOrDefault(0L)
+        if (until > PinClock.now()) waitUntil = until
+        waitRead = true
     }
     // The countdown, a second at a time, and the keys back once it runs out.
     LaunchedEffect(waitUntil) {
@@ -140,6 +228,36 @@ fun PinPad(
         if (waitUntil != 0L) message = null
         waitUntil = 0L
     }
+
+    // Whether a fingerprint can be tried now: never while the pad waits out wrong PINs, or while one is being checked.
+    fun askBiometric() {
+        val b = bio ?: return
+        // Read from the state as it is now, not as it was when the composition ran: a wait found in this
+        // very frame (the read of the stored wait) must already stop the prompt.
+        if (!bioReady || !waitRead || waitUntil > now || busy || bioBusy) return
+        bioBusy = true
+        b.prompt(
+            onSuccess = {
+                bioBusy = false
+                // A wait that began meanwhile still holds: the PIN's back-off is not for a sensor to skip.
+                if (waitUntil <= now) onBio?.invoke()
+            },
+            onEnd = { bioBusy = false },
+        )
+    }
+    // Read each time the pad opens: a sensor can be enrolled or removed between two openings. A read
+    // that fails is "not available", never "available".
+    LaunchedEffect(bio) { bioReady = bio != null && runCatching { bio.available() }.getOrDefault(false) }
+    // Once, when the pad first shows with a ready sensor and nothing typed or waiting; after a cancel the button is there.
+    LaunchedEffect(bioReady, waitRead, waiting) {
+        if (bioReady && waitRead && waitUntil <= now && !bioAuto) {
+            bioAuto = true
+            askBiometric()
+        }
+    }
+    // A wait takes the prompt down; the pad leaving takes it down too.
+    LaunchedEffect(waiting) { if (waiting) bio?.cancel() }
+    DisposableEffect(bio) { onDispose { bio?.cancel() } }
 
     fun submit(pin: String) {
         when (purpose) {
@@ -166,7 +284,10 @@ fun PinPad(
                 busy = true
                 scope.launch {
                     // The hash is deliberately slow; off the thread drawing the keys.
-                    val verdict = withContext(Dispatchers.Default) { settings.checkPin(pin) }
+                    val verdict = withContext(Dispatchers.Default) {
+                        // No checker where a PIN is asked: refused (fail closed), never let through.
+                        runCatching { (checker ?: RefusingChecker).check(pin) }.getOrElse { PinCheck.Wrong(PinAttempts()) }
+                    }
                     busy = false
                     entered = ""
                     when (verdict) {
@@ -181,7 +302,7 @@ fun PinPad(
                                 waitUntil = verdict.attempts.waitUntil
                                 message = null
                             } else {
-                                message = s.lockWrong(left = verdict.attempts.freeLeft)
+                                message = s.lockWrong(left = checker?.freeLeft(verdict.attempts) ?: verdict.attempts.freeLeft)
                             }
                         }
                         is PinCheck.Waiting -> {
@@ -197,6 +318,8 @@ fun PinPad(
 
     fun press(digit: Char) {
         if (busy || waiting || entered.length >= PinHash.LENGTH) return
+        // A digit typed is the PIN's way chosen: the fingerprint prompt gets out of the way.
+        if (bioBusy) bio?.cancel()
         haptic(com.tmplayer.ui.components.Haptic.KeyTap)
         entered += digit
         if (entered.length == PinHash.LENGTH) submit(entered)
@@ -219,8 +342,8 @@ fun PinPad(
     LaunchedEffect(Unit) {
         withFrameNanos { }
         when (form) {
-            DeviceForm.Tv -> runCatching { keyFocus.requestFocus() }
-            DeviceForm.Desktop -> runCatching { padFocus.requestFocus() }
+            DeviceForm.Tv -> { val _ = runCatching { keyFocus.requestFocus() } }
+            DeviceForm.Desktop -> { val _ = runCatching { padFocus.requestFocus() } }
             DeviceForm.Phone -> Unit
         }
     }
@@ -229,6 +352,9 @@ fun PinPad(
         waiting -> waitWords(waitUntil - now)
         else -> message
     }
+    // What a screen reader says: a wrong PIN as it appears, and a wait once, as it starts, not the
+    // countdown's every second (the words on screen move, the spoken ones stay fixed per wait).
+    val spoken = if (waiting) remember(waitUntil) { shown } else shown
     val heading = when {
         purpose == PinPurpose.Choose && first != null -> s.lockRepeatPin
         else -> title
@@ -282,7 +408,10 @@ fun PinPad(
                 color = if (waiting) Tone.caution else Tone.danger,
                 textAlign = TextAlign.Center,
                 minLines = 2,
-                modifier = Modifier.padding(top = 12.dp, bottom = 8.dp),
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 8.dp)
+                    .liveMessage()
+                    .semantics { if (waiting) contentDescription = spoken.orEmpty() },
             )
         }
         // Always 1 2 3 from the left, as a phone's dialler and every number pad are, also in Arabic
@@ -321,10 +450,17 @@ fun PinPad(
             }
           }
         }
+        val biometricButton: @Composable () -> Unit = {
+            if (bio != null && bioReady && waitRead && !waiting) {
+                TextButton(onClick = { askBiometric() }, enabled = enabled && !bioBusy) {
+                    Text(s.lockUseBiometric)
+                }
+            }
+        }
         val forgot: @Composable () -> Unit = {
             if (showForgot) {
                 Text(
-                    s.lockForgot,
+                    checker?.forgot ?: s.lockForgot,
                     style = MaterialTheme.typography.bodySmall,
                     color = Tone.muted,
                     textAlign = TextAlign.Center,
@@ -349,6 +485,7 @@ fun PinPad(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         header()
+                        biometricButton()
                         forgot()
                     }
                     keys()
@@ -363,6 +500,7 @@ fun PinPad(
                 ) {
                     header()
                     keys()
+                    biometricButton()
                     forgot()
                 }
             }

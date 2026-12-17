@@ -3,12 +3,21 @@
 // from the clusters around the moment playing, a minute ahead, only while one of them is shown.
 import { kvRead, kvRemove, kvWrite } from '../store'
 import { t } from '../i18n'
-import type { TgFile } from '../stream/reader'
+import type { MediaFile } from '../stream/reader'
 import { clustersFor, readCluster, readMkvIndex, type MkvIndex, type MkvSubTrack, type SubLine } from './mkvsubs'
 
 /** Seconds of lines kept ready behind and ahead of the moment playing. */
 const BEHIND = 3
 const AHEAD = 60
+/**
+ * A read that waits behind playback's own where the file can (TgFile.peek); a joined file (pieces, a
+ * ZIP) reads as it always does.
+ */
+function peek(file: MediaFile, start: number, end: number): Promise<Uint8Array> {
+    const quiet = (file as { peek?: (s: number, e: number) => Promise<Uint8Array> }).peek
+    return quiet ? quiet.call(file, start, end) : file.read(start, end)
+}
+
 /** Clusters read at once: playback's own reads go first (TgFile.peek). */
 const PARALLEL = 2
 /** The language last chosen from a file's own tracks ("" for off), so the next video starts with it. */
@@ -75,15 +84,15 @@ export class EmbeddedSubtitles {
     private blank = ''
 
     private constructor(
-        private readonly file: TgFile,
+        private readonly file: MediaFile,
         private readonly video: HTMLVideoElement,
         private readonly index: MkvIndex,
         private readonly onCues: () => void,
     ) {}
 
     /** The text tracks of a Matroska file, or null for any other file or one without them. */
-    static async open(file: TgFile, video: HTMLVideoElement, onCues: () => void): Promise<EmbeddedSubtitles | null> {
-        const index = await readMkvIndex((s, e) => file.peek(s, e), file.size).catch((e) => {
+    static async open(file: MediaFile, video: HTMLVideoElement, onCues: () => void): Promise<EmbeddedSubtitles | null> {
+        const index = await readMkvIndex((s, e) => peek(file, s, e), file.size).catch((e) => {
             console.warn('[subs] could not read the track list', e)
             return null
         })
@@ -133,7 +142,9 @@ export class EmbeddedSubtitles {
         for (const el of this.elements.values()) el.track.mode = 'disabled'
         const wanted = await kvRead<string>(LANGUAGE_KEY).catch(() => undefined)
         if (this.closed) return
-        const pick = this.choose(tracks, wanted)
+        // A subtitle already up (the online one brought back for this video, a file of their own) stays.
+        const taken = Array.from(this.video.textTracks).some((tt) => (tt.kind === 'subtitles' || tt.kind === 'captions') && tt.mode === 'showing')
+        const pick = taken ? null : this.choose(tracks, wanted)
         if (pick) this.show(pick.number)
         this.settling = performance.now() + 300
         this.video.textTracks.addEventListener('change', this.onChange)
@@ -201,7 +212,7 @@ export class EmbeddedSubtitles {
     private async readOne(pos: number) {
         const wanted = new Map(this.index.tracks.filter((tr) => this.elements.has(tr.number)).map((tr) => [tr.number, tr]))
         try {
-            const lines = await readCluster((s, e) => this.file.peek(s, e), pos, this.file.size, this.index, wanted)
+            const lines = await readCluster((s, e) => peek(this.file, s, e), pos, this.file.size, this.index, wanted)
             if (this.closed) return
             this.done.add(pos)
             this.add(lines)

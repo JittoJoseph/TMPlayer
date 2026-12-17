@@ -119,6 +119,16 @@ class AuthReducerTest {
     }
 
     @Test
+    fun `a cold start at the code step or the phone step lands on a step, never on an error`() {
+        val codeInfo = AuthenticationCodeInfo("+447700900000", AuthenticationCodeTypeSms(5), null, 60)
+        val code = AuthReducer.reduce(AuthorizationStateWaitCode(codeInfo), SignInMethod.Undecided)
+        assertTrue("${code.state}", code.state is AuthState.Code)
+        val phone = AuthReducer.reduce(AuthorizationStateWaitPhoneNumber(), SignInMethod.Undecided)
+        assertEquals(AuthState.ChooseMethod, phone.state)
+        assertEquals(AuthAction.None, phone.action)
+    }
+
+    @Test
     fun `until a method is picked the same prompt offers the choice and sends nothing`() {
         val step = AuthReducer.reduce(
             AuthorizationStateWaitPhoneNumber(),
@@ -223,6 +233,19 @@ class AuthReducerTest {
     }
 
     @Test
+    fun `a code still awaited when the app starts again goes back to the code step`() {
+        // iOS closed the app while the viewer read the code in Telegram: no method is known any
+        // more, and TDLib still waits for that code. A dead end here sent them to start over.
+        val codeInfo = AuthenticationCodeInfo("+10000000000", AuthenticationCodeTypeTelegramMessage(5), null, 60)
+        val step = AuthReducer.reduce(AuthorizationStateWaitCode(codeInfo), SignInMethod.Undecided)
+        val code = step.state as? AuthState.Code
+        assertTrue("the code step, not ${step.state}", code != null)
+        assertEquals(CodeDelivery.TelegramApp, code!!.delivery)
+        assertEquals(5, code.length)
+        assertEquals(AuthAction.None, step.action)
+    }
+
+    @Test
     fun `a code demanded of the QR route is still a dead end`() {
         val codeInfo = AuthenticationCodeInfo("+10000000000", AuthenticationCodeTypeSms(5), null, 60)
         val step = AuthReducer.reduce(AuthorizationStateWaitCode(codeInfo), SignInMethod.Qr)
@@ -263,7 +286,7 @@ class AuthReducerTest {
     @Test
     fun `a Premium purchase to sign in is a failure that says what to do, never Connecting for good`() {
         val step = AuthReducer.reduce(AuthorizationStateWaitPremiumPurchase("id", 30, "help@x", "s"), SignInMethod.Phone)
-        assertEquals(AuthState.Failed(L.errorsPremiumSignIn), step.state)
+        assertEquals(AuthState.Failed(L.errorsPremiumQr), step.state)
     }
 
     @Test

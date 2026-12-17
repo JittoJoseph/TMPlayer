@@ -1,5 +1,6 @@
 package com.tmplayer.ui.components
 
+import com.tmplayer.ui.theme.focusEdge
 import androidx.activity.compose.BackHandler
 
 import androidx.compose.foundation.background
@@ -42,6 +43,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
@@ -107,7 +109,7 @@ fun TvSearchField(
     // is removed: press Back and then Down and the remote carries on from here.
     fun stopEditing() {
         keyboard?.hide()
-        runCatching { box.requestFocus() }
+        val _ = runCatching { box.requestFocus() }
         editing = false
     }
 
@@ -119,14 +121,13 @@ fun TvSearchField(
             // Focus has to be as loud here as everywhere else on this screen, where a focused
             // control either fills with Accent or draws a 3dp border.
             .background(if (active) Tone.surfaceHigh else Tone.surface)
-            .border(
-                width = if (active) Focus.Edge else Floating.Border,
-                color = if (active) Tone.accent else Tone.outline,
-                shape = CircleShape,
-            )
+            .then(if (active) Modifier else Modifier.border(Floating.Border, Tone.outline, CircleShape))
+            .focusEdge(active, CircleShape)
             .clickable(
                 interactionSource = interactions,
                 indication = null,
+                // A role for a screen reader (WP-90): the box opens the field, as a button does.
+                role = Role.Button,
             ) { editing = true }
             .padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -144,7 +145,7 @@ fun TvSearchField(
                     if (held.externalChange && focused) {
                         reclaimingFocus = true
                         focusManager.clearFocus(force = true)
-                        runCatching { field.requestFocus() }
+                        val _ = runCatching { field.requestFocus() }
                         reclaimingFocus = false
                     }
                 }
@@ -218,7 +219,7 @@ fun TvSearchField(
                 }
                 LaunchedEffect(Unit) {
                     everFocused = false
-                    runCatching { field.requestFocus() }
+                    val _ = runCatching { field.requestFocus() }
                     keyboard?.show()
                 }
                 BackHandler { stopEditing() }

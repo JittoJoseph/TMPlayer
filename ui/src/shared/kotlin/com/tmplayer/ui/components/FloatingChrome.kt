@@ -1,7 +1,9 @@
 package com.tmplayer.ui.components
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.tmplayer.ui.theme.collectIsFocusVisibleAsState
+import com.tmplayer.ui.theme.Motion
+import com.tmplayer.ui.theme.focusRing
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
@@ -86,6 +88,27 @@ object FloatingChrome {
     val Icon = 48.dp
     val LabelledIcon = 52.dp
 
+    /** A captioned button on the desktop bar: one roomy width for all of them, a gap of [DesktopBarGap] between (user, 2026-11-25). */
+    val DesktopSlot = 88.dp
+    val DesktopBarGap = 12.dp
+
+    /**
+     * The account's picture on the desktop's bar, which has no caption to say who it is, so it is a
+     * size up from the places' 28 dp icons (it was a 22 dp picture in a 28 dp ring, 2026-12-06): a
+     * [Avatar] circle (the ring, a [AvatarGap] of air and the picture, [AvatarPicture]) in a full
+     * [AvatarTarget] touch target, centred on the bar's own centre line. The update dot sits on
+     * the circle's rim at 45 degrees, [AvatarDot] across.
+     */
+    val Avatar = 40.dp
+    val AvatarTarget = 48.dp
+    val AvatarRing = 2.dp
+    val AvatarGap = 2.dp
+    val AvatarPicture = Avatar - (AvatarRing + AvatarGap) * 2
+    val AvatarDot = 9.dp
+
+    /** The desktop chat page's margin from the window's top, foot and start edge, for every floating piece on it. */
+    val DesktopMargin = 16.dp
+
     /** Between the sticky bar and the navigation bar (or the keyboard). */
     val Margin = 12.dp
 
@@ -95,16 +118,31 @@ object FloatingChrome {
     /** Where the round Back button stands, from the status bar and the screen's start edge. */
     val Inset = 12.dp
 
-    val Shadow = 8.dp
+    /** Clear room below the top inset for a 48 dp [PageButton] standing 10 dp down, plus [Gap] under it. */
+    val TopClearance = 10.dp + PageButton + Gap
+
+    val Shadow = com.tmplayer.ui.theme.Floating.Shadow
 
     /** How much a list under a sticky bar pads its end by, the navigation bar not included. */
     fun clearance(compact: Boolean, labelled: Boolean = false): Dp =
         Margin + (if (compact) CompactBar else if (labelled) LabelledBar else Bar) + Gap
 }
 
+/** Test override for [usesFloatingChrome] on JVM where [deviceForm] is fixed to desktop; null in the app. */
+internal val LocalFloatingChromeOverride = androidx.compose.runtime.staticCompositionLocalOf<Boolean?> { null }
+
+/** Test override for top and horizontal status/cutout insets on JVM; null in the app. */
+internal val LocalTopChromeInsetsOverride = androidx.compose.runtime.staticCompositionLocalOf<WindowInsets?> { null }
+
+/** Top and horizontal safe-drawing insets for floating top chrome, honouring [LocalTopChromeInsetsOverride] in tests. */
+@Composable
+internal fun topChromeInsets(): WindowInsets =
+    LocalTopChromeInsetsOverride.current
+        ?: WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+
 /** True on a phone, where pages carry the floating chrome; the television and the desktop keep their own. */
 @Composable
-fun usesFloatingChrome(): Boolean = deviceForm() == DeviceForm.Phone
+fun usesFloatingChrome(): Boolean = LocalFloatingChromeOverride.current ?: (deviceForm() == DeviceForm.Phone)
 
 /**
  * A round floating button: the page's Back, or Close while a selection is on. Over the content, so
@@ -124,8 +162,9 @@ fun FloatingRoundButton(
     active: Boolean = false,
 ) {
     val interactions = remember { MutableInteractionSource() }
-    val fill by androidx.compose.animation.animateColorAsState(if (active) Tone.hero else FloatingTone.menu, label = "roundFill")
-    val tint by androidx.compose.animation.animateColorAsState(if (active) Tone.onHero else Tone.text, label = "roundTint")
+    val focused by interactions.collectIsFocusVisibleAsState()
+    val fill by androidx.compose.animation.animateColorAsState(if (active) Tone.hero else FloatingTone.menu, Motion.standard(Motion.Fast), label = "roundFill")
+    val tint by androidx.compose.animation.animateColorAsState(if (active) Tone.onHero else Tone.text, Motion.standard(Motion.Fast), label = "roundTint")
     // The modifier goes on a Box of its own: a tooltip box puts what it is given on the anchor
     // inside it, so an align() handed to it lined the anchor up within itself and the button
     // stayed at the top start (the detail page's Cast sat over Back that way).
@@ -136,9 +175,9 @@ fun FloatingRoundButton(
                     .pressScale(interactions)
                     .size(size)
                     .shadow(FloatingChrome.Shadow, CircleShape)
-                    .clip(CircleShape)
-                    .background(fill)
+                    .frosted(fill, CircleShape)
                     .border(floatingBorder(), CircleShape)
+                    .focusRing(focused, CircleShape)
                     .clickable(interactionSource = interactions, indication = ripple(), role = Role.Button, onClick = onClick)
                     .semantics {
                         contentDescription = label
@@ -167,7 +206,7 @@ fun FloatingBackButton(
         label = label,
         onClick = onClick,
         modifier = modifier
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .windowInsetsPadding(topChromeInsets())
             .padding(start = FloatingChrome.Inset, top = 10.dp),
         size = size,
         iconSize = iconSize,
@@ -202,22 +241,48 @@ fun FloatingEndButton(
 }
 
 /**
- * The title along the top of a page that has a [FloatingBackButton]: the page's name beside the
- * button, with nothing to press, scrolling away with the list ([scrollBehavior]) and back on the
- * first pull down. The button stays where it is.
+ * [FloatingEndButton] that draws [content] in place of an icon (WP-103): the account's picture at
+ * the top end of the phone's Home and Downloads, where the gear was. The same insets and a full
+ * [FloatingChrome.PageButton] target, with nothing drawn round [content] at rest: the picture keeps
+ * its own outline. [content] is told when the keyboard's focus is on it (a tablet, a Chromebook or
+ * an iPad keyboard), to draw its focus look; a screen reader hears [label], then [onClickLabel].
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FloatingPageTitle(
-    title: @Composable () -> Unit,
-    scrollBehavior: TopAppBarScrollBehavior? = null,
+fun FloatingEndButton(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onClickLabel: String? = null,
+    content: @Composable (focused: Boolean) -> Unit,
 ) {
-    TopAppBar(
-        title = title,
-        // The button's room: it is drawn over the page, not in this bar, so it stays when this goes.
-        navigationIcon = { Spacer(Modifier.width(FloatingChrome.Button + 12.dp)) },
-        scrollBehavior = scrollBehavior,
-    )
+    val interactions = remember { MutableInteractionSource() }
+    val focused by interactions.collectIsFocusVisibleAsState()
+    Box(
+        modifier
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            // The icon button's centre: its 44 dp circle at 12 dp and 10 dp from the corner.
+            .padding(end = FloatingChrome.Inset - 2.dp, top = 8.dp),
+    ) {
+        IconTip(label, side = TipSide.Below) {
+            Box(
+                Modifier
+                    .size(FloatingChrome.PageButton)
+                    .pressScale(interactions)
+                    // No clip: a circle clip sliced the update dot, which sits on the picture's rim
+                    // at the corner of this 48 dp target. The ripple is a circle of the target's
+                    // radius instead, so the press is still round and nothing inside is cut.
+                    .clickable(
+                        interactionSource = interactions,
+                        indication = ripple(bounded = false, radius = FloatingChrome.PageButton / 2),
+                        role = Role.Button,
+                        onClickLabel = onClickLabel,
+                        onClick = onClick,
+                    )
+                    .semantics { contentDescription = label },
+                contentAlignment = Alignment.Center,
+            ) { content(focused) }
+        }
+    }
 }
 
 /**
@@ -249,8 +314,8 @@ fun StickyActionBar(
             (if (fill) Modifier.fillMaxWidth() else Modifier)
                 .height(height)
                 .shadow(FloatingChrome.Shadow, CircleShape)
-                .clip(CircleShape)
-                .background(FloatingTone.menu)
+                // Glass over the page where the page records one ([LocalBackdrop]), as the main bar is.
+                .frosted(FloatingTone.menu, CircleShape)
                 .border(floatingBorder(), CircleShape)
                 // The end buttons sit as far from the pill's round ends as from its top and
                 // bottom, so a pressed or hovered one is concentric with the pill.
@@ -258,6 +323,37 @@ fun StickyActionBar(
             verticalAlignment = Alignment.CenterVertically,
             content = content,
         )
+    }
+}
+
+/**
+ * A row whose children are all as wide as the widest, with [gap] between them, so the centres of
+ * a bar's captioned buttons are evenly spaced whatever each caption's width (a longer word in
+ * another language, a larger font) and the bar reads level. Each child still keeps its own least
+ * width ([FloatingBarIcon]'s slot). Mirrored in a right-to-left layout; the children stand on one
+ * centre line.
+ */
+@Composable
+fun EqualWidthRow(gap: Dp, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    androidx.compose.ui.layout.Layout(content, modifier) { measurables, constraints ->
+        val gapPx = gap.roundToPx()
+        val room = if (constraints.hasBoundedHeight) constraints.maxHeight else androidx.compose.ui.unit.Constraints.Infinity
+        val wide = measurables.maxOfOrNull { it.maxIntrinsicWidth(room) } ?: 0
+        val width = if (constraints.hasBoundedWidth && measurables.isNotEmpty()) {
+            // Never wider than the row has room for: the children then share what there is.
+            minOf(wide, ((constraints.maxWidth - gapPx * (measurables.size - 1)) / measurables.size).coerceAtLeast(0))
+        } else wide
+        val fixed = androidx.compose.ui.unit.Constraints(minWidth = width, maxWidth = width, minHeight = 0, maxHeight = constraints.maxHeight)
+        val placeables = measurables.map { it.measure(fixed) }
+        val height = (placeables.maxOfOrNull { it.height } ?: 0).coerceIn(constraints.minHeight, constraints.maxHeight)
+        val total = (width * placeables.size + gapPx * (placeables.size - 1).coerceAtLeast(0)).coerceIn(constraints.minWidth, constraints.maxWidth)
+        layout(total, height) {
+            var x = 0
+            for (placeable in placeables) {
+                placeable.placeRelative(x, (height - placeable.height) / 2)
+                x += width + gapPx
+            }
+        }
     }
 }
 
@@ -292,16 +388,18 @@ fun FloatingBarIcon(
     glyph: (@Composable () -> Unit)? = null,
     /** The desktop's key for it, shown in its tooltip. */
     shortcut: String? = null,
+    /** The least width of a captioned button; equal across a bar that gives every button the same. */
+    slotWidth: Dp = FloatingChrome.LabelledIcon,
 ) {
     val interactions = remember { MutableInteractionSource() }
     val ink = if (enabled) tint else tint.copy(alpha = 0.38f)
     // A glyph alone is named in a tooltip ([IconTip]); one with its caption already says what it
     // is, and has a tooltip only for the desktop's key.
     if (caption != null && shortcut == null) {
-        BarIconBody(icon, label, onClick, modifier, ink, checked, enabled, caption, glyph, interactions)
+        BarIconBody(icon, label, onClick, modifier, ink, checked, enabled, caption, glyph, interactions, slotWidth)
     } else {
         IconTip(label, modifier, shortcut = shortcut) {
-            BarIconBody(icon, label, onClick, Modifier, ink, checked, enabled, caption, glyph, interactions)
+            BarIconBody(icon, label, onClick, Modifier, ink, checked, enabled, caption, glyph, interactions, slotWidth)
         }
     }
 }
@@ -318,13 +416,16 @@ private fun BarIconBody(
     caption: String?,
     glyph: (@Composable () -> Unit)?,
     interactions: MutableInteractionSource,
+    slotWidth: Dp,
 ) {
+    val focused by interactions.collectIsFocusVisibleAsState()
     Box(
         modifier
-            .then(if (caption == null) Modifier.size(FloatingChrome.Icon) else Modifier.height(FloatingChrome.LabelledIcon).widthIn(min = FloatingChrome.LabelledIcon))
+            .then(if (caption == null) Modifier.size(FloatingChrome.Icon) else Modifier.height(FloatingChrome.LabelledIcon).widthIn(min = slotWidth))
             .pressScale(interactions)
             // A pill like the bar round it, so its ends follow the bar's at the same inset.
             .clip(CircleShape)
+            .focusRing(focused, CircleShape)
             .clickable(interactionSource = interactions, indication = ripple(), enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics {
                 contentDescription = label

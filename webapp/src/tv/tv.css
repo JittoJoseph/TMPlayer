@@ -6,6 +6,9 @@
  * Tv.SafeH 48 and SafeV 27 keep everything inside the overscan; the focus is a fill or a ring
  * in the accent, drawn whenever the remote was the last thing used ([data-tv-keys]); nothing moves
  * on hover.
+ *
+ * Unit: --dp, every size in this sheet. player/player-tv.css writes the same dp as --u. No text is
+ * under 14 dp (src/screens/tvTextFloor.test.ts reads both sheets in either unit).
  */
 html[data-form=tv] {
   --dp: min(calc(100vw / 960), calc(100vh / 540));
@@ -26,7 +29,7 @@ html[data-form=tv][data-theme=light] {
   --on-focus-fill: var(--on-accent-container);
 }
 html[data-form=tv] body { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
-html[data-form=tv] .small { font-size: calc(var(--dp) * 12); line-height: calc(var(--dp) * 16); }
+html[data-form=tv] .small { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
 
 /* The focus: off until a key (a mouse press takes it away), then a ring on anything without a look of its own. */
 html[data-form=tv] :focus, html[data-form=tv] :focus-visible { outline: none; }
@@ -46,33 +49,86 @@ html[data-form=tv] .offline-line { bottom: var(--tv-safe-v); }
 .tv-bar {
   position: fixed; z-index: 5; top: 0; left: 0; right: 0; height: var(--tv-bar-h);
   padding: var(--tv-safe-v) var(--tv-end) 0 var(--tv-safe-h);
-  background: var(--bg); transition: background-color var(--fast);
+  background: var(--bg); transition: background-color var(--fast) var(--ease);
 }
 .tv-bar.over-art { background: transparent; }
 .tv-bar-row { display: flex; align-items: center; gap: calc(var(--dp) * 18); height: calc(var(--dp) * 48); }
-.tv-tabs { flex: 1; display: flex; align-items: center; gap: calc(var(--dp) * 6); min-width: 0; }
+/* The tabs keep their own width (flex 1 0 auto): when the bar is full, the name chip gives way, not a tab sliding under Choose chats. */
+.tv-tabs { flex: 1 0 auto; display: flex; align-items: center; gap: calc(var(--dp) * 6); }
 .tv-tab {
   display: inline-flex; align-items: center; gap: calc(var(--dp) * 8); height: calc(var(--dp) * 40);
   padding: 0 calc(var(--dp) * 14); border-radius: 999px; white-space: nowrap;
   font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); font-weight: 500;
   color: var(--muted); text-decoration: none;
-  transition: transform var(--fast) var(--ease), background-color var(--fast), color var(--fast);
+  transition: transform var(--fast) var(--ease), background-color var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .tv-tab .icon { width: calc(var(--dp) * 20); height: calc(var(--dp) * 20); }
 .tv-tab[aria-current] { color: var(--fg); font-weight: 600; }
 html[data-tv-keys] .tv-tab:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); font-weight: 600; transform: scale(var(--focus-scale)); }
+/* Choose chats: a round button at the bar's end, as the fullscreen toggle's colours. */
+.tv-choose {
+  flex: none; width: calc(var(--dp) * 40); height: calc(var(--dp) * 40); border-radius: 50%;
+  display: grid; place-items: center; color: var(--muted); text-decoration: none;
+  transition: transform var(--fast) var(--ease), background-color var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+.tv-choose .icon { width: calc(var(--dp) * 20); height: calc(var(--dp) * 20); }
+html[data-tv-keys] .tv-choose:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); transform: scale(var(--focus-scale)); }
+html[data-theme=light][data-tv-keys] .tv-choose:focus { box-shadow: 0 0 0 calc(var(--dp) * 2) var(--accent); }
 /* The account's picture: a thin ring in the accent while Settings is shown; under the remote a
    wider ring a little way out, with a halo of the page's own ground so it reads over the carousel. */
 .tv-picture {
   flex: none; width: calc(var(--dp) * 40); height: calc(var(--dp) * 40); border-radius: 50%;
   display: grid; place-items: center; background: var(--surface-high); color: var(--fg); text-decoration: none;
-  font-size: calc(var(--dp) * 16); font-weight: 600; transition: transform var(--fast) var(--ease), box-shadow var(--fast);
+  font-size: calc(var(--dp) * 16); font-weight: 600; transition: transform var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
 }
+/* The picture and its menu share one box that adds none of its own: the bar's gap still spaces them. */
+.tv-account { display: contents; }
+.tv-picture { border: 0; padding: 0; cursor: pointer; font-family: inherit; }
+.tv-menu {
+  position: absolute; z-index: 6; top: calc(var(--tv-safe-v) + var(--dp) * 56); left: var(--tv-safe-h);
+  width: calc(var(--dp) * 440); max-width: calc(100vw - var(--tv-safe-h) * 2); box-sizing: border-box;
+  display: flex; flex-direction: column; gap: calc(var(--dp) * 12);
+  padding: calc(var(--dp) * 20) calc(var(--dp) * 24); border-radius: calc(var(--dp) * 24);
+  background: var(--surface-high); border: 1px solid var(--line); color: var(--fg);
+}
+.tv-menu-head { display: flex; align-items: center; gap: calc(var(--dp) * 16); }
+.tv-menu-picture {
+  flex: none; width: calc(var(--dp) * 64); height: calc(var(--dp) * 64); border-radius: 50%;
+  display: grid; place-items: center; background: var(--surface); font-size: calc(var(--dp) * 28); font-weight: 600;
+}
+.tv-menu-who { min-width: 0; display: flex; flex-direction: column; }
+.tv-menu-who strong { font-size: calc(var(--dp) * 22); line-height: calc(var(--dp) * 28); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tv-menu-who span { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); color: var(--muted); }
+.tv-menu-buttons { display: flex; flex-wrap: wrap; gap: calc(var(--dp) * 12); }
+.tv-menu-button, .tv-menu-row {
+  display: inline-flex; align-items: center; min-height: calc(var(--dp) * 48); box-sizing: border-box;
+  padding: 0 calc(var(--dp) * 18); border: 0; border-radius: 999px; background: var(--surface);
+  color: var(--fg); font: inherit; font-size: calc(var(--dp) * 14); font-weight: 600; text-decoration: none; cursor: pointer;
+}
+.tv-menu-row { border-radius: calc(var(--dp) * 12); min-height: calc(var(--dp) * 48); }
+/* The version line in the account menu (WP-104): a row of its own, 14 dp text, OK copies it. */
+button.tv-menu-row.tv-version { display: flex; justify-content: center; align-items: center; width: 100%; min-height: calc(var(--dp) * 48); padding: calc(var(--dp) * 8) calc(var(--dp) * 18); border-radius: calc(var(--dp) * 12); background: var(--surface); text-align: center; font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); font-weight: 400; color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+p.tv-version { margin: 0; text-align: center; font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); color: var(--muted); }
+html[data-tv-keys] button.tv-menu-row.tv-version:focus { background: var(--focus-fill); color: var(--on-focus-fill); }
+html[data-tv-keys] .tv-menu-button:focus, html[data-tv-keys] .tv-menu-row:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); }
+/* Sign out is quiet at rest and red only under the remote. */
+html[data-tv-keys] .tv-menu-signout:focus { background: var(--error); color: #fff; }
 .tv-picture[aria-current] { box-shadow: 0 0 0 calc(var(--dp) * 2) var(--accent); }
 html[data-tv-keys] .tv-picture:focus {
   outline: none; transform: scale(var(--focus-scale));
   box-shadow: 0 0 0 calc(var(--dp) * 3) var(--bg), 0 0 0 calc(var(--dp) * 6) var(--accent), 0 0 0 calc(var(--dp) * 8) color-mix(in srgb, var(--bg) 70%, transparent);
 }
+/* The first name at rest, one line of at most 120 dp that ends in an ellipsis; its width is the same focused or not, so the tabs never move. */
+.tv-picture-name {
+  flex: 0 1 auto; min-width: calc(var(--dp) * 40); max-width: calc(var(--dp) * 120); margin-inline-start: calc(var(--dp) * -10);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: calc(var(--dp) * 15); line-height: calc(var(--dp) * 20); font-weight: 500;
+}
+.tv-lock-hint {
+  flex: none; margin-inline-start: calc(var(--dp) * 10); white-space: nowrap;
+  font-size: calc(var(--dp) * 15); line-height: calc(var(--dp) * 20); font-weight: 500;
+}
+.tv-lock-hint:empty { margin: 0; }
 .tv-picture .nav-picture-blank { width: calc(var(--dp) * 14); height: calc(var(--dp) * 14); }
 .tv-brand { flex: none; display: flex; align-items: center; gap: calc(var(--dp) * 12); font-size: calc(var(--dp) * 22); line-height: 1; font-weight: 600; }
 .tv-brand img { width: calc(var(--dp) * 40); height: calc(var(--dp) * 40); border-radius: calc(var(--dp) * 10); }
@@ -82,7 +138,7 @@ html[data-tv-keys] .tv-picture:focus {
   padding: 0 calc(var(--dp) * 14); border: 0; border-radius: 999px; white-space: nowrap;
   font: inherit; font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); font-weight: 500;
   background: none; color: var(--muted); cursor: pointer;
-  transition: transform var(--fast) var(--ease), background-color var(--fast), color var(--fast);
+  transition: transform var(--fast) var(--ease), background-color var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .tv-fullscreen .icon { width: calc(var(--dp) * 20); height: calc(var(--dp) * 20); }
 html[data-tv-keys] .tv-fullscreen:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); font-weight: 600; transform: scale(var(--focus-scale)); }
@@ -90,7 +146,7 @@ html[data-theme=light][data-tv-keys] .tv-fullscreen:focus { box-shadow: 0 0 0 ca
 
 /* ---- Home's carousel (TvHomeCarousel): 232 dp under the bar, its picture up behind it ---- */
 /* Home has no heading on a TV: the carousel, or the rows, start under the bar. */
-html[data-form=tv] .page > .page-title.home-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+html[data-form=tv] .page .page-title.home-title { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .tv-hero {
   position: relative; height: calc(var(--tv-bar-h) + var(--dp) * 232);
   margin: calc(-1 * var(--tv-bar-h)) calc(-1 * var(--tv-end)) calc(var(--dp) * 16) calc(-1 * var(--tv-safe-h));
@@ -110,7 +166,7 @@ html[data-form=tv] .page > .page-title.home-title { position: absolute; width: 1
   mask-composite: intersect;
 }
 .tv-hero-art.cover { opacity: .6; }
-.tv-hero-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center top; animation: fade 200ms ease-out; }
+.tv-hero-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center top; animation: fade 200ms var(--ease-decelerate); }
 .tv-hero-text {
   position: absolute; left: calc(var(--tv-safe-h) + var(--dp) * 10); bottom: calc(var(--dp) * (24 + 52 + 14)); width: 60%;
   display: flex; flex-direction: column; gap: calc(var(--dp) * 8);
@@ -118,15 +174,36 @@ html[data-form=tv] .page > .page-title.home-title { position: absolute; width: 1
 .tv-hero-title {
   font-size: calc(var(--dp) * 28); line-height: calc(var(--dp) * 36); font-weight: 600;
   overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  /* TitleArt's box on a TV (TV_LOGO_MAX_WIDTH, TV_LOGO_MAX_HEIGHT): a very wide or tall logo keeps its shape inside it. */
+  --logo-w: calc(var(--dp) * 340); --logo-h: calc(var(--dp) * 56);
 }
-.tv-hero-facts { color: var(--muted); font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* While a logo is coming or drawn the heading is its slot: a row whose foot the logo sits on, at the column's start. */
+.tv-hero-title.title-logo-slot { display: flex; align-items: flex-end; -webkit-line-clamp: unset; }
+.tv-hero-title .title-logo { object-position: left bottom; }
+/*
+ * The logo shaped placeholder pulses only while the carousel is in sight (.in-sight, an
+ * IntersectionObserver's word) and motion is allowed, and never longer than the logo's 2.5 s
+ * ceiling; scrolled away under the rows, or on an engine with no observer, it stands still.
+ */
+.tv-hero-title .title-logo-skeleton { border-radius: calc(var(--dp) * 8); animation: none; }
+.tv-hero.in-sight .tv-hero-title .title-logo-skeleton { animation: waiting 1.2s var(--ease) infinite alternate; }
+@media (prefers-reduced-motion: reduce) { .tv-hero.in-sight .tv-hero-title .title-logo-skeleton { animation: none; } }
+/* A near black logo would sink into the dark page: a soft light edge lifts it. The light theme draws it as it is. */
+html[data-form=tv]:not([data-theme=light]) .tv-hero-title .title-logo.dark {
+  filter: drop-shadow(0 0 calc(var(--dp) * 1) rgba(255, 255, 255, .55)) drop-shadow(0 0 calc(var(--dp) * 8) rgba(255, 255, 255, .3));
+}
+/* The facts in the page's ink (FeaturedInfo), the score under them with its site's mark (MetaScoresRow at 24 dp, TMDB's at 11/16 of it). */
+.tv-hero-facts { color: var(--fg); font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tv-hero-score { display: flex; align-items: center; height: calc(var(--dp) * 20); gap: calc(var(--dp) * 6); font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); font-weight: 500; }
+.tv-hero-score .tmdb-mark { flex: none; height: calc(var(--dp) * 16.5); width: calc(var(--dp) * 16.5 * 7.698); }
+.tv-hero-site { color: var(--muted); font-weight: 600; }
 .tv-hero-actions { position: absolute; left: calc(var(--tv-safe-h) + var(--dp) * 10); bottom: calc(var(--dp) * 24); display: flex; align-items: center; gap: calc(var(--dp) * 12); }
 /* Play and Details (HeroPill, TvDetailsPill): the same bright pill, the text colour as its fill and the
    page's ground as its ink, both 52 dp tall so the two share one top, foot and middle. Under the remote
    the fill swaps to the focus fill: no scale and no ring (2026-11-01), so it shows with reduced motion too (HX42). */
 .tv-hero-play, .tv-hero-pill {
   display: inline-flex; align-items: center; justify-content: center; border-radius: 999px; text-decoration: none; white-space: nowrap;
-  transition: background-color var(--fast), color var(--fast);
+  transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 .tv-hero-play {
   min-width: calc(var(--dp) * 160); height: calc(var(--dp) * 52); padding: 0 calc(var(--dp) * 28); gap: calc(var(--dp) * 8);
@@ -142,14 +219,20 @@ html[data-form=tv] .page > .page-title.home-title { position: absolute; width: 1
 html[data-tv-keys] .tv-hero-play:focus, html[data-tv-keys] .tv-hero-pill:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); }
 /* Which page is up, at the end, on the buttons' middle line: a row as tall as Play, its marks centred in it. */
 .tv-hero-dots { position: absolute; right: var(--tv-end); bottom: calc(var(--dp) * 24); height: calc(var(--dp) * 52); display: flex; align-items: center; gap: calc(var(--dp) * 6); }
-.tv-hero-dots span { width: calc(var(--dp) * 6); height: calc(var(--dp) * 6); border-radius: 999px; background: color-mix(in srgb, var(--fg) 35%, transparent); transition: width var(--fast); }
+.tv-hero-dots span { width: calc(var(--dp) * 6); height: calc(var(--dp) * 6); border-radius: 999px; background: color-mix(in srgb, var(--fg) 35%, transparent); transition: width var(--fast) var(--ease); }
 .tv-hero-dots span.on { width: calc(var(--dp) * 18); background: var(--fg); }
-/* While Recently added is asked for: the same size, still (nothing animates while waiting on a TV). */
-.tv-hero-wait { position: absolute; left: calc(var(--tv-safe-h) + var(--dp) * 10); bottom: calc(var(--dp) * 24); display: flex; flex-direction: column; gap: calc(var(--dp) * 10); }
-.tv-hero-wait span { display: block; border-radius: calc(var(--dp) * 8); background: var(--surface-high); }
-.tv-hero-wait span:nth-child(1) { width: calc(var(--dp) * 280); height: calc(var(--dp) * 28); }
-.tv-hero-wait span:nth-child(2) { width: calc(var(--dp) * 180); height: calc(var(--dp) * 14); }
-.tv-hero-wait span:nth-child(3) { width: calc(var(--dp) * 160); height: calc(var(--dp) * 52); margin-top: calc(var(--dp) * 6); border-radius: 999px; }
+/*
+ * While Recently added is asked for: the page's own shapes where they will stand, so nothing jumps
+ * when it comes: the logo's placeholder on the title's foot, the facts line, Play and Details.
+ * Still (nothing animates while waiting on a TV, however long the chats take).
+ */
+.tv-hero-wait { position: absolute; left: calc(var(--tv-safe-h) + var(--dp) * 10); bottom: calc(var(--dp) * 24); display: flex; flex-direction: column; align-items: flex-start; }
+.tv-hero-wait i { display: block; border-radius: calc(var(--dp) * 8); background: var(--surface-high); }
+.tv-hero-wait-logo { width: calc(var(--dp) * 224); height: calc(var(--dp) * 35); }
+.tv-hero-wait-facts { width: calc(var(--dp) * 200); height: calc(var(--dp) * 14); margin-top: calc(var(--dp) * 11); }
+.tv-hero-wait-pills { display: flex; gap: calc(var(--dp) * 12); margin-top: calc(var(--dp) * 17); }
+.tv-hero-wait-pills i { width: calc(var(--dp) * 160); height: calc(var(--dp) * 52); border-radius: 999px; }
+.tv-hero-wait-pills i + i { width: calc(var(--dp) * 132); }
 
 /* ---- Titles and rows ---- */
 html[data-form=tv] .page-title { font-size: calc(var(--dp) * 24); line-height: calc(var(--dp) * 32); font-weight: 600; margin: 0 0 calc(var(--dp) * 16); }
@@ -176,7 +259,7 @@ html[data-form=tv] .card-art { border-radius: calc(var(--dp) * 12); }
 html[data-form=tv] .card-mark .icon { width: calc(var(--dp) * 40); height: calc(var(--dp) * 40); }
 html[data-form=tv] .card-progress { height: calc(var(--dp) * 3); left: calc(var(--dp) * 8); right: calc(var(--dp) * 8); }
 html[data-form=tv] .card-name { margin-top: calc(var(--dp) * 6); min-height: calc(var(--dp) * 36); font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 18); }
-html[data-form=tv] .card-facts { margin-top: calc(var(--dp) * 6); font-size: calc(var(--dp) * 12); line-height: calc(var(--dp) * 16); }
+html[data-form=tv] .card-facts { margin-top: calc(var(--dp) * 6); font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 18); }
 html[data-form=tv] .card:hover .card-art { transform: none; }
 html[data-form=tv] .card:hover .card-facts { color: var(--muted); }
 html[data-form=tv][data-tv-keys] .card:focus { outline: none; }
@@ -203,7 +286,30 @@ html[data-form=tv] .icon-button { width: calc(var(--dp) * 40); height: calc(var(
 html[data-form=tv] .icon-button .icon, html[data-form=tv] .round-button .icon { width: calc(var(--dp) * 22); height: calc(var(--dp) * 22); }
 html[data-form=tv] .icon-button:hover { background: none; }
 html[data-form=tv][data-tv-keys] .icon-button:focus, html[data-form=tv][data-tv-keys] .round-button:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); transform: scale(var(--focus-scale)); }
+/* Home's Refresh stands on the safe edge: it grows to the right, so the focus scale does not take it past the edge (tv-checklist safeArea). */
+html[data-form=tv] .refresh-button { transform-origin: left center; }
 html[data-form=tv][data-tv-keys] .star.on:focus { color: var(--on-focus-fill); }
+
+/*
+ * The Add chats picker on a TV (WB22). The remote moves by where things stand, so what the viewer reaches by
+ * Down has to start where the ticks do: Select all and the way to count more come first in their lines, then the
+ * filters. The chips, the tick and the foot are sized in dp like the rest, and Done sits clear of the rows.
+ */
+html[data-form=tv] .picker-actions { gap: calc(var(--dp) * 10); margin-bottom: calc(var(--dp) * 6); }
+html[data-form=tv] .picker-actions > .link { order: -1; margin-inline-start: 0; }
+html[data-form=tv] .picker-scopes { gap: calc(var(--dp) * 6); }
+html[data-form=tv] .picker-scopes .history-tab { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 18); padding: calc(var(--dp) * 4) calc(var(--dp) * 12); }
+html[data-form=tv][data-tv-keys] .picker-scopes .history-tab:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); border-color: transparent; transform: scale(var(--focus-scale)); }
+html[data-form=tv] .picker-count-more { gap: calc(var(--dp) * 4) calc(var(--dp) * 12); margin-bottom: calc(var(--dp) * 6); }
+html[data-form=tv] .picker-count-more > .link { order: -1; }
+html[data-form=tv] input.chat-tick { width: calc(var(--dp) * 14); height: calc(var(--dp) * 14); }
+html[data-form=tv] .pick-chat { gap: calc(var(--dp) * 12); padding: calc(var(--dp) * 4) calc(var(--dp) * 8); }
+html[data-form=tv][data-tv-keys] .pick-chat:has(.chat-tick:focus) { background: var(--focus-fill); color: var(--on-focus-fill); }
+html[data-form=tv][data-tv-keys] .pick-chat:has(.chat-tick:focus) .muted { color: inherit; }
+html[data-form=tv][data-tv-keys] .pick-chat .chat-tick:focus { outline: none; }
+html[data-form=tv] .select-bar.picker-bar { width: auto; min-width: calc(var(--dp) * 280); max-width: calc(100vw - var(--tv-safe-h) * 2); bottom: calc(var(--dp) * 24); gap: calc(var(--dp) * 12); padding: calc(var(--dp) * 4) calc(var(--dp) * 4) calc(var(--dp) * 4) calc(var(--dp) * 14); border-radius: calc(var(--dp) * 16); }
+html[data-form=tv] .picker-bar .select-count { font-size: calc(var(--dp) * 14); white-space: nowrap; }
+html[data-form=tv] .picker-bar button.primary { padding: calc(var(--dp) * 8) calc(var(--dp) * 16); font-size: calc(var(--dp) * 14); }
 
 /* ---- A page's own bar (a chat's): Back, the title and its buttons ---- */
 html[data-form=tv] .page-bar { gap: calc(var(--dp) * 12); margin: 0 0 calc(var(--dp) * 16); min-height: calc(var(--dp) * 48); }
@@ -211,8 +317,16 @@ html[data-form=tv] .round-button { width: calc(var(--dp) * 44); height: calc(var
 html[data-form=tv] .title-pill { height: calc(var(--dp) * 48); font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 24); padding: 0 calc(var(--dp) * 18) 0 calc(var(--dp) * 4); gap: calc(var(--dp) * 10); box-shadow: none; }
 html[data-form=tv] .avatar.compact { width: calc(var(--dp) * 38); height: calc(var(--dp) * 38); font-size: calc(var(--dp) * 16); }
 html[data-form=tv] .bar-actions { gap: calc(var(--dp) * 8); }
+/* The Options button's name, under it while the remote is on it (WP-14): it says which video it means. */
+html[data-form=tv] .round-button[data-tip] { position: relative; }
+html[data-form=tv] .round-button[data-tip]::after {
+  content: attr(data-tip); position: absolute; top: calc(100% + var(--dp) * 10); right: 0; z-index: 5; max-width: calc(var(--dp) * 360);
+  padding: calc(var(--dp) * 8) calc(var(--dp) * 16); border-radius: 999px; background: var(--surface-high); color: var(--fg);
+  font-size: calc(var(--dp) * 15); line-height: calc(var(--dp) * 20); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; opacity: 0;
+}
+html[data-form=tv][data-tv-keys] .round-button[data-tip]:focus::after { opacity: 1; }
 html[data-form=tv] .pop-menu { min-width: calc(var(--dp) * 240); padding: calc(var(--dp) * 6); top: calc(100% + var(--dp) * 8); border-radius: calc(var(--dp) * 16); }
-html[data-form=tv] .pop-title { font-size: calc(var(--dp) * 12); line-height: calc(var(--dp) * 16); padding: calc(var(--dp) * 8) calc(var(--dp) * 12) calc(var(--dp) * 4); }
+html[data-form=tv] .pop-title { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 18); padding: calc(var(--dp) * 8) calc(var(--dp) * 12) calc(var(--dp) * 4); }
 html[data-form=tv] .pop-menu button { min-height: calc(var(--dp) * 40); padding: 0 calc(var(--dp) * 12); font-size: calc(var(--dp) * 14); border-radius: calc(var(--dp) * 8); }
 html[data-form=tv] .pop-menu button:hover { background: none; }
 html[data-form=tv][data-tv-keys] .pop-menu button:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); }
@@ -239,6 +353,8 @@ html[data-form=tv] button.link, html[data-form=tv] a.link {
   padding: calc(var(--dp) * 6) calc(var(--dp) * 12); margin-inline-start: calc(var(--dp) * -12); border-radius: 999px; align-self: start;
   font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20);
 }
+/* The overview's More sits 8 dp inside the column, so its pill stays inside the safe area (tv-checklist safeArea). */
+html[data-form=tv] button.link.detail-more { margin-inline-start: calc(var(--dp) * -8); }
 html[data-form=tv][data-tv-keys] button.link:focus, html[data-form=tv][data-tv-keys] a.link:focus, html[data-form=tv][data-tv-keys] .inline-link:focus {
   outline: none; background: var(--focus-fill); color: var(--on-focus-fill); text-decoration: none;
 }
@@ -246,20 +362,27 @@ html[data-form=tv] .danger-button:hover { background: none; }
 
 /* ---- Settings: one column of panels, the choices filled under the remote ---- */
 html[data-form=tv] .settings { max-width: calc(var(--dp) * 600); gap: calc(var(--dp) * 12); }
+/* The rail and the pane (WP-88, the TV app's WP-07): the pages down the left, the page's panels beside them, the header and its breadcrumb pinned. */
+html[data-form=tv] .settings.tv-set { max-width: none; display: grid; grid-template-columns: calc(var(--dp) * 220) minmax(0, calc(var(--dp) * 600)); grid-template-rows: auto 1fr; column-gap: calc(var(--dp) * 24); align-content: start; }
+html[data-form=tv] .tv-set-head { grid-column: 1 / -1; position: sticky; top: 0; z-index: 2; background: var(--bg); padding-bottom: calc(var(--dp) * 8); }
+html[data-form=tv] .tv-set-head .page-title { margin-bottom: 0; }
+html[data-form=tv] .tv-crumb { margin: 0; font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
+html[data-form=tv] .tv-rail { position: sticky; top: calc(var(--dp) * 64); align-self: start; display: grid; gap: calc(var(--dp) * 2); }
+html[data-form=tv] .tv-rail-item {
+  min-height: calc(var(--dp) * 40); padding: 0 calc(var(--dp) * 16); border: 0; border-radius: calc(var(--dp) * 20); background: none; color: var(--fg);
+  font: inherit; font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 24); text-align: start; transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+/* The page the pane shows stays marked while the remote is in the pane, so Left comes back to a place it can see. */
+html[data-form=tv] .tv-rail-item[aria-current=page] { background: var(--surface-high); font-weight: 600; }
+html[data-form=tv][data-tv-keys] .tv-rail-item:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); }
+html[data-form=tv] .tv-pane { display: grid; gap: calc(var(--dp) * 12); align-content: start; min-width: 0; }
 html[data-form=tv] .panel { padding: calc(var(--dp) * 16) calc(var(--dp) * 20); gap: calc(var(--dp) * 10); border-radius: calc(var(--dp) * 16); }
 html[data-form=tv] .panel-title { font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 24); }
 html[data-form=tv] .segmented { padding: calc(var(--dp) * 4); gap: calc(var(--dp) * 4); }
-html[data-form=tv] .segmented label { min-height: calc(var(--dp) * 40); font-size: calc(var(--dp) * 14); transition: background-color var(--fast), color var(--fast), transform var(--fast) var(--ease); }
+html[data-form=tv] .segmented label { min-height: calc(var(--dp) * 40); font-size: calc(var(--dp) * 14); transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease), transform var(--fast) var(--ease); }
 html[data-form=tv] .segmented label:has(input:focus-visible) { outline: none; }
 html[data-form=tv][data-tv-keys] .segmented label:has(input:focus) { background: var(--focus-fill); color: var(--on-focus-fill); transform: scale(var(--focus-scale)); }
 html[data-form=tv][data-tv-keys] .segmented input:focus { outline: none; }
-html[data-form=tv] .size-readout { font-size: calc(var(--dp) * 16); }
-html[data-form=tv] .dual-range { height: calc(var(--dp) * 32); }
-html[data-form=tv] .dual-range input::-webkit-slider-runnable-track { height: calc(var(--dp) * 32); }
-html[data-form=tv] .dual-range input::-webkit-slider-thumb { width: calc(var(--dp) * 20); height: calc(var(--dp) * 20); }
-html[data-form=tv][data-tv-keys] .dual-range input:focus { outline: none; }
-html[data-form=tv][data-tv-keys] .dual-range input:focus::-webkit-slider-thumb { transform: scale(1.3); box-shadow: 0 0 0 calc(var(--dp) * 3) var(--bg), 0 0 0 calc(var(--dp) * 6) var(--accent); }
-html[data-form=tv][data-tv-keys] .dual-range input:focus::-moz-range-thumb { box-shadow: 0 0 0 calc(var(--dp) * 3) var(--bg), 0 0 0 calc(var(--dp) * 6) var(--accent); }
 html[data-form=tv] .install-steps { padding-left: calc(var(--dp) * 20); }
 
 /* ---- Dialogs, notices, the first run ---- */
@@ -273,9 +396,20 @@ html[data-form=tv] .archives { padding: calc(var(--dp) * 12) calc(var(--dp) * 16
 html[data-form=tv] .list-foot { min-height: calc(var(--dp) * 40); }
 html[data-form=tv] .update-notice { width: min(calc(var(--dp) * 480), calc(100vw - 2 * var(--tv-safe-h))); padding: calc(var(--dp) * 8) calc(var(--dp) * 8) calc(var(--dp) * 8) calc(var(--dp) * 16); gap: calc(var(--dp) * 16); border-radius: calc(var(--dp) * 16); }
 html[data-form=tv] .update-notice p, html[data-form=tv] .offline-line { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
+/* The status line (WP-98): the offline line's corner and size, never focused. */
+html[data-form=tv] .work-status-line { min-height: calc(var(--dp) * 28); margin: 0 0 calc(var(--dp) * 8); gap: calc(var(--dp) * 4) calc(var(--dp) * 12); font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
+html[data-form=tv] .work-status-line button.link { padding: calc(var(--dp) * 4) 0; }
+html[data-form=tv] .work-status-line progress { flex-basis: calc(var(--dp) * 120); max-width: calc(var(--dp) * 240); }
+html[data-form=tv] .work-spinner { width: calc(var(--dp) * 20); height: calc(var(--dp) * 20); border-width: calc(var(--dp) * 2); }
+html[data-form=tv] .work-status.pill .work-status-line { bottom: var(--tv-safe-v); max-width: calc(100vw - 2 * var(--tv-safe-h)); min-height: 0; margin: 0; padding: calc(var(--dp) * 6) calc(var(--dp) * 14); }
+/* The toast: no bar at the foot on a TV, so it stands inside the safe area, its words 16 dp (32 px at 1920) and its width inside the side margins; the status pill, when up, is measured over by the page. */
+html[data-form=tv] .toast { bottom: var(--toast-bottom, calc(var(--tv-safe-v) + var(--dp) * 12)); width: min(calc(var(--dp) * 560), calc(100vw - 2 * var(--tv-safe-h))); min-height: calc(var(--dp) * 56); gap: calc(var(--dp) * 14); padding: calc(var(--dp) * 10) calc(var(--dp) * 10) calc(var(--dp) * 10) calc(var(--dp) * 12); }
+html[data-form=tv] .toast p { font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 24); }
+html[data-form=tv] .toast-chip { width: calc(var(--dp) * 36); height: calc(var(--dp) * 36); }
+html[data-form=tv] .toast-icon { width: calc(var(--dp) * 20); height: calc(var(--dp) * 20); }
 html[data-form=tv] .sponsored-title { font-size: calc(var(--dp) * 18); line-height: calc(var(--dp) * 24); }
 html[data-form=tv] .sponsored-body { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
-html[data-form=tv] .sponsored-label { font-size: calc(var(--dp) * 12); line-height: calc(var(--dp) * 16); }
+html[data-form=tv] .sponsored-label { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 18); }
 html[data-form=tv] .report-options button { font-size: calc(var(--dp) * 14); padding: calc(var(--dp) * 12) calc(var(--dp) * 8); }
 html[data-form=tv][data-tv-keys] .report-options button:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); }
 html[data-form=tv] .other-tab h1 { font-size: calc(var(--dp) * 22); line-height: calc(var(--dp) * 28); }
@@ -359,10 +493,17 @@ html[data-form=tv] .detail-close { display: none; }
 html[data-form=tv] .detail-body {
   margin-top: 0; padding: 40vh calc(var(--dp) * 56) 0; gap: calc(var(--dp) * 16);
 }
-html[data-form=tv] .detail-body > * { order: 3; }
+/* The cols and main wrappers pass their children to the body (display: contents), so the order is set on the children. */
+html[data-form=tv] .detail-body > *, html[data-form=tv] .detail-main > *, html[data-form=tv] .detail-side > * { order: 3; }
+html[data-form=tv] .detail-body > .detail-episodes { order: 4; }
+html[data-form=tv] .detail-side > .detail-about { order: 5; }
+html[data-form=tv] .detail-main > .detail-cast { order: 6; }
+html[data-form=tv] .detail-body > .more-from { order: 7; }
 html[data-form=tv] .detail-head { order: 0; max-width: 55%; gap: calc(var(--dp) * 8); }
 html[data-form=tv] .detail-overview { order: 1; max-width: 55%; }
-html[data-form=tv] .detail-actions { order: 2; flex-direction: row; align-items: flex-start; gap: calc(var(--dp) * 12); margin-top: calc(var(--dp) * 4); }
+html[data-form=tv] .detail-actions { order: 2; flex-direction: row; flex-wrap: wrap; align-items: flex-start; gap: calc(var(--dp) * 12); margin-top: calc(var(--dp) * 4); }
+/* The why-no-poster line takes a line of its own: beside Play it squeezed the round buttons until Rename wrapped under Watched, out of the remote's Right walk along Play's line. */
+html[data-form=tv] .detail-actions > .poster-why { flex: 0 0 100%; margin: 0; }
 html[data-form=tv] .detail-code { font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 22); }
 html[data-form=tv] .detail-title { font-size: calc(var(--dp) * 36); line-height: calc(var(--dp) * 44); }
 html[data-form=tv] .detail-facts, html[data-form=tv] .detail-genres, html[data-form=tv] .detail-score, html[data-form=tv] .detail-progress {
@@ -372,7 +513,7 @@ html[data-form=tv] .detail-synopsis { font-size: calc(var(--dp) * 15); line-heig
 /* Play as Home's (tv-hero-play): the text colour as its fill; the remote swaps it to the focus fill, no scale, no ring. */
 html[data-form=tv] .detail-play {
   min-width: calc(var(--dp) * 160); height: calc(var(--dp) * 52); padding: 0 calc(var(--dp) * 28); gap: calc(var(--dp) * 8);
-  font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 24); transition: background-color var(--fast), color var(--fast);
+  font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 24); transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease);
 }
 html[data-form=tv] .detail-play .icon { width: calc(var(--dp) * 26); height: calc(var(--dp) * 26); }
 html[data-form=tv][data-tv-keys] .detail-play:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); }
@@ -380,9 +521,24 @@ html[data-form=tv] .detail-rounds { justify-content: flex-start; gap: calc(var(-
 html[data-form=tv] .detail-round { width: calc(var(--dp) * 76); gap: calc(var(--dp) * 6); }
 html[data-form=tv] .detail-round-disc { width: calc(var(--dp) * 52); height: calc(var(--dp) * 52); }
 html[data-form=tv] .detail-round-disc .icon { width: calc(var(--dp) * 22); height: calc(var(--dp) * 22); }
-html[data-form=tv] .detail-round-label { font-size: calc(var(--dp) * 12); line-height: calc(var(--dp) * 16); }
+html[data-form=tv] .detail-round-label { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 18); }
 html[data-form=tv][data-tv-keys] .detail-round:focus { outline: none; }
 html[data-form=tv][data-tv-keys] .detail-round:focus .detail-round-disc { background: var(--focus-fill); color: var(--on-focus-fill); }
 html[data-form=tv] .detail-section { font-size: calc(var(--dp) * 18); line-height: calc(var(--dp) * 24); }
 html[data-form=tv] .detail-about, html[data-form=tv] .detail-versions, html[data-form=tv] .detail-cast { max-width: calc(var(--dp) * 720); }
 html[data-form=tv] .detail-about dl { grid-template-columns: calc(var(--dp) * 120) minmax(0, 1fr); font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
+
+/* Text the phone sheet sizes in px and the TV page reuses as it is: the same floor (WP-04). */
+html[data-form=tv] .card-format { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 18); padding: calc(var(--dp) * 2) calc(var(--dp) * 8); }
+html[data-form=tv] .keep-place-text h2 { font-size: calc(var(--dp) * 20); line-height: calc(var(--dp) * 26); }
+html[data-form=tv] .keep-place-text p { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
+html[data-form=tv] .history-tab { font-size: calc(var(--dp) * 14); line-height: calc(var(--dp) * 20); }
+html[data-form=tv] .empty-state { gap: calc(var(--dp) * 8); padding-block: calc(var(--dp) * 32); }
+html[data-form=tv] .empty-disc { inline-size: calc(var(--dp) * 72); block-size: calc(var(--dp) * 72); margin-block-end: calc(var(--dp) * 8); }
+html[data-form=tv] .empty-title { max-inline-size: calc(var(--dp) * 480); font-size: calc(var(--dp) * 20); line-height: calc(var(--dp) * 28); }
+html[data-form=tv] .empty-detail { max-inline-size: calc(var(--dp) * 480); font-size: calc(var(--dp) * 16); line-height: calc(var(--dp) * 24); }
+html[data-form=tv] .empty-actions { gap: calc(var(--dp) * 12) calc(var(--dp) * 16); margin-block-start: calc(var(--dp) * 16); }
+html[data-form=tv] .empty-actions .link { margin-inline-start: 0; align-self: auto; }
+html[data-form=tv] .empty-actions .button { font-size: calc(var(--dp) * 16); }
+/* The remote's place on an outline button is the fill (the primary one is already the accent, and grows). */
+html[data-form=tv][data-tv-keys] .empty-actions .outline-button:focus { outline: none; background: var(--focus-fill); color: var(--on-focus-fill); border-color: transparent; }

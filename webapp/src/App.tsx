@@ -1,17 +1,37 @@
-import { createEffect, createSignal, ErrorBoundary, lazy, Match, on, onMount, Show, Switch, type ParentProps } from 'solid-js'
+import { onGlobal } from './ui/globalInput'
+import { createEffect, createMemo, createSignal, ErrorBoundary, lazy, Match, on, onCleanup, onMount, Show, Switch, type Component, type ParentProps } from 'solid-js'
+import { Dynamic } from 'solid-js/web'
 import { A, Route, Router, useLocation, useNavigate } from '@solidjs/router'
 import { api, errorText, sessionHere, useHere } from './tg/rpc'
-import { online } from './net'
-import { entryState, me, sessionEndedElsewhere, setMe } from './session'
-import { addedMode, chatsGateWaived, loadSettings, setChatsGateWaived } from './store'
+import { linkLine, online, unreachable, watchReach } from './net'
+import { back, entryState, me, sessionEndedElsewhere, setMe } from './session'
+import { closeTopLayer, locked, picker, shieldPage } from './accounts'
+import { holdClose, openModal } from './ui/confirmCore'
+import { afterSessionRead, attachSignedIn, cleanStaleProfiles, sessionUnreadable, showCarriedNotice } from './accountFlows'
+import { loadSubmaker } from './submakerBase'
+import { chatsGated as gated, loadSettings, setChatsGateWaived } from './store'
+import { openSync, stopSync } from './sync'
+import { SyncConflictAsk } from './ui/SyncConflict'
 import { form, holdForm } from './form'
 import { Home } from './screens/Home'
 import { Nav } from './ui/Nav'
 import { Toaster } from './ui/Toast'
+import { SaveStatus } from './ui/SaveStatus'
+import { ReachBanner } from './ui/ReachBanner'
+import { LinkStatusLine } from './ui/WorkStatus'
 import { CardMenu } from './ui/CardMenu'
-import { applyUpdate, askKeepOnce, updateReady } from './install'
+import { SponsorLayer } from './ui/SponsorLayer'
+import { installShellKeys } from './ui/shellKeys'
+import { ListPicker, ListsPage } from './screens/Lists'
+import { PosterPicker } from './ui/PosterPicker'
+import { TrailerSheet } from './ui/TrailerSheet'
+import { applyUpdate, inAppIos, updateReady } from './install'
+import { InAppCard } from './screens/signin/InAppCard'
 import { scheduleTrim } from './cacheBounds'
 import { t } from './i18n'
+import { saveData } from './ui/saveData'
+import { focusTarget, pageName, pageTitle } from './ui/pageTitle'
+import { PAGE_TITLES, pageFor } from './ui/settingsMap'
 
 // Home comes with the first load. Sign in (with its QR code), the watch page (with the player and
 // its remuxer) and the other pages load when needed; once signed in they are fetched while idle.
@@ -37,6 +57,7 @@ const Recent = lazy(loadRecent)
 const Settings = lazy(loadSettingsPage)
 const Detail = lazy(loadDetail)
 const AddChats = lazy(loadAddChats)
+const Downloads = lazy(() => import('./screens/Downloads').then((m) => ({ default: m.Downloads })))
 const Favourites = lazy(() => loadLibrary().then((m) => ({ default: m.Favourites })))
 const HistoryPage = lazy(() => loadLibrary().then((m) => ({ default: m.HistoryPage })))
 const later = [loadChats, loadChat, loadChatInfo, loadSearch, loadRecent, loadSettingsPage, loadDetail, loadWatch, loadAddChats]
@@ -44,6 +65,42 @@ const later = [loadChats, loadChat, loadChatInfo, loadSearch, loadRecent, loadSe
 const loadTv = () => import('./tv')
 const TvKeys = lazy(() => loadTv().then((m) => ({ default: m.TvKeys })))
 const TvBar = lazy(() => loadTv().then((m) => ({ default: m.TvBar })))
+// "Who's watching?" (HX88): only fetched where a browser has profiles to choose from. Until it is in
+// (or when it cannot come, offline) an opaque cover stands in its place, so a locked profile's
+// screens never show under it.
+const [ProfilesView, setProfilesView] = createSignal<Component | null>(null)
+const [profilesFailed, setProfilesFailed] = createSignal(false)
+let profilesAsked = false
+function loadProfiles() {
+    if (profilesAsked) return
+    profilesAsked = true
+    import('./ui/Profiles').then(
+        (m) => setProfilesView(() => m.Profiles),
+        () => setProfilesFailed(true),
+    )
+}
+
+/** What covers the page while the picker loads, or when it could not: nothing of the profile, and Try again. */
+function LockCover() {
+    // A modal dialog in the top layer too, closed by nothing: the picker takes its place, or a reload.
+    const open = (d: HTMLDialogElement) =>
+        queueMicrotask(() => {
+            closeTopLayer(d)
+            holdClose(d, () => true)
+            openModal(d)
+        })
+    return (
+        <dialog class="lock-cover" ref={open} aria-label={t('accounts.cover_loading')} onCancel={(e) => e.preventDefault()}>
+            <Show when={profilesFailed()} fallback={<div class="loader" role="progressbar" aria-label={t('accounts.cover_loading')} />}>
+                <p role="alert">{t('accounts.cover_failed')}</p>
+                {/* A reload starts on the picker again: nothing unlocked rides along. */}
+                <button class="primary" type="button" ref={(el) => queueMicrotask(() => el.focus())} onClick={() => location.reload()}>
+                    {t('common.try_again')}
+                </button>
+            </Show>
+        </dialog>
+    )
+}
 
 /** The pages the chats gate leaves alone: signing in, and the gate's own two. */
 const GATE_FREE = ['/signin', '/setup/chats', '/added-chats']
@@ -53,25 +110,44 @@ const GATE_FREE = ['/signin', '/setup/chats', '/added-chats']
  * watch is sent to choose first, whatever page they asked for, then on to it. An answer on file
  * ('picked', or 'all' from before choosing was required) never sees it again.
  */
-const gated = () => addedMode() === 'unanswered' && !chatsGateWaived()
 const toGate = (next: string) => `/setup/chats?next=${encodeURIComponent(next)}`
 
 // Safari has no requestIdleCallback.
 const idle = (fn: () => void) => ('requestIdleCallback' in window ? requestIdleCallback(fn) : setTimeout(fn, 1500))
+
+const [inAppStay, setInAppStay] = createSignal(false)
 
 /** Every page: waits for the session, sends a signed out visitor to sign in and back again after. */
 function Shell(props: ParentProps) {
     const location = useLocation()
     const navigate = useNavigate()
     const [error, setError] = createSignal<string | null>(null)
+    // "Can't reach Telegram" (U2): signed in, holding the session, the browser online and the line down for 20 s.
+    watchReach(() => !!me() && sessionHere() === 'here')
 
     onMount(async () => {
+        // A line a reload carried over (a profile signed out, the same account twice), and profiles a closed tab left half added.
+        showCarriedNotice()
+        void cleanStaleProfiles()
         try {
-            const [user] = await Promise.all([api.me(), loadSettings()])
+            // At launch with profiles to choose from, the session is read once one is chosen (rpc.openSession).
+            const [user] = await Promise.all([api.me(), loadSettings(), loadSubmaker()])
+            const next = await afterSessionRead(user)
+            if (next === 'leaving') return
+            if (next === 'signedOut') return void setMe(null)
             setMe(user)
             // The saved session is used at once; Telegram's answer follows, and says when it was ended elsewhere.
-            if (user) api.whoami().then((u) => void (u ? setMe(u) : sessionEndedElsewhere()), () => {})
+            if (user)
+                api.whoami().then(
+                    async (u) => {
+                        if (!u) return sessionEndedElsewhere()
+                        if (await attachSignedIn(u)) setMe(u)
+                    },
+                    () => {},
+                )
         } catch (e) {
+            // With other profiles, this one needs attention and the picker opens over the error.
+            sessionUnreadable()
             setError(errorText(e))
         }
     })
@@ -81,7 +157,7 @@ function Shell(props: ParentProps) {
         if (user === undefined) return
         const onSignIn = location.pathname === '/signin'
         // Signed out: whoever signs in next is weighed by the gate afresh.
-        if (!user) setChatsGateWaived(false)
+        if (!user) (setChatsGateWaived(false), stopSync())
         if (!user && !onSignIn) {
             const next = location.pathname + location.search
             navigate(next === '/' ? '/signin' : `/signin?next=${encodeURIComponent(next)}`, { replace: true, state: entryState() })
@@ -92,7 +168,10 @@ function Shell(props: ParentProps) {
             navigate(gated() ? toGate(to) : to, { replace: true, state: entryState() })
         }
         // Fetched ahead only: one that fails now (offline) is fetched again when its page opens.
-        if (user) idle(() => later.forEach((load) => load().catch(() => {})))
+        // The other pages are fetched ahead when the line has room; on Save-Data each is fetched when it opens (ui/saveData.ts).
+        if (user && !saveData()) idle(() => later.forEach((load) => load().catch(() => {})))
+        // Sync across my devices: what was kept is read, and a sync follows if the viewer turned it on.
+        if (user) openSync()
     })
     // Every other page, not only the one after signing in: a visitor already signed in who never
     // chose (an answer left open before choosing was required) meets the gate on their next visit.
@@ -106,12 +185,12 @@ function Shell(props: ParentProps) {
     createEffect(on(online, (now, was) => {
         if (now && was === false) setChatsGateWaived(false)
     }))
-    // Signed in: ask the browser once to keep the data, and keep the picture caches within their caps.
+    // Signed in: keep the picture caches within their caps. The browser's "keep the data" ask waits
+    // for the first video watched (Watch.tsx), so it never lands on the setup loader or the gate (ON-14).
     let kept = false
     createEffect(() => {
         if (!me() || kept) return
         kept = true
-        askKeepOnce().catch(() => {})
         scheduleTrim()
     })
 
@@ -121,26 +200,107 @@ function Shell(props: ParentProps) {
     const detail = () => location.pathname.startsWith('/video/')
     // The gate stands alone, as the apps' setup does: no bar to wander off through.
     const setup = () => location.pathname.startsWith('/setup/') || (location.pathname === '/added-chats' && new URLSearchParams(location.search).has('setup'))
+    // The desktop app's window keys (HX17): search, find, choose chats, Downloads, Home, Chats, a card's menu.
+    // Not on the TV skin (its remote walk is tv/focus.ts), in the player (its own keys) or on the chats gate.
+    onMount(() => {
+        const off = installShellKeys({
+            enabled: () => !!me() && form() !== 'tv' && !playing() && !setup() && location.pathname !== '/signin',
+            path: () => location.pathname,
+            go: (path) => navigate(path),
+            back: () => back(navigate),
+            searchLabel: () => t('browse.search_chat'),
+            listen: (onKey) => onGlobal(window, 'keydown', onKey),
+        })
+        onCleanup(off)
+    })
+    // The picker's code, the first time it is wanted (at launch, from the menu, or locking again).
+    createEffect(() => picker() && loadProfiles())
+    // Locked (HX88): the rest of the page is inert and hidden, and the player closes, so its streams,
+    // decoders and sound go (accounts.ts stopped its media and kept its place first).
+    createEffect(() => shieldPage(locked()))
+    createEffect(() => {
+        if (locked() && location.pathname.startsWith('/watch/')) navigate('/', { replace: true })
+    })
     // A resize in Auto layout waits while a video plays.
     createEffect(() => holdForm(playing()))
+
+    // The tab, the app switcher and a screen reader name the page (WCAG 2.4.2). A chat's or a video's name
+    // is the page's own and never shows while a profile is locked (ui/pageTitle.ts).
+    const title = createMemo(() =>
+        pageTitle({
+            path: location.pathname,
+            say: (key) => t(key as never),
+            name: pageName(),
+            settingsPage: (() => {
+                const page = pageFor(location.pathname.split('/')[2])
+                return page ? PAGE_TITLES[page] : null
+            })(),
+            locked: locked(),
+        }),
+    )
+    createEffect(() => {
+        document.title = title()
+    })
+    // After a navigation the keyboard and a screen reader start at the new page: its heading, else the page itself, unless the page took focus on purpose.
+    let firstRoute = true
+    let settleTimer = 0
+    const settleFocus = (tries = 0) => {
+        clearTimeout(settleTimer)
+        settleTimer = window.setTimeout(() => {
+            const page = document.querySelector<HTMLElement>('main.page')
+            const heading = page?.querySelector<HTMLElement>('h1') ?? null
+            // A page that draws after its data has its heading a moment later.
+            if (!heading && tries < 6) return settleFocus(tries + 1)
+            const target = focusTarget({ heading, page, active: document.activeElement, body: document.body, first: false })
+            if (!target) return
+            if (!target.hasAttribute('tabindex')) target.tabIndex = -1
+            target.focus({ preventScroll: true })
+        }, tries === 0 ? 60 : 150)
+    }
+    createEffect(
+        on(
+            () => location.pathname,
+            () => {
+                if (firstRoute) return void (firstRoute = false)
+                // The TV's remote walk is tv/focus.ts; the player has its own keys; a locked profile shows the picker.
+                if (form() === 'tv' || playing() || locked() || picker()) return
+                settleFocus()
+            },
+        ),
+    )
+    onCleanup(() => clearTimeout(settleTimer))
+    // The bar is last in the page: a keyboard user's way to it without tabbing through the page.
+    const navShown = () => form() !== 'tv' && !playing() && !detail() && !setup() && !location.pathname.startsWith('/chat/')
+    const toNav = (e: MouseEvent) => {
+        e.preventDefault()
+        document.querySelector<HTMLElement>('#main-nav .nav-cell')?.focus()
+    }
 
     return (
         <>
             <Switch fallback={<Boot />}>
                 <Match when={error()}>
                     <div class="boot">
-                        <p class="error">{error()}</p>
+                        <p class="error" role="alert">{error()}</p>
                         <button class="primary" onClick={() => window.location.reload()}>{t('common.try_again')}</button>
                     </div>
                 </Match>
-                <Match when={me() === null && location.pathname === '/signin'}>{props.children}</Match>
+                <Match when={me() === null && location.pathname === '/signin'}>
+                    {/* Inside another app's web view the sign in would be lost: Safari first (WP-58). */}
+                    <Show when={inAppIos && !inAppStay()} fallback={props.children}>
+                        <InAppCard onContinue={() => setInAppStay(true)} />
+                    </Show>
+                </Match>
                 <Match when={signedIn()}>
-                    <main class="page" classList={{ playing: playing(), bleed: detail() }}>
+                    <Show when={navShown()}>
+                        <a class="skip-link" href="#main-nav" onClick={toNav}>{t('web.skip_to_navigation')}</a>
+                    </Show>
+                    <main class="page" classList={{ playing: playing(), bleed: detail() }} inert={picker() ? true : undefined}>
                         <ErrorBoundary
                             fallback={(e, reset) => (
                                 <div class="boot">
-                                    <p class="error">{errorText(e)}</p>
-                                    <button class="primary" onClick={reset}>Try again</button>
+                                    <p class="error" role="alert">{errorText(e)}</p>
+                                    <button class="primary" onClick={reset}>{t('common.try_again')}</button>
                                 </div>
                             )}
                         >
@@ -157,12 +317,25 @@ function Shell(props: ParentProps) {
             </Switch>
             <Show when={!playing()}>
                 {/* Reload cannot fetch a new version offline: the notice waits for the connection. */}
-                <Show when={!online()} fallback={<UpdateNotice />}>
+                <Show when={!online()} fallback={<Show when={unreachable()} fallback={<><LinkStatusLine /><Show when={!linkLine()}><UpdateNotice /></Show></>}><ReachBanner /></Show>}>
                     <p class="offline-line" role="status">{t('web.offline')}</p>
                 </Show>
             </Show>
+            <Show when={picker()}>
+                <Show when={ProfilesView()} fallback={<LockCover />}>
+                    {(View) => <Dynamic component={View()} />}
+                </Show>
+            </Show>
             <Toaster />
+            <SyncConflictAsk />
+            <Show when={signedIn()}>
+                <SponsorLayer />
+            </Show>
+            <SaveStatus />
             <CardMenu />
+            <ListPicker />
+            <PosterPicker />
+            <TrailerSheet />
             <Show when={sessionHere() === 'elsewhere'}>
                 <OtherTab />
             </Show>
@@ -188,8 +361,10 @@ export function App() {
             <Route path="/video/:chatId/:messageId" component={Detail} />
             <Route path="/watch/:chatId/:messageId" component={Watch} />
             <Route path="/settings/:page?" component={Settings} />
+            <Route path="/downloads" component={Downloads} />
             <Route path="/favourites" component={Favourites} />
             <Route path="/history/:tab?" component={HistoryPage} />
+            <Route path="/lists/:id?" component={ListsPage} />
             <Route path="*" component={NotFound} />
         </Router>
     )
@@ -211,7 +386,8 @@ function OtherTab() {
             <img class="boot-mark" src="/icon.svg" alt="" width="64" height="64" />
             <h1 id="other-tab-title">{t('web.other_tab_title')}</h1>
             <p class="muted">{t('web.other_tab_body')}</p>
-            <button class="primary" type="button" onClick={useHere}>{t('web.use_here')}</button>
+            {/* An alert dialog takes the keyboard: Enter on its one button works at once. */}
+            <button class="primary" type="button" ref={(el) => queueMicrotask(() => el.focus())} onClick={useHere}>{t('web.use_here')}</button>
         </div>
     )
 }

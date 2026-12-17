@@ -8,6 +8,7 @@
 // does: a kept file loads again with no download (one MSone count per file per device), and while
 // MSone is paused the sheet can still list what is kept. `stopped` deletes all of it.
 import { createStore, delMany, get, keys as storeKeys, set, type UseStore } from 'idb-keyval'
+import { wipeAllPicks } from './subpicks-db.ts'
 
 export const GATEWAY = 'https://subs.tmplayer.org'
 
@@ -469,6 +470,11 @@ export const KEEP_BYTES = 20 * 1024 * 1024
 const KEEP_SEARCHES = 100
 /** A store that does not answer (some private windows) is given up on rather than waited for. */
 const STORE_MS = 2000
+let storeMs = STORE_MS
+/** For the tests: how long a store gets before it is given up on (a hanging store then costs milliseconds, not seconds). */
+export function setKeepTimeout(ms: number = STORE_MS) {
+    storeMs = ms
+}
 const INDEX = 'index'
 
 function idbStore(): KeepStore {
@@ -504,7 +510,7 @@ let queue: Promise<unknown> = Promise.resolve()
 async function guarded<T>(p: () => Promise<T>, fallback: T): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
-        return await Promise.race([p(), new Promise<T>((resolve) => (timer = setTimeout(() => resolve(fallback), STORE_MS)))])
+        return await Promise.race([p(), new Promise<T>((resolve) => (timer = setTimeout(() => resolve(fallback), storeMs)))])
     } catch {
         return fallback
     } finally {
@@ -608,8 +614,11 @@ export async function keptHits(ask: Ask, where: { season: number | null; episode
     return hits.filter((h) => ix.files[fileKey(h, where)])
 }
 
-/** Deletes every kept MSone file and search (MSone stopped). */
+/** Deletes every kept MSone file and search, and the remembered subtitles of MSone (MSone stopped). */
 export function forgetKept(): Promise<void> {
+    // Whoever calls this (the health check, Settings), the picks' own copies of MSone's files go with it: subpicks-db.ts is the
+    // small module the page already holds, so the wipe never waits for the player's chunk.
+    void wipeAllPicks()
     return write(async () => {
         index = { files: {}, searches: {} }
         const all = await store.keys()

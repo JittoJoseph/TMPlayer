@@ -1,0 +1,148 @@
+# Motion, skeletons and layout tokens
+
+The single copy of the rules for how TMPlayer moves, waits and lines up (UX polish run, 2026-12-06).
+Code: `ui/src/shared/kotlin/com/tmplayer/ui/theme/` (`Motion.kt`, `Tokens.kt`,
+`Tone.kt`, `Palette.kt`), `ui/.../components/Skeleton.kt` and `SkeletonShapes.kt`; the web app has the
+same figures as CSS custom properties at the top of `webapp/src/styles.css`. Pictures of the skeletons
+per form factor: `design/ux-system/index.html`.
+
+## Motion
+
+- **Subtle and short.** Three durations: `Motion.Fast` 100 ms (a press, a focus), `Motion.Normal`
+  200 ms (an item entering, a panel), `Motion.Slow` 300 ms (a page, a hero). Nothing is longer:
+  `Motion.standard()` and `Motion.duration()` hold every tween to `Motion.MaxMs` (300).
+- **Curves.** `Motion.Standard` (Material's standard easing) for most things, `Motion.Decelerate` for
+  arriving, `Motion.Accelerate` for leaving. Springs are Material 3's standard motion scheme, no
+  bounce: in a composition `Motion.spatial()` / `Motion.effects()` (snap when motion is off),
+  outside one `Motion.Springs`.
+- **MotionScheme per platform.** On Android (material3 1.4.0, held for minSdk 23) `MotionScheme` and
+  `MaterialTheme.motionScheme` are internal to Kotlin (the compiler refuses them); on desktop and
+  iPhone (Compose Multiplatform material3 1.13, Jetpack 1.5) they are public. So shared code never
+  reads the scheme: `Motion.Springs` writes the standard figures out (spatial damping 0.9, stiffness
+  1400 / 700 / 300; effects damping 1, stiffness 3800 / 1600 / 800), and `MotionRulesTest` (jvm) holds
+  them equal to the desktop's `MaterialTheme.motionScheme`. Revisit when Android moves to material3
+  1.5 (needs minSdk 24). We do not use `MaterialExpressiveTheme` or the expressive scheme.
+- **One switch: may it move?** `rememberMotionAllowed()` (pure form `Motion.allowed`) is false when
+  any of these is true: the viewer's Reduce motion (`Motion.reduced`), the system's animations off
+  (`rememberReducedMotion()`: Android's animator duration scale or accessibility switch, GNOME,
+  macOS, Windows), a low-end device (`Motion.lowEnd`, set from `LowEndProbe` in `App`). When false:
+  no shimmer sweep, no scale, no slide, fades land at once. A garbage animator scale (negative, NaN,
+  infinite) reads as off (`Motion.scaleAllowsMotion`).
+- **Input first.** Motion starts on the input frame: open first, fill later.
+- **Pages and the hero** (springs hold no overshoot, every one snaps where motion is not allowed):
+
+| Token | Figure | Used for |
+| --- | --- | --- |
+| `Motion.PageEnter` | `Springs.slowSpatial`: most of the travel by 200 ms, at rest by 450 ms | a page rising into place |
+| `Motion.PageExit` | `Motion.Normal` on `Motion.Accelerate` | a page leaving, faster than it came |
+| `Motion.HeroTurn` | `Springs.slowSpatial` | the carousel's page change, auto and after a fling |
+| `Motion.Parallax` | 0.4 | the art layer against the page; the words move 1:1 |
+| `Motion.ArtLeadMs` | 50 | the words trail the art on a page's entry |
+| `Motion.PillSlide` | `Springs.fastSpatial` | the carousel's dot pill |
+| `Motion.HeroAdvanceMs` | 7 s (first advance 12 s) | the one dwell on phone, television, desktop and web |
+
+  Continue watching cards: the picture glides inside the still frame as the card scrolls, sideways in
+  its row and up or down with the page (`ParallaxArt`, `ui/.../components/CardParallax.kt`; web
+  `ui/cardParallax.ts`). The picture is enlarged by `Motion.Parallax` x 0.3 (1.12) and slides at most
+  the room that leaves; off where motion is not allowed and on a television.
+
+  The carousel's active dot is a pill that fills over the dwell (`CarouselDots`); still on a television, when paused or when motion is off.
+  The phone Home carousel loops continuously in both directions via virtual page cycles on `Motion.HeroTurn`.
+  Web: `--parallax`, `--page-enter`, `--page-exit`, `--hero-turn` (a tween standing in for the spring) and `HERO_ADVANCE_MS`.
+- **Television.** Minimal: focus scale and ring, page fades only when allowed, a still shimmer always
+  (`Motion.television`). No hover or touch-only motion.
+
+## Press and entrance (`ui/.../components/Micro.kt`, `PressButtons.kt`)
+
+One system, no second copy (MI5, 2026-12-08: the three unused helpers `pressFeedback`, `enterFade` and
+the `focusScale` modifier were deleted; the television's focus scale is the `focusScale` property of
+`FocusStyle`).
+
+| What | Feel | Where |
+| --- | --- | --- |
+| `Modifier.pressScale(interactions, depth)` | sinks to `depth` over `Motion.Fast` 100 ms, comes back on `Micro.release()` (critically damped, no bounce); the ripple stays | pills (filled, tonal, outlined buttons) `Micro.PillPressScale` 0.97, round icon buttons `Micro.PressScale` 0.92. Phone, tablet, desktop; nothing on a TV (`LocalFocusStyle.tv`) and nothing when `rememberMotionAllowed()` is false |
+| `PressButton`, `PressTonalButton`, `PressOutlinedButton`, `PressIconButton` | Material's own button with `pressScale` on its interaction source; same parameters as Material's | every native button: `TmButton`, `TmSecondaryButton`, the desktop's dialogs, rows and icon buttons. Use these, never a bare Material `Button`, `OutlinedButton`, `FilledTonalButton` or `IconButton` |
+| `Modifier.riseIn(index, enabled)` | a block fades in and rises 12 dp over 200 ms, 40 ms per index (most 6) | a page's blocks on first composition; nothing with less motion or on a TV |
+| `Modifier.jumpTarget(target)` (`JumpTarget.kt`) | the row a Settings search or an "Also in" link landed on wears a 2 dp accent ring for 1.5 s (`FoundRing`), the last 200 ms fading; with Reduce motion it stays full and goes at once. The web's `.set-found` | phone, tablet, desktop; none on a TV, whose focus ring already marks the row |
+
+Only a graphics layer scales, so a button's layout and every screenshot of it stay as Material draws them.
+The web press (`.btn:active`) is the same 0.97 over 100 ms with no bounce.
+
+## Loading: cache first, skeleton second, words third
+
+1. Show the last session's content at once (UX2's Home snapshot); refresh quietly.
+2. Only with nothing cached: a skeleton the exact size of the real content (below), shimmer sweep
+   `SHIMMER_SWEEP_MS` 1.6 s, still when motion is not allowed or on a TV.
+3. After 3 s (`SkeletonTimeouts.STILL_LOADING_AFTER_MS`, `rememberSkeletonStalled(key)`): swap the
+   skeleton for `StillLoadingLine(onRetry)` ("Still loading" and Retry). Never an endless shimmer.
+
+Skeleton shapes (`SkeletonShapes.kt`), all on one `rememberShimmer()` per screen:
+`CardSkeleton(shimmer, width, poster, caption)` with `CardCaption.Touch | Tv | Desktop | None` and the
+real card's width (`CardSize.poster/wide/continueWidth(touch, cover)`, the desktop's fitted width);
+`DetailRowSkeleton()` (the `DetailListRow` frame, raised shimmer); `ChipSkeleton` (32 dp);
+`TextLineSkeleton(shimmer, style, lines)` (measured by an invisible line of the same style, so font
+scale and metrics match); `HeroSkeleton` (fills the real hero's box). `SkeletonShapesTest` holds each to
+the real thing's size at phone, TV (every cover size) and desktop, fonts 1, 1.3 and 2.
+
+## Layout tokens (`Tokens.kt`, `Palette.kt`, `Tone.kt`)
+
+- **Shapes:** `Corner` 4 / 8 / 12 / 16 / 28 dp (no sixth radius); `TmShape.Small`... `TmShape.Poster`
+  (12 dp, the same as Medium).
+- **Spacing:** `Space.X1`... `Space.X12`, a 4 dp grid.
+- **Gutters:** `Gutter.of(width, tv)`: compact (under 600 dp) 16, medium (600 to 839) 24, expanded
+  (840 and up) 32; television 48 by 27 dp (`Gutter.TvHorizontal`, `TvVertical`, 5 % overscan). Left
+  and right are always equal.
+- **Icons:** `IconSize.Small` 16, `Medium` 20, `Standard` 24, `Large` 32 (TV), `Hero` 48.
+- **Tonal surfaces:** `Tone.surfaceLowest < surface < surfaceMid < surfaceHigh < surfaceHighest`, all
+  from the Material scheme, so light, dark, pure black and Material You (wallpaper colours on
+  Android 12+, the brand `TmSchemes` below that or when the viewer prefers it) all work. Lift with a
+  tone or a border, not a shadow. State layers: `Tone.pressOverlay` (10 %), `Tone.hoverOverlay` (8 %).
+- **Brand colours stay.** Never change `TmSchemes` or the accents the user chose.
+
+## Web (`webapp/src/styles.css`)
+
+Motion is Material 3's tokens (2026-12-08, MI7): `--dur-fast` / `--dur-150` / `--dur-normal` / `--dur-250` /
+`--dur-slow` (100 / 150 / 200 / 250 / 300 ms), `--ease-standard` (also `--ease`), `--ease-decelerate`
+(arriving, M3 standard-decelerate), `--ease-accelerate` (leaving), the `--ease-emphasized-*` pair for a
+big move, `--focus-scale`, `--sweep`, the state layers `--hover-pct` 8 % and `--press-pct` 10 % (and the
+layers `--hover-layer`, `--press-layer`), the radii (`--r-*`, `--r-poster`), `--space-1`...
+`--space-12`, `--gutter-compact/medium/expanded`, `--tv-safe-x/y`, `--icon-*`. A transition or
+animation names its duration from these (or a literal on the same scale) and its curve from `--ease*`:
+never a keyword (`ease`, `ease-out`), never an overshoot. Looping spinners and sweeps stay `linear`.
+`motionTokens.test.ts` fails on a keyword easing or an off-scale duration. Under
+`prefers-reduced-motion: reduce` (unless Settings says Full) or `html[data-motion="reduce"]` the
+durations become 0 and `.skeleton` stops sweeping. The bar highlight slides 300 ms on the standard
+curve. The home carousel has no arrow buttons on any form (HX65). Logical properties only
+(`margin-inline`, `padding-block`, `inset-inline-start`) so RTL mirrors. The site (tmplayer.org) has its own layer
+(below). The native toast fades (`ToastLayout.EnterMs` / `ExitMs`, 150 / 100 ms) match the web's
+`--dur-150` / `--dur-fast`: one set of durations, change them together.
+
+## Site (`site/src/styles/styles.css`, 2026-12-10)
+
+The site follows Material 3 Expressive as m3.material.io itself does (study and values:
+`site/design/guides-2026-12-10/STYLE.md`). Tokens at the top of the stylesheet: `--dur-50` to
+`--dur-700`, `--ease-standard`, `--ease-decel` (emphasized decelerate, arriving), `--ease-accel`
+(emphasized accelerate, leaving), `--ease-emphasized` (the two-part path as `linear()`), and the
+Expressive springs as `linear()` curves with their settle times: `--spring-fast` (damping 0.6,
+stiffness 800, 450 ms) for a press, `--spring-default` (0.8, 380, 600 ms) for cards and shared
+elements, `--spring-effects` (1.0, 1600, 250 ms) for colour and opacity. `springs.py` beside the
+study writes them. Rules:
+
+- Transform and opacity only on anything that runs while scrolling or idling; a press may morph a
+  border radius (the pill's corners pull in to 12 px and spring back). Nothing scales on press.
+- Hover lifts a card 3 px with a state layer (6 per cent on-surface), mouse only; the picture in it
+  stays put.
+- Scroll reveals use `animation-timeline: view()` where supported, app.js's IntersectionObserver
+  elsewhere; nothing starts from opacity 0 above the fold, so the first paint is the page.
+- No idle or time-based motion on pictures or devices (user, 2026-12-10): no float, bob, settle,
+  slide-in or entrance on an image. A clay picture, the home hero's devices and the privacy screen
+  move only with the scroll (`sfx-rise`, `sfx-depth` on a view timeline; app.js writes `--sfx-p`
+  once a frame where view timelines are missing), a few pixels each, and run back when the reader
+  scrolls back; a still page is a still picture.
+- One sliding highlight per group of items (`data-glide`, app.js "Glide"): a full pill state layer
+  that follows the pointer and keyboard focus on `--spring-default`; it jumps under reduced motion.
+  Menus open by scaling from their button with a fade and close faster on the accelerate curve.
+- Page to page: cross-document View Transitions; a hub card's picture and the page's head picture
+  share a `view-transition-name` (`components/article/art.ts`).
+- `prefers-reduced-motion: reduce`: no transforms, no loops, no view transitions; the global block
+  collapses every duration.

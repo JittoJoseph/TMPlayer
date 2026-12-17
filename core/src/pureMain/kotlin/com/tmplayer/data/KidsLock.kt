@@ -103,10 +103,22 @@ object ChatGate {
         }
     }
 
+    /**
+     * True once the stored lock has been read (or set): until then [allowed] is null, which reads as
+     * "off", so nothing may be drawn from a cache before it ([EarlyHome]).
+     */
+    val loaded: StateFlow<Boolean> = ready.asStateFlow()
+
     /** Sets the gate directly. For tests, and for a process with no store to follow. */
     fun set(chats: Set<Long>?) {
         state.value = chats
         ready.value = true
+    }
+
+    /** Back to "not read yet", as at a cold start before the store answers. For tests. */
+    fun unreadForTest() {
+        state.value = null
+        ready.value = false
     }
 
     /** Waits, briefly, for the stored lock to be read, then answers with it. */

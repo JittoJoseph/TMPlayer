@@ -18,13 +18,24 @@ data class TouchPrefs(
     val holdSpeed: Float = HOLD_DEFAULT,
     /** How long the controls stay up while playing; zero keeps them up until tapped away. */
     val controlsTimeoutMs: Long = TIMEOUT_DEFAULT_MS,
+    /**
+     * The viewer has chosen [controlsTimeoutMs] (it is in the store). Until then a television uses
+     * [TIMEOUT_TV_DEFAULT_MS]; a stored choice, even 3.5 s, is never changed. See [timeoutFor].
+     */
+    val controlsTimeoutStored: Boolean = true,
     val seekGesture: Boolean = true,
     val brightnessGesture: Boolean = true,
     val volumeGesture: Boolean = true,
     val haptics: Boolean = true,
     /** The total on the times line reads as the time left instead. */
     val showRemaining: Boolean = false,
+    /** The next video starts at the brightness the last one was left at, not at the system's (WP-27). Off until chosen. */
+    val rememberBrightness: Boolean = false,
 ) {
+    /** How long the controls stay up on this device: a television's own default until the viewer chooses. */
+    fun timeoutFor(tv: Boolean): Long =
+        if (tv && !controlsTimeoutStored) TIMEOUT_TV_DEFAULT_MS else controlsTimeoutMs
+
     companion object {
         const val DOUBLE_TAP_DEFAULT_MS = 10_000L
         val DOUBLE_TAP_CHOICES_MS = listOf(5_000L, 10_000L, 15_000L, 30_000L)
@@ -33,7 +44,31 @@ data class TouchPrefs(
         /** Zero is "off". */
         val HOLD_CHOICES = listOf(0f, 1.5f, 2f, 3f)
 
-        const val TIMEOUT_DEFAULT_MS = 3_500L
+        /** 5 s since T5 (2026-12-05); a stored choice, even 3.5 s, stays. */
+        const val TIMEOUT_DEFAULT_MS = 5_000L
+
+        /** Brightness steps of the player's page and the share of the system's own, in per cent (WP-27). */
+        const val BRIGHTNESS_STEP = 10
+        const val BRIGHTNESS_MIN = 2
+
+        /** The stored level meaning "follow the system". */
+        const val BRIGHTNESS_SYSTEM = -1
+
+        /** A stored level off the range reads as the system's: a bad write never leaves the screen black. */
+        fun sanitiseBrightness(percent: Long?): Int =
+            // Checked as stored, before narrowing: 4294967346 would wrap to 50 (PB2-18).
+            percent?.takeIf { it in BRIGHTNESS_MIN.toLong()..100L }?.toInt() ?: BRIGHTNESS_SYSTEM
+
+        /** The next page level up or down from [percent] on the 10 per cent steps, held between 10 and 100; from the system's start at 50. */
+        fun stepBrightness(percent: Int, up: Boolean): Int {
+            val from = if (percent < BRIGHTNESS_MIN) 50 else percent
+            // To the next multiple of ten in the direction asked: 37 goes to 40 up and 30 down, 50 to 60 and 40.
+            val steps = if (up) (from / BRIGHTNESS_STEP + 1) * BRIGHTNESS_STEP else ((from - 1) / BRIGHTNESS_STEP) * BRIGHTNESS_STEP
+            return steps.coerceIn(BRIGHTNESS_STEP, 100)
+        }
+
+        /** A remote needs longer than a thumb to reach the row and a button on it. */
+        const val TIMEOUT_TV_DEFAULT_MS = 5_000L
         /** Zero is "never". */
         val TIMEOUT_CHOICES_MS = listOf(2_000L, 3_500L, 5_000L, 8_000L, 0L)
 

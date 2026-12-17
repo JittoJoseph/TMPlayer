@@ -89,15 +89,26 @@ shows through in the background. They are listed under Selected twins below.
 | `Account` | UserCircle |  | Material AccountCircle | An account. |
 | `Person` | User |  | Material Person | A person. |
 | `Group` | UserGroup |  | TmIcons.Group | A group. |
+| `PersonAdd` | UserAdd01 |  |  | Choose chats: a person with a plus. |
 | `Channel` | Megaphone02 |  | TmIcons.Channel | A broadcast channel. |
 | `Phone` | SmartPhone01 |  | Material Phone | A phone. |
 | `Email` | Mail01 |  | Material Email | Email. |
+| `QrCode` | QrCode |  |  | Sign in by scanning a code; the QR step's glyph. |
+| `PieChart` | PieChart |  |  | Storage use: the parts of what the app holds. |
+| `Link` | Link01 |  |  | A link, as the sign in's QR pane offers. |
+| `Video` | Video01 |  |  | The intro's first page: a video. |
+| `Flash` | Flash |  |  | The intro's second page: starts while it loads. |
+| `Shield` | Shield01 |  |  | The intro's last page: just you and Telegram. |
+| `Sun` | Sun03 |  |  | The intro's theme toggle, in the dark theme (to light). |
 | `Language` | Globe02 |  | TmIcons.Language | The language setting. |
 | `TextSize` | TextFont |  | TmIcons.TextSize | The interface size. |
 | `Theme` | Moon02 |  | TmIcons.Theme | The theme. |
 | `Palette` | PaintBoard |  | TmIcons.Palette | Wallpaper colours. |
 | `Image` | Image01 |  | TmIcons.Image | Posters, thumbnails. |
 | `Frames` | Album02 |  | TmIcons.Frames | Preview frames over the scrub bar. |
+| `Chip` | Cpu |  |  | The video decoder and the player engine under Playback. |
+| `Layers` | Layers01 |  |  | Play in the chat's order (Playback). |
+| `Sync` | ArrowDataTransferHorizontal |  |  | Tunneled playback, the video's direct path (Playback). |
 | `Logs` | File01 |  | TmIcons.Logs | Save logs. |
 | `Bug` | Bug01 |  | TmIcons.Bug | Report a problem. |
 | `Gavel` | Legal01 |  | TmIcons.Gavel | Lawful use. |
@@ -133,6 +144,8 @@ shows through in the background. They are listed under Selected twins below.
 | `Tv` | Tv01 |  |  | A TV in the cast picker. |
 | `Rewind` | Backward01 |  |  | Skip back, on the cast screen. |
 | `FastForward` | Forward01 |  |  | Skip forward, on the cast screen. |
+| `JumpBackRing` | GoBackward10Sec |  | a drawn arc | The jump back beside play, its figure drawn in the ring. |
+| `JumpForwardRing` | GoForward10Sec |  | a drawn arc | The jump forward beside play, its figure drawn in the ring. |
 
 ## Selected twins: `TmIcons.selectedOf`
 
@@ -155,11 +168,13 @@ shows through in the background. They are listed under Selected twins below.
 
 | Drawable | Hugeicons | Mirrored | Size | Used for |
 | --- | --- | --- | --- | --- |
-| `ic_arrow_back` | ArrowLeft02 | yes | 24 dp | The player's back button. |
+| `ic_arrow_back` | ArrowLeft02 | yes | 24 dp | The player's back button, alone in its glass circle. |
 | `ic_more_vert` | MoreVertical |  | 24 dp | The player's overflow. |
 | `ic_player_next` | Next |  | 24 dp | Next episode on the player row. |
 | `ic_player_previous` | Previous |  | 24 dp | Previous episode on the player row. |
 | `ic_player_forward` | Forward02 |  | 24 dp | The seek step setting. |
+| `ic_seek_back` | GoBackward10Sec |  | 24 dp | The jump back beside play, without its 10. |
+| `ic_seek_forward` | GoForward10Sec |  | 24 dp | The jump forward beside play, without its 10. |
 | `ic_episodes` | ListVideo |  | 24 dp | The player's episodes button. |
 | `ic_subtitles` | Subtitle |  | 36 dp | Subtitles, on the player row and in settings. |
 | `ic_audio_language` | Headphones |  | 36 dp | Audio track, on the player row and in settings. |

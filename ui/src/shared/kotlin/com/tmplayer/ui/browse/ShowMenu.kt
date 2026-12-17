@@ -62,6 +62,8 @@ class ShowActions(
     val onMark: ((ShowMarks.Choice) -> Unit)? = null,
     /** The chat the show was posted in, from a page or menu opened outside it; null leaves it out. */
     val onOpenChat: (() -> Unit)? = null,
+    /** Puts the whole show in one of the viewer's named lists (HX43); null leaves it out. */
+    val onAddToList: (() -> Unit)? = null,
     /** That chat's name, for "Go to" on the menu. */
     val chatTitle: String = "",
 )
@@ -105,6 +107,7 @@ fun ShowMenu(
                     },
                 )
             }
+            actions.onAddToList?.let { pick -> add(MenuLine(s.listsAddTo, TmIcons.List, s.listsAddToDetail) { onDismiss(); pick() }) }
             if (actions.onMark != null && choices.isNotEmpty()) {
                 add(MenuLine(s.seriesMarkTitle, TmIcons.Check, null) { marks = true })
             }
@@ -127,12 +130,18 @@ fun ShowMenu(
 internal fun markLabel(choice: ShowMarks.Choice, s: Messages): String = when (choice.scope) {
     ShowMarks.Scope.Season -> if (choice.watched) s.seriesMarkSeasonWatched(choice.season ?: 1) else s.seriesMarkSeasonUnwatched(choice.season ?: 1)
     ShowMarks.Scope.Show -> if (choice.watched) s.seriesMarkShowWatched else s.seriesMarkShowUnwatched
+    // An episode's own lines (HX108) only ever mark watched.
+    ShowMarks.Scope.Through -> s.seriesMarkThrough
+    ShowMarks.Scope.Following -> s.seriesMarkFollowing
 }
 
-private class MenuLine(val label: String, val icon: ImageVector, val detail: String?, val onSelect: () -> Unit)
+/** True in a test that draws [MenuCard] in place of its dialog, so a remote's focus can be read. */
+val LocalMenuCardInline = androidx.compose.runtime.staticCompositionLocalOf { false }
+
+internal class MenuLine(val label: String, val icon: ImageVector, val detail: String?, val onSelect: () -> Unit)
 
 @Composable
-private fun MenuCard(
+internal fun MenuCard(
     title: String,
     subtitle: String?,
     lines: List<MenuLine>,
@@ -142,7 +151,7 @@ private fun MenuCard(
 ) {
     val first = remember { FocusRequester() }
     val tv = !isTouch()
-    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+    val body: @Composable () -> Unit = {
         Column(
             Modifier
                 .widthIn(min = 280.dp, max = 440.dp)
@@ -176,6 +185,9 @@ private fun MenuCard(
             }
         }
     }
+    // A window of its own, as every card is; tests set [LocalMenuCardInline] to draw it in place,
+    // since a dialog's window takes no focus under Robolectric.
+    if (LocalMenuCardInline.current) body() else androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) { body() }
     // A remote lands on the first line; the dialog's window takes a frame or two to have focus.
     LaunchedEffect(tv, lines.size) {
         if (!tv) return@LaunchedEffect
@@ -187,7 +199,7 @@ private fun MenuCard(
 }
 
 @Composable
-private fun MenuRow(label: String, icon: ImageVector?, detail: String?, onClick: () -> Unit, modifier: Modifier) {
+internal fun MenuRow(label: String, icon: ImageVector?, detail: String?, onClick: () -> Unit, modifier: Modifier) {
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusVisibleAsState()
     val shape = RoundedCornerShape(12.dp)

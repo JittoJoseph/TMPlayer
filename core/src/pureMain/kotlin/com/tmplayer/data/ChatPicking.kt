@@ -11,19 +11,21 @@ package com.tmplayer.data
 object ChatPicking {
 
     /**
-     * Which chats the list is narrowed to. Telegram's folders join this with HX29; until then a
-     * folder is reached on the Chats page as before.
+     * Which chats the list is narrowed to by kind. A Telegram folder is the other way to narrow it
+     * (HX29): [rows]' `folder`, one at a time with a scope, never both.
      */
     enum class Scope { All, Archived, Channels, Groups, People }
 
     /**
      * A band of the list, in the order they are drawn.
      *
-     * [Recommended] and [Starred] only stand while the whole list is shown: a search or a filter
-     * is a question about every chat, and answering it with three headings in the way hides what
-     * was asked for.
+     * [Added], [Recommended] and [Starred] only stand while the whole list is shown: a search or a
+     * filter is a question about every chat, and answering it with headings in the way hides what
+     * was asked for. [Added] holds the chats the viewer had added when the picker opened, first
+     * under Saved Messages, so reopening the picker to add one more shows what is already in and
+     * never lists those chats a second time under Recommended.
      */
-    enum class Band { Saved, Recommended, Starred, Chats, Archived, Gone }
+    enum class Band { Saved, Added, Recommended, Starred, Chats, Archived, Gone }
 
     /**
      * One row. [chat] is null for a [Band.Gone] row, which is drawn from the name the chat had
@@ -37,15 +39,24 @@ object ChatPicking {
         val starred: Boolean = false,
     )
 
-    /** What the foot says: how many chats are ticked, and how many videos they hold between them. */
-    data class Total(
-        val chats: Int,
-        /** Summed over the chats whose count is known; [counted] says how many that was. */
-        val videos: Int,
-        val counted: Int,
-    ) {
-        /** Whether every ticked chat has been counted, so the figure is not still filling in. */
-        val whole: Boolean get() = counted == chats
+    /** Whether [chat] is in Telegram folder [folderId], as the folders were last read ([ChatSummary.folderIds]). */
+    fun inFolder(chat: ChatSummary, folderId: Int): Boolean = folderId in chat.folderIds
+
+    /**
+     * The folders the picker offers as filters (HX29): Telegram's own, in its order, without the
+     * ones that already are a scope (its suggested Channels, Groups and Private folders list what
+     * those scopes list). Folders sharing a title stay separate, told apart by id.
+     */
+    fun pickable(folders: List<ChatFolderSummary>): List<ChatFolderSummary> = folders
+        .distinctBy { it.id }
+        .filter { scopeOf(it) == null }
+
+    /** The scope a Telegram suggested folder (known by its icon, which only those carry) duplicates, or null. */
+    fun scopeOf(folder: ChatFolderSummary): Scope? = when (folder.icon) {
+        "Channels" -> Scope.Channels
+        "Groups" -> Scope.Groups
+        "Private" -> Scope.People
+        else -> null
     }
 
     /** Whether [chat] belongs in [scope]. Saved Messages counts as a person, as it does elsewhere. */
@@ -65,6 +76,11 @@ object ChatPicking {
      * @param added the ids added now, for the rows that have no chat left.
      * @param addedNames what those chats were called when they were added.
      * @param recommended [ChatSuggestions.recommend]'s answer, in its order.
+     * @param alreadyAdded the chats added when the picker opened, fixed for the opening so a row
+     *   never moves between bands as it is ticked or unticked.
+     * @param folder the Telegram folder the list is narrowed to, or null. It stands in place of a
+     *   scope: a folder lists what Telegram puts in it, archived chats among them, with no band of
+     *   their own (as under the Archived scope).
      * @param listComplete whether the chat list is whole. A chat still on its way is simply not
      *   here yet, and must not be called gone: HX32's partial load would otherwise mark half an
      *   account as left.
@@ -78,10 +94,12 @@ object ChatPicking {
         query: String = "",
         scope: Scope = Scope.All,
         listComplete: Boolean = false,
+        alreadyAdded: Set<Long> = emptySet(),
+        folder: Int? = null,
     ): List<Row> {
         val searching = query.isNotBlank()
-        val whole = !searching && scope == Scope.All
-        val inScope = chats.filter { inScope(it, scope) }
+        val whole = !searching && scope == Scope.All && folder == null
+        val inScope = if (folder != null) chats.filter { inFolder(it, folder) } else chats.filter { inScope(it, scope) }
         // Ranked, not filtered, by the same rule as the Chats page: the accent nobody types and
         // the letter mistyped on a remote still find the chat.
         val matching = if (searching) Fuzzy.rank(inScope, query) { it.title } else inScope
@@ -98,6 +116,8 @@ object ChatPicking {
         for (chat in saved) out += Row(chat.id, chat.title, Band.Saved, chat, chat.id in starred)
         if (whole) {
             val byId = rest.associateBy { it.id }
+            // What is in already, in the chat list's order, before anything is offered.
+            if (alreadyAdded.isNotEmpty()) for (chat in rest) if (chat.id in alreadyAdded) add(chat, Band.Added)
             // In the recommendation's order, which is fullest first.
             for (id in recommended) byId[id]?.let { add(it, Band.Recommended) }
             // Starred next: the viewer said these matter, so they are not hunted for down the list.
@@ -107,7 +127,7 @@ object ChatPicking {
         // The archive has a band of its own under the rest, not a separate screen: a movie channel
         // archived to keep Telegram tidy is still a movie channel. Under the Archived scope the
         // chats above are already the archived ones, so nothing lands here twice.
-        for (chat in rest) if (chat.isArchived) add(chat, if (scope == Scope.Archived) Band.Chats else Band.Archived)
+        for (chat in rest) if (chat.isArchived) add(chat, if (scope == Scope.Archived || folder != null) Band.Chats else Band.Archived)
         if (whole && listComplete) {
             val names = addedNames.associate { it.id to it.title }
             for (id in added) {
@@ -175,19 +195,6 @@ object ChatPicking {
     fun foldedIn(rows: List<Row>, counts: Map<Long, ChatCount>, ticked: Set<Long>, band: Band): List<Row> =
         rows.filter { it.band == band && folds(it, counts, ticked) }
 
-    /**
-     * The chats of [rows] still to count in the background, past the head start: uncounted, not
-     * Gone, in list order, at most [limit] so one pass is bounded.
-     */
-    fun toCount(rows: List<Row>, counts: Map<Long, ChatCount>, limit: Int = Int.MAX_VALUE): List<Long> {
-        val out = ArrayList<Long>()
-        for (row in rows) {
-            if (out.size >= limit) break
-            if (row.band != Band.Gone && !counts.containsKey(row.id)) out += row.id
-        }
-        return out
-    }
-
     /** The ids of [rows], which is what Select all and Clear act on: what is on the screen now. */
     fun visible(rows: List<Row>): Set<Long> = rows.asSequence().filter { it.band != Band.Gone }.mapTo(LinkedHashSet()) { it.id }
 
@@ -206,6 +213,28 @@ object ChatPicking {
     fun toggle(ticked: Set<Long>, id: Long): Set<Long> =
         if (id in ticked) ticked.filterTo(LinkedHashSet()) { it != id } else LinkedHashSet(ticked).apply { add(id) }
 
+    /** Saved Messages' id in [chats], or null while the list has not brought it. */
+    fun savedId(chats: List<ChatSummary>): Long? = chats.firstOrNull { it.kind == ChatKind.Saved }?.id
+
+    /**
+     * The ticks a viewer who has never answered starts with (HX86): Saved Messages, which every
+     * account has and where a forwarded video lands, so the setup's Done works at once. Empty
+     * while the list has not brought Saved Messages yet.
+     */
+    fun freshTicks(chats: List<ChatSummary>): Set<Long> = savedId(chats)?.let { setOf(it) }.orEmpty()
+
+    /**
+     * The ticks that come back when "All chats" is switched off (HX86): the ones kept, minus a chat
+     * the viewer has since left (dropped quietly, but only once the list is whole, so a chat still
+     * on its way is never called gone). Never empty: with nothing kept, or nothing left of it, the
+     * answer is Saved Messages, as for a fresh install, when the list has it.
+     */
+    fun afterAllOff(kept: Set<Long>, chats: List<ChatSummary>, listComplete: Boolean): Set<Long> {
+        val here = if (listComplete) chats.mapTo(HashSet()) { it.id } else null
+        val back = if (here == null) kept else kept.filterTo(LinkedHashSet()) { it in here }
+        return back.ifEmpty { freshTicks(chats) }
+    }
+
     /**
      * Above this many chats in one go, the viewer is asked first: every added chat is read, and
      * two hundred of them is a wait worth warning about rather than discovering.
@@ -215,23 +244,27 @@ object ChatPicking {
     /** Whether ticking [adding] more chats at once is worth a word first. */
     fun needsConfirm(adding: Int): Boolean = adding > CONFIRM_OVER
 
-    /** The foot's figures. A chat with no count yet simply adds nothing to the number. */
-    fun total(ticked: Set<Long>, counts: Map<Long, ChatCount>): Total {
-        var videos = 0
-        var counted = 0
-        for (id in ticked) {
-            val known = counts[id] as? ChatCount.Known ?: continue
-            videos += known.videos
-            counted++
+    /**
+     * The order the account is counted in: Saved Messages, then channels (a video library is nearly
+     * always one), then groups, then people, Telegram's own recency inside each. A stable order, so
+     * two runs over the same account agree.
+     */
+    fun scanOrder(chats: List<ChatSummary>): List<ChatSummary> {
+        fun rank(chat: ChatSummary) = when (chat.kind) {
+            ChatKind.Saved -> 0
+            ChatKind.Channel -> 1
+            ChatKind.Group -> 2
+            ChatKind.Direct -> 3
         }
-        return Total(ticked.size, videos, counted)
+        return chats.sortedBy(::rank)
     }
 
     /**
-     * The chats worth counting before any row is drawn, so the Recommended band can appear within
-     * the first seconds: the head of the list, in Telegram's own order of recency, and Saved
-     * Messages. Everything past this is counted as its row comes on screen, and nothing is
-     * counted at all once the picker closes.
+     * The chats counted before any row is drawn, so the Recommended band can appear within the
+     * first seconds: Saved Messages and the head of the list in Telegram's own order of recency,
+     * which is where the chats the viewer watches from are. The rest of the account is counted
+     * behind it in [scanOrder], in the background, and nothing is counted at all once the picker
+     * closes.
      */
     fun headStart(chats: List<ChatSummary>, ahead: Int = COUNT_AHEAD): List<Long> {
         val out = LinkedHashSet<Long>()
@@ -244,9 +277,9 @@ object ChatPicking {
     }
 
     /**
-     * How far ahead the counts run before the viewer scrolls. Sixty chats at three at a time is
-     * twenty rounds, which an account of three thousand finishes in seconds and a television does
-     * not feel; the recommendation is made from these.
+     * How far ahead the counts run first. Sixty chats at three at a time is twenty rounds, which
+     * the first band is made from within seconds; the rest of the account follows in the
+     * background and the band is ranked again as it arrives ([ChatSuggestions.refine]).
      */
     const val COUNT_AHEAD = 60
 

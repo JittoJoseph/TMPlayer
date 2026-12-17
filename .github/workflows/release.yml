@@ -40,7 +40,7 @@ jobs:
       # "true" for a test version (vX.Y.Z-beta.N), "false" for a release.
       prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Android will not install an APK whose versionCode is lower than the installed one, so it
       # is derived arithmetically from the tag: major*1000000 + minor*10000 + patch*100 + stage,
@@ -62,23 +62,51 @@ jobs:
     runs-on: ubuntu-latest
     # Attach required reviewers to this environment in repo settings to gate access to the key.
     environment: release
+    outputs:
+      # "true" when the APK came from the maintainer's machine (the prebuilt step below).
+      prebuilt: ${{ steps.prebuilt.outputs.found }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The whole history, so the test skip below can tell what changed since CI last passed.
           fetch-depth: 0
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
+      # A release can be built and signed on the maintainer's machine (scripts/release-local.sh,
+      # docs/RELEASING.md "Building the release on your machine") and left in the private draft
+      # release prebuilt-<tag>. When that draft holds this job's files, scripts/release-prebuilt.sh
+      # checks them (SHA256SUMS, built from this very commit at this version, signed by the release
+      # key in .github/release-signing-cert.sha256 and by no other, 16 KB alignment), puts them where
+      # the build below would have, and every build step is skipped. A draft that is there but
+      # fails a check stops the release. Without a draft, everything below runs as it always has.
+      - name: Look for a prebuilt APK
+        id: prebuilt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          scripts/release-prebuilt.sh "$GITHUB_REF_NAME" android "$PWD"
+          rc=$?
+          set -e
+          case "$rc" in
+            0) echo "found=true" >> "$GITHUB_OUTPUT"
+               echo "::notice::Using the APK and R8 mapping built on the maintainer's machine (draft release prebuilt-$GITHUB_REF_NAME); nothing is built here." ;;
+            3) echo "found=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::The draft release prebuilt-$GITHUB_REF_NAME is there but its Android files did not pass the checks above"; exit 1 ;;
+          esac
+
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        if: steps.prebuilt.outputs.found != 'true'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Restore signing key
+        if: steps.prebuilt.outputs.found != 'true'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -98,6 +126,7 @@ jobs:
           EOF
 
       - name: Write Telegram credentials
+        if: steps.prebuilt.outputs.found != 'true'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -111,7 +140,9 @@ jobs:
           # Optional too: without it films get no posters in that build.
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           # Optional: without it a detail page shows the provider's own score alone.
-          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+          # Optional: the log inbox worker's /v1/report address. Without it "Send to developer",
+          # "Wrong title?" and the feedback route are hidden in that build.
+          LOG_UPLOAD_URL: ${{ secrets.LOG_UPLOAD_URL }}
         run: |
           if [ -z "$TG_API_ID" ]; then
             echo "::error::TG_API_ID is not set, so the released APK would not be able to sign in"
@@ -133,20 +164,21 @@ jobs:
           OPENSUBTITLES_API_KEY=$OPENSUBTITLES_API_KEY
           MSONE_GATEWAY_KEY=$MSONE_GATEWAY_KEY
           TMDB_API_KEY=$TMDB_API_KEY
-          OMDB_API_KEY=$OMDB_API_KEY
+          LOG_UPLOAD_URL=$LOG_UPLOAD_URL
           EOF
 
-      # CI runs the same tests on every push to main, so a tag on code CI has already passed
+      # The Android check runs the same tests (on a pull request, and nightly when main moved), so a tag on code CI has already passed
       # does not run them again: that took about an hour of the 1.25.0 run. The tests do run
       # when no passing CI run is found on an ancestor of the tag, or when anything since that
       # run touches more than the paths CI itself skips (plus the store listing text).
       - name: Check whether CI already tested this code
         id: tested
+        if: steps.prebuilt.outputs.found != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          safe='^(site/|docs/|fastlane/|desktop/packaging/aur/)|\.md$'
-          for sha in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=30" --jq '.workflow_runs[].head_sha'); do
+          safe='^(site/|docs/|fastlane/|desktop/packaging/aur/|\.github/workflows/release\.yml$)|\.md$'
+          for sha in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/android-check.yml/runs?branch=main&status=success&per_page=30" --jq '.workflow_runs[].head_sha'); do
             git merge-base --is-ancestor "$sha" HEAD 2>/dev/null || continue
             changed="$(git diff --name-only "$sha" HEAD | grep -Ev "$safe" || true)"
             if [ -z "$changed" ]; then
@@ -160,7 +192,7 @@ jobs:
       # Debug only: the promo and release variants run the same test sources, and since AGP 9
       # only the tested build type (debug) gets a unit test task at all.
       - name: Run unit tests
-        if: steps.tested.outputs.skip != 'true'
+        if: steps.prebuilt.outputs.found != 'true' && steps.tested.outputs.skip != 'true'
         run: ./gradlew :core:jvmTest :ui:jvmTest :app:testDebugUnitTest
 
       # The FFmpeg extension with TMPlayer's extra video decoders and light video mode, built from
@@ -168,7 +200,8 @@ jobs:
       # was built from (not the host bench beside the patch), so only a release that changes
       # either pays the hour it takes.
       - name: Restore the FFmpeg extension
-        uses: actions/cache@v4
+        if: steps.prebuilt.outputs.found != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/media3ext/*.aar
@@ -176,6 +209,7 @@ jobs:
           key: media3ext-${{ hashFiles('scripts/build-media3ext.sh', 'scripts/media3ext/*.patch', 'gradle/libs.versions.toml') }}
 
       - name: Build the FFmpeg extension
+        if: steps.prebuilt.outputs.found != 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q nasm meson ninja-build
@@ -183,6 +217,7 @@ jobs:
           JOBS=4 scripts/build-media3ext.sh
 
       - name: Build the signed APK
+        if: steps.prebuilt.outputs.found != 'true'
         env:
           # Optional. With it, the R8 mapping is uploaded to Sentry under the UUID the build writes
           # into the APK, so crash reports from this release read as the source does. Without it
@@ -201,6 +236,7 @@ jobs:
             -PtmVersionCode=${{ needs.version.outputs.code }}
 
       - name: Name the APK after the version
+        if: steps.prebuilt.outputs.found != 'true'
         run: |
           mkdir -p dist mapping
           VERSION="${{ needs.version.outputs.name }}"
@@ -225,6 +261,14 @@ jobs:
           cp app/build/outputs/mapping/release/mapping.txt "mapping/mapping-$VERSION.txt"
           ls -la dist mapping
 
+      # Google Play (apps targeting Android 15 or later) and 16 KB page-size devices need every
+      # 64-bit native library aligned to 16 KB, in the zip and in its ELF segments. This only
+      # reads the APK and fails the job before anything is handed on or published (RL13). A
+      # prebuilt APK went through the same script in the prebuilt step.
+      - name: Check 16 KB page alignment
+        if: steps.prebuilt.outputs.found != 'true'
+        run: scripts/check-16kb.sh app/build/outputs/apk/release/app-universal-release.apk
+
       # Anything holding the signing key is deleted before the job can reach a step that
       # uploads output. Workflow files are cleaned up by the runner anyway; this is belt
       # and braces against a future step accidentally archiving the workspace.
@@ -232,7 +276,7 @@ jobs:
         run: rm -f release.keystore keystore.properties local.properties
 
       - name: Hand the APK to the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-android
           path: dist/*
@@ -243,7 +287,7 @@ jobs:
       # is the longest a public repository may keep an artifact; download it from the run's page
       # and keep it somewhere safe before then if a stack trace may still need decoding.
       - name: Keep the R8 mapping
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mapping-${{ needs.version.outputs.name }}
           path: mapping/mapping-${{ needs.version.outputs.name }}.txt
@@ -251,28 +295,72 @@ jobs:
           if-no-files-found: error
 
   # The AppImage and the tarball, built and self-tested by the same composite action CI runs on
-  # every push. Ubuntu 24.04, pinned: the bundled TDLib and libmpv need glibc 2.38 to run the
-  # self-test, and the image should not move under a release.
+  # every push. Ubuntu 26.04 (GA since the -latest label moved to it), pinned so the image does not move under a release. The bundled TDLib
+  # and libmpv are the glibc 2.35 builds (.github/actions/linux-natives, built in an Ubuntu 22.04
+  # container, cached by recipe, hashes in natives/linux-2-35/PINS.txt), which is the floor the
+  # downloads promise; glibc-floor.sh fails the job if any native needs more, and the action then runs
+  # both packages in a plain Ubuntu 22.04 container, before the upload below hands them to the publish job.
   desktop-linux:
     name: Desktop (Linux)
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
+    # A test version goes out without the Linux files when this job fails (an apt mirror outage
+    # takes the natives build down for hours); a release never does, the publish job still demands them.
+    continue-on-error: ${{ needs.version.outputs.prerelease == 'true' }}
     # The Telegram credentials are secrets of this environment.
     environment: release
+    outputs:
+      # "true" when the packages came from the maintainer's machine (the prebuilt step below).
+      prebuilt: ${{ steps.prebuilt.outputs.found }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # As in the android job: packages built on the maintainer's machine and left in the draft
+      # release prebuilt-<tag> are checked (SHA256SUMS, this commit, this version) and used instead
+      # of building, and the plain Ubuntu 22.04 self-test below still runs on them before the
+      # upload. Without them in the draft, the job builds as it always has.
+      - name: Look for prebuilt Linux packages
+        id: prebuilt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          scripts/release-prebuilt.sh "$GITHUB_REF_NAME" linux "$PWD"
+          rc=$?
+          set -e
+          case "$rc" in
+            0) echo "found=true" >> "$GITHUB_OUTPUT"
+               echo "::notice::Using the AppImage, its .zsync and the tarball built on the maintainer's machine (draft release prebuilt-$GITHUB_REF_NAME)." ;;
+            3) echo "found=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::The draft release prebuilt-$GITHUB_REF_NAME is there but its Linux files did not pass the checks above"; exit 1 ;;
+          esac
+
+      - name: Self-test the prebuilt packages on plain Ubuntu 22.04 (glibc 2.35)
+        if: steps.prebuilt.outputs.found == 'true'
+        env:
+          CONTAINER_ENGINE: docker
+          VERSION: ${{ needs.version.outputs.name }}
+        run: |
+          .github/actions/desktop-linux/plain-linux-check.sh \
+            "dist/TMPlayer-$VERSION-x86_64.AppImage" \
+            "dist/TMPlayer-$VERSION-linux-x64.tar.xz"
+          grep -q "^Filename: TMPlayer-$VERSION-x86_64.AppImage$" "dist/TMPlayer-$VERSION-x86_64.AppImage.zsync" \
+            || { echo "::error::the .zsync does not name the AppImage"; exit 1; }
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v5
+        if: steps.prebuilt.outputs.found != 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        if: steps.prebuilt.outputs.found != 'true'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Write Telegram credentials
+        if: steps.prebuilt.outputs.found != 'true'
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -280,7 +368,9 @@ jobs:
           MSONE_GATEWAY_KEY: ${{ secrets.MSONE_GATEWAY_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           # Optional: without it a detail page shows the provider's own score alone.
-          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+          # Optional: the log inbox worker's /v1/report address. Without it "Send to developer",
+          # "Wrong title?" and the feedback route are hidden in that build.
+          LOG_UPLOAD_URL: ${{ secrets.LOG_UPLOAD_URL }}
           # Optional: the desktop's own Sentry project (tmplayer-desktop), else the phone's DSN.
           # With neither, the desktop ships without crash reporting and never offers the switch.
           SENTRY_DSN_DESKTOP: ${{ secrets.SENTRY_DSN_DESKTOP }}
@@ -301,12 +391,21 @@ jobs:
           OPENSUBTITLES_API_KEY=$OPENSUBTITLES_API_KEY
           MSONE_GATEWAY_KEY=$MSONE_GATEWAY_KEY
           TMDB_API_KEY=$TMDB_API_KEY
-          OMDB_API_KEY=$OMDB_API_KEY
           SENTRY_DSN_DESKTOP=$SENTRY_DSN_DESKTOP
           SENTRY_DSN=$SENTRY_DSN
+          LOG_UPLOAD_URL=$LOG_UPLOAD_URL
           EOF
 
+      - name: Build or restore the glibc 2.35 natives
+        if: steps.prebuilt.outputs.found != 'true'
+        uses: ./.github/actions/linux-natives
+
+      - name: Build or restore xwayland-satellite
+        if: steps.prebuilt.outputs.found != 'true'
+        uses: ./.github/actions/xwayland-satellite
+
       - name: Package and self-test
+        if: steps.prebuilt.outputs.found != 'true'
         uses: ./.github/actions/desktop-linux
         with:
           version: ${{ needs.version.outputs.name }}
@@ -316,7 +415,7 @@ jobs:
         run: rm -f local.properties
 
       - name: Hand the AppImage, its .zsync and the tarball to the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux
           path: dist/*
@@ -330,16 +429,16 @@ jobs:
     environment: release
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Write Telegram credentials
         shell: bash
@@ -350,7 +449,9 @@ jobs:
           MSONE_GATEWAY_KEY: ${{ secrets.MSONE_GATEWAY_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           # Optional: without it a detail page shows the provider's own score alone.
-          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+          # Optional: the log inbox worker's /v1/report address. Without it "Send to developer",
+          # "Wrong title?" and the feedback route are hidden in that build.
+          LOG_UPLOAD_URL: ${{ secrets.LOG_UPLOAD_URL }}
           # Optional: the desktop's own Sentry project (tmplayer-desktop), else the phone's DSN.
           # With neither, the desktop ships without crash reporting and never offers the switch.
           SENTRY_DSN_DESKTOP: ${{ secrets.SENTRY_DSN_DESKTOP }}
@@ -367,8 +468,8 @@ jobs:
           fi
           # One printf for every line: two used to write the file in turn, and the second left
           # the Windows build without its OpenSubtitles key.
-          printf 'TG_API_ID=%s\nTG_API_HASH=%s\nOPENSUBTITLES_API_KEY=%s\nMSONE_GATEWAY_KEY=%s\nTMDB_API_KEY=%s\nOMDB_API_KEY=%s\nSENTRY_DSN_DESKTOP=%s\nSENTRY_DSN=%s\n' \
-            "$TG_API_ID" "$TG_API_HASH" "$OPENSUBTITLES_API_KEY" "$MSONE_GATEWAY_KEY" "$TMDB_API_KEY" "$OMDB_API_KEY" "$SENTRY_DSN_DESKTOP" "$SENTRY_DSN" > local.properties
+          printf 'TG_API_ID=%s\nTG_API_HASH=%s\nOPENSUBTITLES_API_KEY=%s\nMSONE_GATEWAY_KEY=%s\nTMDB_API_KEY=%s\nSENTRY_DSN_DESKTOP=%s\nSENTRY_DSN=%s\nLOG_UPLOAD_URL=%s\n' \
+            "$TG_API_ID" "$TG_API_HASH" "$OPENSUBTITLES_API_KEY" "$MSONE_GATEWAY_KEY" "$TMDB_API_KEY" "$SENTRY_DSN_DESKTOP" "$SENTRY_DSN" "$LOG_UPLOAD_URL" > local.properties
 
       - name: Package and self-test
         uses: ./.github/actions/desktop-windows
@@ -381,7 +482,7 @@ jobs:
         run: rm -f local.properties
 
       - name: Hand the MSI to the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
           path: dist/*
@@ -395,16 +496,16 @@ jobs:
     environment: release
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Write Telegram credentials
         env:
@@ -414,7 +515,9 @@ jobs:
           MSONE_GATEWAY_KEY: ${{ secrets.MSONE_GATEWAY_KEY }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           # Optional: without it a detail page shows the provider's own score alone.
-          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+          # Optional: the log inbox worker's /v1/report address. Without it "Send to developer",
+          # "Wrong title?" and the feedback route are hidden in that build.
+          LOG_UPLOAD_URL: ${{ secrets.LOG_UPLOAD_URL }}
           # Optional: the desktop's own Sentry project (tmplayer-desktop), else the phone's DSN.
           # With neither, the desktop ships without crash reporting and never offers the switch.
           SENTRY_DSN_DESKTOP: ${{ secrets.SENTRY_DSN_DESKTOP }}
@@ -435,9 +538,9 @@ jobs:
           OPENSUBTITLES_API_KEY=$OPENSUBTITLES_API_KEY
           MSONE_GATEWAY_KEY=$MSONE_GATEWAY_KEY
           TMDB_API_KEY=$TMDB_API_KEY
-          OMDB_API_KEY=$OMDB_API_KEY
           SENTRY_DSN_DESKTOP=$SENTRY_DSN_DESKTOP
           SENTRY_DSN=$SENTRY_DSN
+          LOG_UPLOAD_URL=$LOG_UPLOAD_URL
           EOF
 
       - name: Package and self-test
@@ -450,7 +553,7 @@ jobs:
         run: rm -f local.properties
 
       - name: Hand the DMG to the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos
           path: dist/*
@@ -466,9 +569,9 @@ jobs:
     needs: version
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
 
@@ -481,7 +584,7 @@ jobs:
           mv webapp/tv/out/TMPlayer-tv.wgt "dist/TMPlayer-$VERSION-samsung-tizen.wgt"
 
       - name: Hand the TV packages to the publish job
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-tv
           path: dist/*
@@ -491,6 +594,12 @@ jobs:
   publish:
     name: Publish the release
     needs: [version, android, desktop-linux, desktop-windows, desktop-macos, tv]
+    # Linux may be down on a test version only; every other job must have passed.
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success' && needs.android.result == 'success'
+      && needs.desktop-windows.result == 'success' && needs.desktop-macos.result == 'success'
+      && needs.tv.result == 'success'
+      && (needs.desktop-linux.result == 'success' || needs.version.outputs.prerelease == 'true') }}
     runs-on: ubuntu-latest
     # id-token and attestations are for the provenance step below; naming any permission here
     # replaces the workflow's list for this job, so contents: write is restated.
@@ -500,18 +609,26 @@ jobs:
       attestations: write
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Gather every platform's files
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
       - name: Check that nothing is missing
+        id: files
         run: |
           VERSION="${{ needs.version.outputs.name }}"
+          # A test version may lack the Linux files when their build was down; a release may not.
+          linux=true
+          if [ "${{ needs.version.outputs.prerelease }}" = "true" ] && [ ! -e "dist/TMPlayer-$VERSION-x86_64.AppImage" ]; then
+            linux=false
+            echo "::warning::No Linux files in this test version (the Linux job did not finish), so it goes out without them."
+          fi
+          echo "linux=$linux" >> "$GITHUB_OUTPUT"
           # An explicit list, so a job that quietly stops producing a file fails the release
           # instead of publishing a short one. The site and the Android updater match these names.
           for f in \
@@ -523,6 +640,9 @@ jobs:
             "TMPlayer-$VERSION-linux-x64.tar.xz" \
             "TMPlayer-$VERSION-lg-webos.ipk" \
             "TMPlayer-$VERSION-samsung-tizen.wgt"; do
+            if [ "$linux" = "false" ]; then
+              case "$f" in *.AppImage | *.AppImage.zsync | *linux-x64.tar.xz) continue ;; esac
+            fi
             if [ ! -s "dist/$f" ]; then
               echo "::error::dist/$f is missing"
               exit 1
@@ -545,11 +665,32 @@ jobs:
       # run at this tag. It costs nothing, adds no file to the release, and anyone can check a
       # download with `gh attestation verify <file> --repo dracu-lah/TMPlayer`. It does not
       # replace the APK's own signature or a Windows code signing certificate; it says where the
-      # bytes were built, not who vouches for them to the operating system.
+      # bytes were built, not who vouches for them to the operating system. A file built on the
+      # maintainer's machine (the android or desktop-linux job's prebuilt step) did not come out of
+      # this run, so it gets no attestation rather than a false one: the APK's own signature, checked
+      # against the release key before it got here, is what vouches for it.
+      - name: Choose the files built in this run
+        id: attest
+        run: |
+          VERSION="${{ needs.version.outputs.name }}"
+          {
+            echo "paths<<TMPLAYER_PATHS_END"
+            for path in dist/*; do
+              case "${path#dist/}" in
+                "TMPlayer-$VERSION-universal.apk")
+                  [ "${{ needs.android.outputs.prebuilt }}" = "true" ] && continue ;;
+                "TMPlayer-$VERSION-x86_64.AppImage" | "TMPlayer-$VERSION-x86_64.AppImage.zsync" | "TMPlayer-$VERSION-linux-x64.tar.xz")
+                  [ "${{ needs.desktop-linux.outputs.prebuilt }}" = "true" ] && continue ;;
+              esac
+              echo "$path"
+            done
+            echo "TMPLAYER_PATHS_END"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Attest where every file was built
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*
+          subject-path: ${{ steps.attest.outputs.paths }}
 
       # The TMPlayer source is the tag's tree and the archives GitHub attaches. The corresponding
       # source of the bundled GPL media extension does not change while its version does not, so
@@ -563,11 +704,11 @@ jobs:
       - name: Check the nextlib source link still matches
         id: nextlib
         run: |
-          # "-tm2": nextlib built from source with TMPlayer's patch (scripts/build-media3ext.sh),
-          # its second revision (the light video mode, HX2c). The suffix is read from that script,
+          # "-tm4": nextlib built from source with TMPlayer's patch (scripts/build-media3ext.sh),
+          # its third revision (the light video mode and the wider LGPL decoder set, C1). The suffix is read from that script,
           # so a new revision of the patch stops the release until its source archive is linked.
-          LINKED="1.11.1-0.16.0-tm2"
-          TAG="v1.28.2"
+          LINKED="1.11.1-0.16.0-tm4"
+          TAG=""
           USED="$(sed -n 's/^nextlib = "\(.*\)"$/\1/p' gradle/libs.versions.toml)-$(sed -n 's/^TM_REVISION="\(.*\)"$/\1/p' scripts/build-media3ext.sh)"
           if [ "$USED" != "$LINKED" ]; then
             echo "::error::nextlib is $USED but the release notes link the source of $LINKED. Update scripts/build-nextlib-source.sh for $USED, attach its archive, and update LINKED and TAG here."
@@ -657,12 +798,16 @@ jobs:
               echo "intro<<TMPLAYER_INTRO_END"
               echo "**A test version of the next release.** It may have bugs. Installed copies offer it only with Settings, Get test versions on; everyone else stays on the latest release."
               echo
+              if [ "${{ steps.files.outputs.linux }}" = "false" ]; then
+                echo "**This test version has no Linux files** (the Linux build was not available). The other platforms are here."
+                echo
+              fi
               echo "TMPLAYER_INTRO_END"
             } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: TMPlayer ${{ needs.version.outputs.name }}
           files: |
@@ -678,12 +823,19 @@ jobs:
             | Android TV, sticks and phones | `TMPlayer-${{ needs.version.outputs.name }}-universal.apk` |
             | Windows 10 and 11, 64-bit | `TMPlayer-${{ needs.version.outputs.name }}-windows-x64.msi` |
             | macOS 26 or newer, Apple Silicon (preview, [first launch](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/INSTALL.md#macos)) | `TMPlayer-${{ needs.version.outputs.name }}-macos-arm64.dmg` |
-            | Linux, glibc 2.38 or newer | `TMPlayer-${{ needs.version.outputs.name }}-x86_64.AppImage` |
+            | Linux, glibc 2.35 or newer | `TMPlayer-${{ needs.version.outputs.name }}-x86_64.AppImage` |
             | Arch Linux | [the PKGBUILD](https://github.com/${{ github.repository }}/tree/${{ github.ref_name }}/desktop/packaging/aur), from `TMPlayer-${{ needs.version.outputs.name }}-linux-x64.tar.xz` |
             | LG TVs, webOS 5 and newer ([Developer Mode](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/webapp/tv/README.md#2-lg-webos)) | `TMPlayer-${{ needs.version.outputs.name }}-lg-webos.ipk` |
             | Samsung TVs, Tizen 2020 and newer ([Developer Mode](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/webapp/tv/README.md#3-samsung-tizen)) | `TMPlayer-${{ needs.version.outputs.name }}-samsung-tizen.wgt` |
 
             Installed copies offer each update. [How to install](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/INSTALL.md) · [Moving from the deb, rpm, Flatpak or Windows zip](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/INSTALL.md#moving-from-a-format-that-is-no-longer-published) · [GPL-3.0](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/LICENSE) · [Third party notices](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/THIRD_PARTY_NOTICES.md) · [nextlib source](${{ steps.nextlib.outputs.url }}) · [mediamp source](${{ steps.mediamp.outputs.url }}) · [mediamp macOS source](${{ steps.mediamp.outputs.url_mac }})
+
+      # Every file the feed names must come out of the download mirror before the feed goes live
+      # (scripts/check-mirror.py). 1.28.4's AppImage did not: the worker had cached an error from
+      # GitHub for a year, and the download page and the updater pointed at it until a person tried.
+      - name: Check the download mirror serves every file
+        if: needs.version.outputs.prerelease != 'true'
+        run: python3 scripts/check-mirror.py "$RUNNER_TEMP/latest.json"
 
       # tmplayer.org is deployed by Vercel's git integration from main, which builds the Astro site
       # in site/ for every push, so a commit to main is the one way the site learns of the release:
@@ -762,7 +914,7 @@ jobs:
       - name: Publish the AUR package
         if: needs.version.outputs.prerelease != 'true' && steps.feed.outputs.aur == 'true'
         continue-on-error: true
-        uses: KSXGitHub/github-actions-deploy-aur@v4.2.0
+        uses: KSXGitHub/github-actions-deploy-aur@084b0d9b15415bf9cdb65d44dad1efe37a354050 # v4.2.0
         with:
           pkgname: tmplayer-bin
           pkgbuild: desktop/packaging/aur/PKGBUILD
@@ -808,6 +960,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL: ${{ secrets.TELEGRAM_CHANNEL }}
+          TELEGRAM_TOPIC_ID: ${{ secrets.TELEGRAM_TOPIC_ID }}
         run: |
           VERSION="${{ needs.version.outputs.name }}"
           if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
@@ -869,7 +1022,7 @@ jobs:
 
       - name: Open the winget-pkgs pull request
         if: steps.gate.outputs.go == 'true'
-        uses: vedantmgoyal9/winget-releaser@v2
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: TMPlayer.TMPlayer
           installers-regex: '-windows-x64\.msi$'

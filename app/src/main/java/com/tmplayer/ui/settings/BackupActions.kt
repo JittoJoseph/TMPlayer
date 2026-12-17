@@ -6,7 +6,6 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -17,11 +16,18 @@ import com.tmplayer.data.BackupRead
 import com.tmplayer.data.BackupService
 import com.tmplayer.data.BackupWords
 import com.tmplayer.data.RestorePlan
+import com.tmplayer.data.RestoreRun
 import com.tmplayer.data.SettingsStore
 import com.tmplayer.data.WatchedStore
 import com.tmplayer.i18n.L
 import com.tmplayer.online.OnlineMetadata
 import com.tmplayer.platform.Logger
+import com.tmplayer.player.DocumentCreate
+import com.tmplayer.player.DocumentOpen
+import com.tmplayer.player.createDocumentIntent
+import com.tmplayer.player.DocumentRoute
+import com.tmplayer.player.documentRoute
+import com.tmplayer.player.openDocumentIntent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -40,7 +46,9 @@ internal class BackupActions(
  * Back up and restore through the system's document picker, where the device has one: a phone
  * always does, and the viewer chooses the folder and the cloud it goes to.
  *
- * Some TV boxes ship without the picker, and launching it there throws. Those get the plain way
+ * Some TV boxes ship without the picker: launching it throws, or the TV framework stubs answer with
+ * a "no app can perform this action" screen and do not throw, so the picker is asked for first
+ * (documentRoute) and the launch is pinned to the app that answers. Those get the plain way
  * round instead: the file is written to the shared Download folder, the toast says where, and
  * Restore reads the newest backup found there. A file is never read whole if it is larger than any
  * backup could be, so picking a film by mistake cannot exhaust the memory.
@@ -78,7 +86,10 @@ internal fun rememberBackupActions(
         }
     }
 
-    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(MIME)) { uri ->
+    val saveContract = remember { DocumentCreate(MIME) }
+    val openContract = remember { DocumentOpen() }
+
+    val saver = rememberLauncherForActivityResult(saveContract) { uri ->
         if (uri != null) {
             scope.launch {
                 val saved = withContext(Dispatchers.IO) {
@@ -91,7 +102,7 @@ internal fun rememberBackupActions(
             }
         }
     }
-    val opener = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val opener = rememberLauncherForActivityResult(openContract) { uri ->
         if (uri != null) {
             scope.launch {
                 val text = withContext(Dispatchers.IO) {
@@ -105,8 +116,10 @@ internal fun rememberBackupActions(
     // Built afresh on every composition, which costs nothing, so [say] and [onPlan] are never stale.
     return BackupActions(
         backUp = {
-            val picked = runCatching { saver.launch(service.fileName()) }
-            if (picked.isFailure) {
+            // Asked at each press, so a file manager installed meanwhile counts.
+            saveContract.route = documentRoute(context, createDocumentIntent(MIME))
+            val picked = if (saveContract.route == DocumentRoute.None) null else runCatching { saver.launch(service.fileName()) }
+            if (picked == null || picked.isFailure) {
                 scope.launch {
                     val place = withContext(Dispatchers.IO) {
                         runCatching { SharedDownloads.write(context, service.fileName(), service.export()) }
@@ -119,8 +132,9 @@ internal fun rememberBackupActions(
         },
         restore = {
             // Several types, because providers disagree on what a .json file is.
-            val picked = runCatching { opener.launch(arrayOf(MIME, "text/*", "application/octet-stream")) }
-            if (picked.isFailure) {
+            openContract.route = documentRoute(context, openDocumentIntent())
+            val picked = if (openContract.route == DocumentRoute.None) null else runCatching { opener.launch(arrayOf(MIME, "text/*", "application/octet-stream")) }
+            if (picked == null || picked.isFailure) {
                 scope.launch {
                     val newest = withContext(Dispatchers.IO) { runCatching { SharedDownloads.newest(context) }.getOrNull() }
                     if (newest == null) say(L.backupNoneFound(SharedDownloads.place(context))) else offer(newest)
@@ -128,10 +142,17 @@ internal fun rememberBackupActions(
             }
         },
         apply = { backup ->
-            scope.launch {
-                val done = runCatching { service.restore(backup) }
-                    .onFailure { Logger.w(TAG, "Restore failed", it) }.isSuccess
-                say(if (done) L.backupRestored else L.backupReadFailed)
+            // In the open profile's scope, so a rotation or leaving Settings does not cut a restore short
+            // but a switch does (SEC2-04: nothing of it lands in the next profile), and once at a time
+            // (RestoreRun): the confirm pressed twice merges the backup once.
+            RestoreRun.start(
+                work = { withContext(Dispatchers.IO) { service.restore(backup) } },
+            ) { outcome ->
+                when (outcome) {
+                    RestoreRun.Outcome.Done -> say(L.backupRestored)
+                    RestoreRun.Outcome.Failed -> say(L.backupRestoreFailed)
+                    RestoreRun.Outcome.AlreadyRunning -> Unit
+                }
             }
         },
     )

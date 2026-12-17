@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!--
       Built for a D-pad first, but leanback stays optional: a phone reports no leanback feature at
@@ -18,6 +19,13 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!--
+      Read a subtitle file from internal storage or a USB drive in the television's file browser.
+      Only up to Android 12 (from 13 the permission does nothing), asked for only when the viewer
+      opens the browser and presses Allow, and only to read: the app never asks for all files
+      access (MANAGE_EXTERNAL_STORAGE), which Google Play keeps for file managers.
+    -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <!--
       Sideloaded rather than on a store, so updating means fetching an APK from the project's own
       GitHub releases and handing it to Android's installer, and the TV's "allow apps from this
@@ -47,11 +55,11 @@
       Casting to a TV by DLNA (HX40): the Wi-Fi chip passes the multicast replies to the search for
       TVs only while an app holds this lock, and TMPlayer holds it only while the cast picker is
       open. An install time permission, no prompt. The cast itself is kept going with the screen
-      off by DlnaCastService (the media playback type above) and a Wi-Fi lock.
+      off by CastKeepAliveService (the media playback type above) and a Wi-Fi lock.
     -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!--
-      Keeps the two background checks (new videos in starred chats, the sponsor reminder) scheduled
+      Keeps the two background checks (new videos in starred chats, the sponsor reminder, low storage) scheduled
       across a restart: JobScheduler drops a persisted job without it. Nothing runs at boot itself.
     -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
@@ -70,9 +78,32 @@
         <intent>
             <action android:name="android.intent.action.OPEN_DOCUMENT_TREE" />
         </intent>
+        <!-- Load a subtitle file (WP-81): the television shows the line only where a document picker answers. -->
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <!-- Back up and Save logs: the save-as picker, asked for so a TV stub is told from a real handler. -->
+        <intent>
+            <action android:name="android.intent.action.CREATE_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="*/*" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="vnd.youtube" />
+        </intent>
+        <!-- Which video players are installed (InstalledPlayers, PR4): the default player's list and
+             chooser. A finished file goes to an app as a content address, a video still coming down
+             as a stream on 127.0.0.1, so both are asked. Never QUERY_ALL_PACKAGES. -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="video/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="http" android:mimeType="video/*" />
         </intent>
     </queries>
 
@@ -86,6 +117,7 @@
         android:resizeableActivity="true"
         android:supportsRtl="true"
         android:localeConfig="@xml/locales_config"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:enableOnBackInvokedCallback="true"
         android:theme="@style/Theme.TMPlayer">
 
@@ -110,7 +142,8 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="locale|layoutDirection"
+            android:theme="@style/Theme.TMPlayer.Starting"
+            android:configChanges="locale|layoutDirection|screenSize|smallestScreenSize|screenLayout|orientation|uiMode"
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">
@@ -145,6 +178,17 @@
                 <data android:scheme="tg" android:host="resolve" />
                 <data android:scheme="tg" android:host="privatepost" />
                 <data android:scheme="tg" android:host="join" />
+            </intent-filter>
+            <!--
+              A link shared to TMPlayer from a browser, Telegram or a notes app (WP-42): handed to the
+              link flow, which opens a post's video or an invite. This puts TMPlayer in every text
+              share sheet, which is accepted: a text that holds no Telegram link is answered with a
+              line saying what TMPlayer opens.
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
 
@@ -234,14 +278,38 @@
             android:foregroundServiceType="mediaPlayback" />
 
         <!--
-          Keeps a DLNA cast alive with the screen off (HX40): the cast server lives in the player,
-          and Google's Cast framework gives it a foreground service of its own, DLNA has none.
+          Media3 once declared this receiver in its own manifest (1.27.1 shipped it), and a media
+          button pressed with no session alive made it throw "Could not find any Service that
+          handles any of the actions" and end the app (Sentry TMPLAYER-ANDROID-9, 25 events on a
+          phone and a set-top box). Removed from the merged manifest whoever declares it: the live
+          session takes the buttons itself and there is no service for a receiver to start.
+        -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            tools:node="remove" />
+
+        <!--
+          Keeps a cast alive with the screen off (HX40, Q4): the cast server lives in the player and
+          the TV reads the video from it. Google's Cast framework runs no foreground service of its
+          own, so a Google Cast and a DLNA cast both use this one, with a Wi-Fi lock and a wake lock.
           Running only while a video is on the TV. Not exported.
         -->
         <service
-            android:name=".cast.DlnaCastService"
+            android:name=".cast.CastKeepAliveService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!--
+          Keeps the process in the foreground while a video that is still downloading is served to
+          another app on 127.0.0.1 (PR4, ExternalStreams), so a low-memory TV does not end TMPlayer
+          with the other player still reading. Stops with the stream. Not exported. Typed dataSync
+          (it moves bytes to another app; it is not this app's own playback, LG11), so Android 15's
+          six hour a day limit applies and onTimeout ends the stream.
+        -->
+        <service
+            android:name=".player.ExternalStreamService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- The phone's background checks (BackgroundChecks); only the system's job scheduler binds it. -->
         <service
@@ -261,9 +329,41 @@
             android:noHistory="true"
             android:taskAffinity=""
             android:theme="@android:style/Theme.NoDisplay" />
+        <!--
+          The layout switch (HX78): a process of its own that ends the app's and opens it again,
+          so the TV or phone layout is decided afresh. Draws nothing. See FormRestart.
+        -->
+        <activity
+            android:name=".FormRestartActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:process=":restart"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <receiver
             android:name=".data.NoticeDismissReceiver"
             android:exported="false" />
+
+        <!--
+          The Continue watching home screen widget (phone only, see ContinueWidgetProvider). Exported
+          because a widget provider has to be: the launcher is another app and sends the update
+          broadcast. It also listens for the language change, which Android still delivers to a
+          manifest receiver. It reads nothing from the intent, only redraws from the app's own
+          settings. Switched off at run time on a television, which has no widget host
+          (WidgetAvailability, from App.onCreate): a resource named here cannot vary by configuration.
+        -->
+        <receiver
+            android:name=".widget.ContinueWidgetProvider"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.intent.action.LOCALE_CHANGED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_continue_info" />
+        </receiver>
 
         <!--
           After TMPlayer has updated itself (HX5): deletes the downloaded APK and, after an install

@@ -28,8 +28,13 @@ sealed interface HomeRow {
     data class Continue(
         val records: List<ResumeRecord>,
         val more: List<ResumeRecord> = emptyList(),
+        /**
+         * Offline mode's "On this phone" row ([OfflineHomeRows]): the same cards, only the ones that
+         * play without a line, under that heading.
+         */
+        val onPhone: Boolean = false,
     ) : HomeRow {
-        override val key: String get() = "continue"
+        override val key: String get() = if (onPhone) "on-phone" else "continue"
         override val total: Int get() = records.size + more.size
         override val hasMore: Boolean get() = more.isNotEmpty()
     }
@@ -66,6 +71,24 @@ sealed interface HomeRow {
         override val key: String get() = "watch-later"
         override val total: Int get() = records.size + more.size
         override val hasMore: Boolean get() = more.isNotEmpty()
+    }
+
+    /**
+     * One of the viewer's named lists ([NamedLists], HX43) that they put on Home: its first cards in
+     * the order added, a show as one card ([ListPages.cards]).
+     *
+     * @param records the cards' tiles, at most [HomeRows.LIMIT].
+     * @param count the lines the list holds, for the See all tile.
+     */
+    data class Listed(
+        val listId: String,
+        val name: String,
+        val records: List<WatchLaterRecord>,
+        val count: Int = records.size,
+    ) : HomeRow {
+        override val key: String get() = NamedListRules.homeKey(listId)
+        override val total: Int get() = count
+        override val hasMore: Boolean get() = count > records.size
     }
 
     /**
@@ -108,6 +131,16 @@ sealed interface HomeRow {
 }
 
 /**
+ * Whether the row is an answer rather than a placeholder: a loaded row, or Recently added's "no
+ * chosen chats" line. Home is settled on such a row ([HomeRows.answered] says the rest).
+ */
+fun HomeRow.hasContent(): Boolean = when (this) {
+    is HomeRow.Recent -> loaded || noneChosen
+    is HomeRow.Chat -> loaded
+    else -> true
+}
+
+/**
  * Builds Home's rows from what is on this device and what Telegram has answered so far.
  *
  * Pure, so the rules live in one place for the phone, the television and the desktop:
@@ -128,6 +161,8 @@ sealed interface HomeRow {
  * - A video appears once among Continue, Watch later and the chat rows: something part way
  *   through is in Continue and nowhere else, something saved for later is in Watch later. Recently added is the starred chats' videos again, merged into one
  *   timeline, so it leaves out only what is in Continue.
+ * - The viewer's order ([HomeLayout.order], [HomeOrder]) moves the finished rows: a row it does
+ *   not name keeps its default place, a name no row has is ignored.
  * - A row that has loaded and found nothing is left out rather than drawn as an empty strip.
  * - New episodes are not taken out of the chat rows: a starred chat's show tile stands for the
  *   whole show, and losing its newest episodes there would make it look further behind.
@@ -143,8 +178,31 @@ object HomeRows {
      */
     const val CHOSEN_WAIT = 8
 
+    /**
+     * Tiles one chat may put in the Recently added row. Not capped (owner, 2026-12-08): the row is the
+     * newest [LIMIT] across the chosen chats, so it matches what each chat shows (it was 3 per chat
+     * in HX66, which read as old videos between new ones when a chat posted a season at once).
+     * See all is not capped either.
+     */
+    const val RECENT_PER_CHAT = LIMIT
+
     /** Starred chats it takes for Recently added: one alone already has a row of its own. */
     const val RECENT_MIN_STARRED = 2
+
+    /**
+     * The chat list with Home's own chats it does not hold yet ([own]: the chats Home had last time,
+     * already through the gate) after it, for Home to pick from. A list on its way (the cold start's
+     * first 60 chats, TDLib's first page on a slow TV) left the chosen chats further down out, so
+     * Home dropped their rows, wrote the smaller Home to the disk and drew placeholders for them on
+     * the next start (Mi TV, 2026-12-07). The picking rules still decide which of them stay.
+     */
+    fun withOwn(list: List<ChatSummary>, own: List<ChatSummary>): List<ChatSummary> {
+        if (own.isEmpty()) return list
+        val have = HashSet<Long>(list.size * 2)
+        list.forEach { have += it.id }
+        val missing = own.filter { it.id !in have }
+        return if (missing.isEmpty()) list else list + missing
+    }
 
     /** The starred chats that get a row, in the chat list's order, which is Telegram's recency. */
     fun favouriteChats(chats: List<ChatSummary>, favourites: Set<Long>): List<ChatSummary> =
@@ -233,6 +291,81 @@ object HomeRows {
         layout: HomeLayout = HomeLayout(),
         recentFrom: List<Long>? = null,
         noneChosen: Boolean = false,
+        lists: List<VisibleList> = emptyList(),
+    ): List<HomeRow> = HomeOrder.sort(buildDefault(
+        continueWatching, favourites, loaded, recent, partial, watchLater, fresh, recentMinStarred,
+        starred, autoFill, chatsPending, layout, recentFrom, noneChosen,
+    ) + listRows(lists), layout.order)
+
+    /**
+     * Whether an empty Home is the real answer ("nothing to show from your chosen chats") rather
+     * than a Home still waiting on Telegram. Only real answers count: the empty stand-ins a stall
+     * puts in for rows still out are not answers (Mi TV, 2026-12-06: the empty card flashed for 4 to
+     * 5 s before the rows of a slow cold start came in).
+     *
+     * @param autoPick Home picks its own chats: the search across chats settles it ([recentAnswered]).
+     * @param home the ids of Home's chats, in Home's order; the first [CHOSEN_WAIT] are read at once.
+     * @param answered the chats whose fetch has come back (with videos, none, or failed for good).
+     * @param chatsKnown the chats Home reads are known: the chat list is in, Home's own chats were
+     *   learned, or there is nothing to learn (no chat chosen or starred).
+     */
+    fun answered(
+        autoPick: Boolean,
+        recentAnswered: Boolean,
+        home: List<Long>,
+        answered: Set<Long>,
+        chatsKnown: Boolean,
+    ): Boolean = if (autoPick) {
+        recentAnswered
+    } else {
+        chatsKnown && home.asSequence().take(CHOSEN_WAIT).all { it in answered }
+    }
+
+    /**
+     * Home's rows while Telegram may be stalled: [build] with the stall's empty stand-ins for the
+     * rows still out (true), so what is there shows, unless that leaves Home empty before it has
+     * [answered]: then the placeholders stay ([build] false), never an empty Home.
+     */
+    inline fun buildStalled(stalled: Boolean, answered: Boolean, build: (standIns: Boolean) -> List<HomeRow>): List<HomeRow> {
+        val shown = build(stalled)
+        return if (shown.isEmpty() && stalled && !answered) build(false) else shown
+    }
+
+    /** Lines read for a list's Home row: its first cards are among them however its shows fold. */
+    private const val LIST_PREFIX = LIMIT * 20
+
+    /**
+     * A row for each named list the viewer put on Home, after the chats by default, in the order
+     * the lists were made. Each holds the list's first [LIMIT] cards, read from its first lines only
+     * ([LIST_PREFIX]), so a list of 5,000 costs Home no more than one of fifty. An empty list (or one
+     * the kids lock leaves empty) has no row.
+     */
+    fun listRows(lists: List<VisibleList>): List<HomeRow> = lists.mapNotNull { list ->
+        if (!list.info.home || list.records.isEmpty()) return@mapNotNull null
+        val cards = ListPages.cards(list.records.take(LIST_PREFIX))
+        if (cards.isEmpty()) return@mapNotNull null
+        HomeRow.Listed(list.info.id, list.info.name, cards.take(LIMIT).map { it.tile }, count = list.records.size)
+    }
+
+    /**
+     * The rows in Home's own order. Built in this order whatever the viewer's order is, since each
+     * row leaves out what an earlier one showed ([seen]); [build] only moves the finished rows.
+     */
+    private fun buildDefault(
+        continueWatching: List<ResumeRecord>,
+        favourites: List<ChatSummary>,
+        loaded: Map<Long, List<MediaItem>>,
+        recent: List<MediaItem>?,
+        partial: Set<Long>,
+        watchLater: List<WatchLaterRecord>,
+        fresh: List<NewEpisode>,
+        recentMinStarred: Int,
+        starred: Set<Long>?,
+        autoFill: Boolean,
+        chatsPending: Boolean,
+        layout: HomeLayout,
+        recentFrom: List<Long>?,
+        noneChosen: Boolean,
     ): List<HomeRow> = buildList<HomeRow> {
         val seen = HashSet<String>()
         // Continue watching off: nothing is in progress as far as Home goes, so a film part way
@@ -240,7 +373,8 @@ object HomeRows {
         val continueWatching = if (layout.continueWatching) continueWatching else emptyList()
 
         val distinct = continueWatching.distinctBy { keyOf(it.chatId, it.messageId) }
-        val everyResume = foldCopies(distinct)
+        // One card per show (HX109): the episode watched last stands for the show, in whichever chat.
+        val everyResume = foldSeries(foldCopies(distinct))
         val resume = everyResume.take(LIMIT)
         resume.forEach { seen += keyOf(it.chatId, it.messageId) }
         // A copy folded under the one watched last is in Continue too, through that one.
@@ -273,20 +407,25 @@ object HomeRows {
             add(HomeRow.Recent(emptyList(), loaded = false, starredOnly = false, asRow = asRow))
         } else if (wanted && (homeIds.size >= recentMinStarred.coerceAtLeast(1) || (recentFrom == null && autoFill && (recent == null || chatsPending)))) {
             val starredIds = homeIds
-            if (recent == null) {
+            // Added chats: the row is read chat by chat ([loaded]) and the search across chats only
+            // adds to it, so the chats' videos are drawn without waiting for the search. A cached
+            // Home on a slow TV stick drew a loading row over seven chats' videos until Telegram
+            // answered at 25 s (Mi TV, 2026-12-07): an empty search is not written to the disk.
+            val searched = recent ?: if (recentFrom != null) emptyList() else null
+            if (searched == null) {
                 add(HomeRow.Recent(emptyList(), loaded = false, starredOnly = starredOnly, chatIds = homeOrder, asRow = asRow))
             } else {
                 // The search across chats reaches a starred chat further back than its own row's
                 // fetch, and a starred chat's fetch fills in whatever the search did not reach.
-                val pool = recent.filter { it.chatId in starredIds } + starredIds.flatMap { loaded[it].orEmpty() }
+                val pool = searched.filter { it.chatId in starredIds } + starredIds.flatMap { loaded[it].orEmpty() }
                 // A copy, so the rows below still show these videos in their own chats.
-                val entries = row(pool, HashSet(inContinue), shownCopies, inContinue)
+                val entries = row(pool, HashSet(inContinue), shownCopies, inContinue, perChat = RECENT_PER_CHAT)
                 if (entries.isNotEmpty()) {
                     add(HomeRow.Recent(entries, loaded = true, starredOnly = starredOnly, chatIds = homeOrder, asRow = asRow))
-                } else if (chatsPending || (if (recentFrom == null) starredIds.any { it !in loaded } else homeOrder.take(CHOSEN_WAIT).any { it !in loaded })) {
-                    // Nothing yet, but a starred chat's own videos are still on their way: the row
-                    // stays as loading, so the carousel holds its place rather than vanishing and
-                    // coming back once they land (seen on a cold start on the TV stick).
+                } else if (recent == null || chatsPending || (if (recentFrom == null) starredIds.any { it !in loaded } else homeOrder.take(CHOSEN_WAIT).any { it !in loaded })) {
+                    // Nothing yet, but the search or a starred chat's own videos are still on their
+                    // way: the row stays as loading, so the carousel holds its place rather than
+                    // vanishing and coming back once they land (seen on a cold start on the TV stick).
                     add(HomeRow.Recent(emptyList(), loaded = false, starredOnly = starredOnly, chatIds = homeOrder, asRow = asRow))
                 }
             }
@@ -373,10 +512,47 @@ object HomeRows {
         seen: MutableSet<String>,
         continuing: Set<String> = emptySet(),
         inProgress: Set<String> = emptySet(),
+        perChat: Int = Int.MAX_VALUE,
     ): List<ShelfEntry> {
-        val entries = arranged(items, seen, continuing, inProgress).take(LIMIT)
+        val all = arranged(items, seen, continuing, inProgress)
+        val entries = if (perChat >= LIMIT) all.take(LIMIT) else spread(all, perChat)
         markSeen(entries, seen)
         return entries
+    }
+
+    /**
+     * [LIMIT] tiles of [entries] (newest first) with at most [perChat] from one chat, then, only
+     * when that leaves the row short, one more per chat at a time. Still newest first.
+     * Linear in [entries]; the chat of a show is the chat of its newest upload.
+     */
+    private fun spread(entries: List<ShelfEntry>, perChat: Int): List<ShelfEntry> {
+        if (entries.size <= perChat.coerceAtLeast(1)) return entries.take(LIMIT)
+        val chats = LongArray(entries.size) { i ->
+            when (val e = entries[i]) {
+                is ShelfEntry.File -> e.item.chatId
+                is ShelfEntry.Show -> e.series.cover.chatId
+            }
+        }
+        val taken = HashMap<Long, Int>()
+        val chosen = BooleanArray(entries.size)
+        var count = 0
+        // Each round lets every chat have one more tile than the round before, so a short row is
+        // topped up evenly across the chats that have more, not from the newest chat alone.
+        var cap = perChat.coerceAtLeast(1)
+        while (count < LIMIT && cap <= LIMIT) {
+            for (i in entries.indices) {
+                if (count >= LIMIT) break
+                if (chosen[i]) continue
+                val n = taken[chats[i]] ?: 0
+                if (n < cap) {
+                    taken[chats[i]] = n + 1
+                    chosen[i] = true
+                    count++
+                }
+            }
+            cap++
+        }
+        return entries.filterIndexed { i, _ -> chosen[i] }
     }
 
     private fun markSeen(entries: List<ShelfEntry>, seen: MutableSet<String>) {
@@ -452,16 +628,75 @@ object HomeRows {
      * What Continue watching lists, on Home and in History alike.
      */
     fun foldCopies(records: List<ResumeRecord>): List<ResumeRecord> {
+        // Each key read once: it comes from the viewer's corrections and the grouping, which can
+        // change between two reads (they load a moment after start), and a second read that
+        // named another key made `latest.getValue(key)` throw (Sentry TMPLAYER-ANDROID-50, "Key
+        // episode:... is missing in the map", and the other two getValue crashes of issue 29).
+        val keys = records.map { foldKeyOf(it) }
         val latest = HashMap<String, ResumeRecord>()
-        records.forEach { record ->
-            val key = foldKeyOf(record) ?: return@forEach
+        records.forEachIndexed { index, record ->
+            val key = keys[index] ?: return@forEachIndexed
             val held = latest[key]
             if (held == null || record.updatedAt > held.updatedAt) latest[key] = record
         }
         val placed = HashSet<String>()
-        return records.mapNotNull { record ->
-            val key = foldKeyOf(record) ?: return@mapNotNull record
-            if (placed.add(key)) latest.getValue(key) else null
+        return records.mapIndexedNotNull { index, record ->
+            val key = keys[index] ?: return@mapIndexedNotNull record
+            if (placed.add(key)) latest[key] ?: record else null
+        }
+    }
+
+    /**
+     * Which show [record] is an episode of, in any chat: the show's name as [SeriesShelf.keyOf]
+     * keys it, with the year the file names for it, or null for a film, a lesson or a file that
+     * names no show (an old line whose title alone is a caption's "S02E04" is read cautiously: it
+     * folds with nothing).
+     *
+     * The year rule is the shelf's ([SeriesShelf]): a remake keeps its own year, so "Doctor.Who.1963"
+     * and "Doctor.Who.2005" are two shows, and "Fargo" (no year) and "Fargo 2014" are never folded
+     * either: a year on one side only is no evidence that they are one show, and two cards for one
+     * show cost a tap while one card hiding a second show costs the video. Two episodes with no year
+     * on either side fold by the title alone, as before (in any chat: nothing else tells them apart).
+     */
+    fun seriesKeyOf(record: ResumeRecord): String? = seriesKeyOf(SeriesShelf.episodeOf(record.toMediaItem()))
+
+    private fun seriesKeyOf(parsed: ParsedName): String? {
+        if (parsed.episode == null || parsed.extra != null) return null
+        val title = parsed.title.trim()
+        if (title.isEmpty() || BARE_CODE.matches(title)) return null
+        val name = SeriesShelf.keyOf(title).takeIf { it.isNotBlank() } ?: return null
+        return "$name|${parsed.year ?: ""}"
+    }
+
+    /** A title that is only an episode's code ("S01E02", "1x03", "E5"): it names no show. */
+    private val BARE_CODE = Regex("""(s\d{1,2}\s*e\d{1,3}|\d{1,2}x\d{1,3}|e\d{1,3}|ep(isode)?\.?\s*\d{1,3})""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Continue watching as one card per show (HX109): the episodes of one show, from any chat, fold
+     * into the one watched last, with its own place; where that card stood, the newest of them. A
+     * film, a lesson or a video that names no show stays a card of its own. Applied after
+     * [foldCopies], so the copies of an episode are one before the show is.
+     *
+     * The folded episodes keep their places: finishing the card brings the next one in progress
+     * back, and removing the card ([HistoryEdits]) takes only that episode's place.
+     */
+    fun foldSeries(records: List<ResumeRecord>): List<ResumeRecord> {
+        // One parse per record: the key is read once here, not again in each pass.
+        val keys = arrayOfNulls<String>(records.size)
+        val latest = HashMap<String, ResumeRecord>()
+        records.forEachIndexed { index, record ->
+            val key = seriesKeyOf(record) ?: return@forEachIndexed
+            keys[index] = key
+            val held = latest[key]
+            if (held == null || record.updatedAt > held.updatedAt) latest[key] = record
+        }
+        if (latest.isEmpty()) return records
+        val placed = HashSet<String>()
+        return buildList(records.size) {
+            records.forEachIndexed { index, record ->
+                val key = keys[index]
+                if (key == null) add(record) else if (placed.add(key)) add(latest.getValue(key))
+            }
         }
     }
 
@@ -517,16 +752,19 @@ object HomeRows {
 
     /**
      * [row] with only the tiles that have a picture of their own ([HomeFeatured.hasArt]), as the
-     * desktop's Home draws it: never a tile of nothing but a generated cover. A record of Continue
-     * watching or Watch later keeps no picture, so it shows once its video has been asked for and
-     * is in [art] (keyed as [SettingsStore.progressKey]) with one. Null for a loaded row left with
-     * nothing to show; a row still loading is returned as it is.
+     * desktop's Home draws it: never a tile of nothing but a generated cover, for what Home
+     * discovers (Recently added, a chat's row, new episodes). What the viewer chose themselves,
+     * Continue watching and Watch later, keeps every card, with the generated cover until its
+     * video's own picture arrives: an in-progress video missing from Home was reachable only
+     * through History. A record is dropped only when its video is [gone], which the lists forget
+     * on their own ([GoneVideos]) a moment later. Null for a loaded row left with nothing to
+     * show; a row still loading is returned as it is.
      */
-    fun withArt(row: HomeRow, art: Map<String, MediaItem>): HomeRow? {
-        fun pictured(chatId: Long, messageId: Long) = art[keyOf(chatId, messageId)]?.let(HomeFeatured::hasArt) == true
+    fun withArt(row: HomeRow, art: Map<String, MediaItem>, gone: (chatId: Long, messageId: Long) -> Boolean = { _, _ -> false }): HomeRow? {
         val kept = when (row) {
-            is HomeRow.Continue -> row.copy(records = row.records.filter { pictured(it.chatId, it.messageId) })
-            is HomeRow.WatchLater -> row.copy(records = row.records.filter { pictured(it.chatId, it.messageId) })
+            is HomeRow.Continue -> row.copy(records = row.records.filterNot { gone(it.chatId, it.messageId) })
+            is HomeRow.WatchLater -> row.copy(records = row.records.filterNot { gone(it.chatId, it.messageId) })
+            is HomeRow.Listed -> row.copy(records = row.records.filterNot { !it.isShow && gone(it.chatId, it.messageId) })
             is HomeRow.NewEpisodes -> row.copy(episodes = row.episodes.filter { HomeFeatured.hasArt(it.item) })
             is HomeRow.Chat -> if (!row.loaded) return row else row.copy(entries = row.entries.filter(HomeFeatured::hasArt))
             // The line saying no chosen chat is there stands as it is.
@@ -535,6 +773,7 @@ object HomeRows {
         val empty = when (kept) {
             is HomeRow.Continue -> kept.records.isEmpty()
             is HomeRow.WatchLater -> kept.records.isEmpty()
+            is HomeRow.Listed -> kept.records.isEmpty()
             is HomeRow.NewEpisodes -> kept.episodes.isEmpty()
             is HomeRow.Chat -> kept.entries.isEmpty()
             is HomeRow.Recent -> kept.entries.isEmpty()

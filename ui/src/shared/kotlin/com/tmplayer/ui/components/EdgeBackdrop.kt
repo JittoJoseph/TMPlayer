@@ -5,6 +5,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -23,10 +24,12 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -66,17 +69,33 @@ fun EdgeBackdrop(
     cornerShade: Dp = 0.dp,
     overhang: Float = 0f,
     onPictured: (() -> Unit)? = null,
-) = EdgeBackdropOf(
-    cover = source.cover,
-    art = { width -> rememberBackdropArt(source, width) },
-    modifier = modifier,
-    share = share,
-    topFade = topFade,
-    topFadePx = topFadePx,
-    cornerShade = cornerShade,
-    overhang = overhang,
-    onPictured = onPictured,
-)
+    drift: (GraphicsLayerScope.() -> Unit)? = null,
+) {
+    val draw: @Composable (Modifier) -> Unit = { frame ->
+        EdgeBackdropOf(
+            cover = source.cover,
+            art = { width -> rememberBackdropArt(source, width) },
+            modifier = frame,
+            share = share,
+            topFade = topFade,
+            topFadePx = topFadePx,
+            cornerShade = cornerShade,
+            overhang = overhang,
+            onPictured = onPictured,
+            drift = drift,
+        )
+    }
+    val hidden = source.gated?.takeIf { SensitiveGate.hidden(it) }
+    if (hidden == null) {
+        draw(modifier)
+    } else {
+        // An 18+ video's hero says so: the label sits over the frame's top end corner.
+        androidx.compose.foundation.layout.Box(modifier) {
+            draw(Modifier.fillMaxSize())
+            SensitiveBackdropChip(hidden, Modifier.align(Alignment.TopEnd).padding(12.dp))
+        }
+    }
+}
 
 /**
  * [EdgeBackdrop]'s drawing, with the picture handed in: [art] is asked for the width the frame
@@ -108,6 +127,12 @@ fun EdgeBackdropOf(
     overhang: Float = 0f,
     /** Called once the first picture (or the cover standing for it) is drawn. */
     onPictured: (() -> Unit)? = null,
+    /**
+     * Moves the picture alone (a parallax), inside its fades: the fades stay on the frame, so a
+     * drifting picture never carries its foot fade away and leaves a hard edge above what is
+     * under it. Null keeps the picture still.
+     */
+    drift: (GraphicsLayerScope.() -> Unit)? = null,
 ) {
     BoxWithConstraints(modifier) {
         val density = LocalDensity.current
@@ -202,6 +227,8 @@ fun EdgeBackdropOf(
                         }
                     }
                 val place = Modifier.align(if (small) Alignment.CenterEnd else Alignment.TopEnd).then(spill).then(sized).then(fades)
+                    .then(if (drift != null) Modifier.graphicsLayer(drift) else Modifier)
+                    .testTag(EDGE_BACKDROP_ART_TAG)
                 if (picture != null && upright) {
                     Box(place) {
                         // Not on a television: a blur that size is a full screen pass on a stick's GPU.
@@ -243,6 +270,7 @@ fun EdgeBackdropOf(
                         remember(cover) { cover.copy(number = null, chatInitial = null) },
                         place,
                         showTitle = false,
+                        playMark = false,
                     )
                 }
             }
@@ -465,6 +493,9 @@ internal fun edgeSize(
  * strictly from the foot, which kept the very top (sky, black bars) and lost the subject's torso.
  */
 private val CROP_ANCHOR = androidx.compose.ui.BiasAlignment(0f, -0.5f)
+
+/** Tag for the art layer inside [EdgeBackdropOf], placed after its optional [drift] layer. */
+const val EDGE_BACKDROP_ART_TAG = "edge-backdrop-art"
 
 /** The soft copy behind an upright picture: blurred past any detail, and dimmed so the picture leads. */
 private val UPRIGHT_FIELD_BLUR = 48.dp

@@ -96,10 +96,12 @@ fun <T> FolderCopyConfirmDialog(
             }
         },
         confirmButton = {
+            // Saving to the folder starts a copy (and may remove TMPlayer's own): the press is felt.
+            val play = rememberHaptics()
             when {
                 nothing -> Unit
-                plan.fits -> TextButton(onClick = { onSave(plan.items) }) { Text(s.downloadsSaveToFolderStart) }
-                someFit -> TextButton(onClick = { onSave(plan.fitting) }) { Text(s.downloadsSaveToFolderFitSome(count = plan.fitting.size)) }
+                plan.fits -> TextButton(onClick = { play(Haptic.Confirm); onSave(plan.items) }) { Text(s.downloadsSaveToFolderStart) }
+                someFit -> TextButton(onClick = { play(Haptic.Confirm); onSave(plan.fitting) }) { Text(s.downloadsSaveToFolderFitSome(count = plan.fitting.size)) }
                 else -> Unit
             }
         },
@@ -195,7 +197,7 @@ fun FolderCopyPreparingDialog(gallery: Boolean = false) {
  * dialog's own.
  */
 @Composable
-private fun dialogBodyMax(cap: Dp): Dp {
+internal fun dialogBodyMax(cap: Dp): Dp {
     val height = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() }
     if (height <= 0.dp) return cap
     return (height - DIALOG_CHROME).coerceIn(DIALOG_BODY_MIN, cap)

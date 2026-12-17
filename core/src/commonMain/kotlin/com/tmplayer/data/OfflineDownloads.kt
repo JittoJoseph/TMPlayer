@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * The videos the viewer asked to keep: what is arriving, what is waiting its turn, what is held.
@@ -23,6 +25,141 @@ import kotlinx.coroutines.flow.update
  * phone.
  */
 object OfflineDownloads {
+
+    init {
+        // Another profile opened (HX88): file ids are its own database's, so the last one's rows
+        // mean nothing there. Its downloads were paused before the switch; the next profile's
+        // queue comes back through [restore], paused.
+        Accounts.onSwitch { dropRows() }
+    }
+
+    /**
+     * The profile the rows in memory belong to (HX88): set by [restore], which reads that
+     * profile's stored queue first; null after they were dropped and before it ran. A persist
+     * writes the rows for this profile only, so a late one never writes them into the next
+     * profile's queue, and none writes before the stored queue was read.
+     */
+    @Volatile var rowsOwner: AccountStamp? = null
+        private set
+
+    /** Counts every drop of the rows ([dropRows]): an id taken before a drop is another file after it. */
+    @Volatile var rowsGeneration: Long = 0L
+        private set
+
+    private val _databaseChanges = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+
+    /** Each time the open profile's database became a new one: the download runner stops what it has. */
+    val databaseChanges: kotlinx.coroutines.flow.SharedFlow<Unit> = _databaseChanges
+
+    /** For tests: the rows of a process that just started (none, no owner), without telling the runner. */
+    internal fun resetForTest() = dropRows()
+
+    /**
+     * The profile and set of rows [restore] has read the stored queue into, or null: it runs once
+     * for each (HX88, review LOW). The screen that asks for it composes again with every
+     * recreation of the activity, and a second run reads the stored queue as it still is, which
+     * has the video the viewer just cancelled until that cancel's write lands: it came back as a
+     * paused row.
+     */
+    private var restoredFor: Pair<AccountStamp, Long>? = null
+
+    /** For tests: runs in [restore] after the stored queue was read and before it is merged, where a switch or a new database can land. */
+    internal var afterStoredRead: (suspend () -> Unit)? = null
+
+    /** For tests: runs in [restore] after its merge and before its write, where a switch and the next profile's restore can land. */
+    internal var afterMerge: (suspend () -> Unit)? = null
+
+    /** The rows dropped again without telling the runner, which [newDatabase] already did ([Td.renewDatabaseMarker]). */
+    internal fun dropRowsQuietly() = dropRows()
+
+    private fun dropRows() {
+        synchronized(this) {
+            _active.value = emptyMap()
+            rowsOwner = null
+            rowsGeneration++
+            restoredFor = null
+        }
+    }
+
+    /**
+     * The open profile's TDLib database is a new one (a sign out, a session Telegram ended): the
+     * rows in memory are the old database's file ids, so they go, and the runner stops their jobs.
+     * The stored queue goes on restore (its marker is the old database's).
+     */
+    fun newDatabase() {
+        dropRows()
+        _databaseChanges.tryEmit(Unit)
+    }
+
+    /** The set of rows a runner job was queued in ([rowsGeneration]); its row updates carry it. */
+    class Rows(val generation: Long) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<Rows>
+    }
+
+    /** Runs [update] only while the rows are still the set [generation] (null: no set, always runs). */
+    fun <T> ifRows(generation: Long?, update: () -> T): T? = synchronized(this) {
+        if (generation != null && generation != rowsGeneration) null else update()
+    }
+
+    /**
+     * The rows to persist, the profile they are for and the set of rows they are ([rowsGeneration]),
+     * read together. A write that straddles a session end hands [generation] to
+     * [SettingsStore.saveDownloadQueue], which drops it when the rows went meanwhile (HX88).
+     */
+    data class PersistSnapshot(val owner: AccountStamp?, val requests: List<DownloadRequest>, val generation: Long)
+
+    /**
+     * Removes the row of [fileId] only while the rows are still the set [rows] it was queued in
+     * ([ifRows]): after a switch or a new database the same id is another video, the next
+     * database's own, which a skipped start must not remove.
+     */
+    fun forgetQueuedIn(fileId: Int, rows: Long) {
+        ifRows(rows) { forget(fileId) }
+    }
+
+    /** The rows to persist and the profile they are for, read together. */
+    fun persistSnapshot(): PersistSnapshot = synchronized(this) { PersistSnapshot(rowsOwner, ordered.map { it.request }, rowsGeneration) }
+
+    private val persistLock = Mutex()
+
+    /**
+     * Writes the queue, now, and never alongside another write of it: the rows and the profile and
+     * set of rows they are, read together ([persistSnapshot]) and written under one lock (HX88).
+     * - A write that lands after a switch is dropped for its owner, never written into the next
+     *   profile's queue.
+     * - No owner: the rows were dropped and nothing is in them yet, and an empty write then would
+     *   wipe the next profile's queue before its restore.
+     * - A write that straddles a session end (the rows dropped, the marker renewed) is dropped
+     *   rather than tagged with the next database's marker ([SettingsStore.saveDownloadQueue]).
+     *
+     * The service's writer and its completion paths call this, and so does the queue model test:
+     * [afterSnapshot] is its hook for what happens between the snapshot and the write. [database] is
+     * the marker to tag the queue with (the store's own profile's by default); [restore] hands the
+     * one it merged under, so its write is as guarded as every other. [onlyFor] is the profile and
+     * set of rows the caller merged and marked: a snapshot taken under the lock that is another's
+     * (a switch landed and the next profile's restore merged first) is not written, so its rows
+     * are never tagged with this caller's marker.
+     */
+    suspend fun persistQueue(
+        settings: SettingsStore,
+        database: String? = DATABASE_OF_STORE,
+        onlyFor: Pair<AccountStamp, Long>? = null,
+        afterSnapshot: suspend () -> Unit = {},
+    ) {
+        persistLock.withLock {
+            val (owner, queued, generation) = persistSnapshot()
+            afterSnapshot()
+            if (owner == null) return@withLock
+            if (onlyFor != null && (owner != onlyFor.first || generation != onlyFor.second)) return@withLock
+            try {
+                settings.saveDownloadQueue(queued, owner = owner, database = database, rowsGeneration = generation)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failed: Exception) {
+                Logger.w(TAG, "could not write the download queue", failed)
+            }
+        }
+    }
 
     /** Where a video has got to, which is the only thing a row needs to know to draw itself. */
     enum class Stage {
@@ -50,6 +187,14 @@ object OfflineDownloads {
          * for Wi-Fi in exactly the way [Offline] waits for a signal.
          */
         NoWifi,
+
+        /**
+         * Held because a video is playing from the network and the line is the stream's first
+         * ([DownloadYield]). Waits for the playback to end, or to stay paused long, in the way
+         * [Offline] waits for a signal, and is never written to disk: a crash brings the row back
+         * as [Paused] like every other, so nothing here can be left waiting for a player that is gone.
+         */
+        Yielding,
 
         /** Stopped by something that went wrong. Resumable in exactly the same way as paused. */
         Failed,
@@ -111,13 +256,21 @@ object OfflineDownloads {
          */
         val busy: Boolean
             get() = stage == Stage.Running || stage == Stage.Queued ||
-                stage == Stage.Offline || stage == Stage.NoWifi || stage == Stage.Moving
+                stage == Stage.Offline || stage == Stage.NoWifi || stage == Stage.Yielding ||
+                stage == Stage.Moving
     }
 
     private val _active = MutableStateFlow<Map<Int, Progress>>(emptyMap())
 
     /** Keyed by TDLib file id, which is what a media row already has to hand. */
     val active: StateFlow<Map<Int, Progress>> = _active.asStateFlow()
+
+    /**
+     * What the Downloads badge on the phone, TV and desktop bars shows: the downloads being fetched
+     * right now. Waiting, held (no Wi-Fi, no connection), paused and failed ones are on the page but
+     * are not "downloading", so they are not counted.
+     */
+    fun runningCount(rows: Map<Int, Progress>): Int = rows.values.count { it.stage == Stage.Running }
 
     /** Oldest request first, so a queue reads top to bottom and does not reshuffle as it moves. */
     val ordered: List<Progress> get() = _active.value.values.sortedBy { it.order }
@@ -244,13 +397,34 @@ object OfflineDownloads {
      * whatever bytes TDLib still has on disk, and it is the Downloads screen that offers to carry
      * on. Restoring them as running would mean a process the system killed for using too much
      * silently starting to use it again, with the viewer nowhere near the phone.
+     *
+     * Called again after each switch and sign in (HX88), and safe to call twice: it runs once for
+     * each profile and set of rows ([rowsGeneration]), so a second call (the screen composing again)
+     * changes nothing. Rows already in memory (a download asked before this ran) stay as they are
+     * and the stored ones join them, never written over. Until it has run for the open profile
+     * ([rowsOwner] null) nothing writes the queue, so a download asked early never replaces the
+     * stored queue it has not read.
      */
-    suspend fun restore(settings: SettingsStore) {
-        if (_active.value.isNotEmpty()) return
+    suspend fun restore(settings: SettingsStore, database: String? = DATABASE_OF_STORE, beforeMarkers: Boolean? = null) {
+        val owner = Accounts.stamp
+        val generation = rowsGeneration
+        // Already read into these rows: the memory is newer than the store (a Cancel may not have
+        // been written yet), so a second run would bring back what the viewer removed.
+        if (synchronized(this) { restoredFor == owner to generation }) return
+        // The database of the profile the rows will be, from its own folder (HX88).
+        val marker = if (database == DATABASE_OF_STORE) Td.databaseMarkerFor(owner.folder) else database
+        // The database could not be told: the stored queue stays as it is, unrestored and not
+        // written over (the rows are nobody's, so nothing persists them), for a later start.
+        if (marker == null) return
         val stored = runCatching { settings.downloadQueueNow() }.getOrDefault(emptyList())
-        if (stored.isEmpty()) return
-        var order = 0L
-        val restored = stored.mapNotNull { request ->
+        // A queue of another TDLib database (Sign in again, a sign out and in, an ended session):
+        // its file ids are other files now. Dropped, never offered (HX88).
+        val storedFor = runCatching { settings.downloadQueueDatabaseNow() }.getOrNull()
+        val old = beforeMarkers ?: (database == DATABASE_OF_STORE && Td.databaseFromBeforeMarkers(owner.folder, marker))
+        val usable = if (stored.isEmpty() || DatabaseMarker.matches(storedFor, marker, old)) stored else emptyList()
+        val live = _active.value
+        var order = -usable.size.toLong()
+        val restored = usable.filter { it.fileId !in live }.mapNotNull { request ->
             // A file the last run finished and recorded is not a download to offer resuming: the
             // queue is written before the work, so it outlives its own entries. One that finished
             // without a record is different: it was fetched and never moved into Downloads, and
@@ -269,8 +443,25 @@ object OfflineDownloads {
                 order = order++,
             )
         }.toMap()
-        _active.value = restored
-        runCatching { settings.saveDownloadQueue(restored.values.map { it.request }) }
+        afterStoredRead?.invoke()
+        val merged = synchronized(this) {
+            // Another profile or database opened while this read: its rows are not these.
+            if (Accounts.stamp != owner || rowsGeneration != generation) return@synchronized false
+            // A second restore of the same rows got here first (both passed the check above while
+            // they read the store): its merge stands, and this one would bring back what the
+            // viewer cancelled since.
+            if (restoredFor == owner to generation) return@synchronized false
+            // What is in memory now wins over what was stored under the same id.
+            _active.value = restored + _active.value
+            rowsOwner = owner
+            restoredFor = owner to generation
+            true
+        }
+        if (!merged) return
+        // Through the one write path: under the lock, from the rows as they are now, and dropped when
+        // they went meanwhile (a switch or a session end after the merge).
+        afterMerge?.invoke()
+        persistQueue(settings, database = marker, onlyFor = owner to generation)
     }
 
     // ---- called by the runner ---------------------------------------------------------------
@@ -289,7 +480,9 @@ object OfflineDownloads {
      * read-modify-write inside one `update` block rather than reading first and calling [note].
      */
     fun note(progress: Progress) {
-        _active.update { it + (progress.fileId to progress) }
+        synchronized(this) {
+            _active.update { it + (progress.fileId to progress) }
+        }
     }
 
     /** Moves one entry to another stage, leaving its figures alone. Absent ids are ignored. */

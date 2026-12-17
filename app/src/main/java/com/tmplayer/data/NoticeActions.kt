@@ -48,7 +48,7 @@ object NoticeActions {
 
     fun cancel(context: Context, intent: Intent?) {
         val id = intent?.getIntExtra(AppNotices.EXTRA_DISMISS, 0) ?: 0
-        if (id != 0) runCatching { AppNotices.manager(context).cancel(id) }
+        if (id != 0) { val _ = runCatching { AppNotices.manager(context).cancel(id) } }
     }
 }
 
@@ -73,13 +73,23 @@ class NoticeLinkActivity : Activity() {
             NoticeActions.LINK_COFFEE -> About.COFFEE
             else -> null
         }
-        if (which == NoticeActions.LINK_STAR) {
-            val store = SettingsStore(applicationContext)
-            App.backgroundScope.launch { runCatching { store.markSupportStarred() } }
+        if (url == null) {
+            finish()
+            return
         }
-        if (url != null) {
-            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        // The link is gated again now, in case the profile became a kids or PIN one since the notice was posted.
+        App.backgroundScope.launch {
+            val allowed = SupportReminder.mayLinkOut()
+            runOnUiThread {
+                if (allowed) {
+                    if (which == NoticeActions.LINK_STAR) {
+                        val store = SettingsStore(applicationContext)
+                        App.backgroundScope.launch { val _ = runCatching { store.markSupportStarred() } }
+                    }
+                    val _ = runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                }
+                finish()
+            }
         }
-        finish()
     }
 }

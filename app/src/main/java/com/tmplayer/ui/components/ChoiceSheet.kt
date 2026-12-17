@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Icon as M3Icon
-import androidx.compose.material3.IconButton
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.FloatingTone
 import androidx.compose.foundation.clickable
@@ -25,6 +24,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -49,6 +51,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.Dp
@@ -89,6 +95,8 @@ fun ChoiceSheet(
     onClose: (() -> Unit)? = null,
     /** Hung on Close, for a picker that sends the remote there when it has nothing else to stand on. */
     closeFocus: FocusRequester? = null,
+    /** Close's words: Cancel where leaving drops a step half done (a report). */
+    closeLabel: String = LocalStrings.current.commonClose,
     ignoreRelease: Boolean = false,
     /**
      * On a phone, fill the screen instead of floating a panel in the middle of it: the player's
@@ -144,7 +152,7 @@ fun ChoiceSheet(
                     Modifier.fillMaxWidth().padding(top = if (touch) 8.dp else 16.dp),
                     horizontalArrangement = Arrangement.End,
                 ) {
-                    SheetCloseButton(onClose, if (closeFocus != null) Modifier.focusRequester(closeFocus) else Modifier)
+                    SheetCloseButton(onClose, if (closeFocus != null) Modifier.focusRequester(closeFocus) else Modifier, closeLabel)
                 }
             }
         }
@@ -206,7 +214,7 @@ private fun FullScreenChoiceSheet(
                 if (note != null) Text(note, style = MaterialTheme.typography.bodyMedium, color = Tone.muted)
             }
             com.tmplayer.ui.components.IconTip(close, side = com.tmplayer.ui.components.TipSide.Below) {
-                IconButton(onClick = onClose) {
+                PressIconButton(onClick = onClose) {
                     M3Icon(TmIcons.Close, contentDescription = close, tint = Tone.text)
                 }
             }
@@ -255,8 +263,7 @@ private val WIDE_FROM = 640.dp
  * dialog's action is; on a television the app's quiet button, which the remote can stand on.
  */
 @Composable
-fun SheetCloseButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val label = LocalStrings.current.commonClose
+fun SheetCloseButton(onClick: () -> Unit, modifier: Modifier = Modifier, label: String = LocalStrings.current.commonClose) {
     if (isTouch()) {
         TextButton(onClick = onClick, modifier = modifier) { M3Text(label) }
     } else {
@@ -277,7 +284,7 @@ fun FocusOnOpen(requester: FocusRequester, key: Any? = Unit) {
     if (isTouch()) return
     LaunchedEffect(key) {
         withFrameNanos { }
-        runCatching { requester.requestFocus() }
+        val _ = runCatching { requester.requestFocus() }
     }
 }
 
@@ -315,6 +322,10 @@ fun TvChoiceRow(
     selected: Boolean? = null,
     icon: ImageVector? = null,
     enabled: Boolean = true,
+    /** Format pills under the words (a sound track's Atmos, 5.1): text only, not a stop of their own. */
+    tags: List<com.tmplayer.data.FormatFacts.Tag> = emptyList(),
+    /** The service the line is about: its badge takes the icon's place and is never a focus stop. */
+    service: Service? = null,
     onClick: () -> Unit,
 ) {
     val interactions = remember { MutableInteractionSource() }
@@ -333,6 +344,11 @@ fun TvChoiceRow(
                 indication = null,
                 role = if (selected != null) Role.RadioButton else Role.Button,
             ) { if (enabled) onClick() }
+            .semantics {
+                // The radio says which one is in force, and a greyed line says it is not available.
+                if (selected != null) this.selected = selected
+                if (!enabled) disabled()
+            }
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -343,7 +359,9 @@ fun TvChoiceRow(
             selected == null -> icon
             else -> null
         }
-        if (mark != null) {
+        if (service != null && selected == null) {
+            ServiceBadge(service, modifier = faint, size = ServiceBadgeSize.Line)
+        } else if (mark != null) {
             val tint = if (focused || selected == null) ink else Tone.accent
             Icon(mark, contentDescription = null, tint = tint, modifier = faint.size(22.dp))
         } else {
@@ -354,6 +372,9 @@ fun TvChoiceRow(
             Text(title, style = MaterialTheme.typography.titleMedium, color = ink)
             if (detail != null) {
                 Text(detail, style = MaterialTheme.typography.bodyMedium, color = if (focused) ink else Tone.muted)
+            }
+            if (tags.isNotEmpty()) {
+                FormatBadgeRow(tags, Modifier.padding(top = 4.dp), ink = if (focused) ink else null)
             }
         }
         if (trailing != null) {
@@ -391,6 +412,32 @@ fun ColumnScope.ChoiceList(content: @Composable ColumnScope.() -> Unit) {
     }
 }
 
+/**
+ * [ChoiceList] for a list that can be long (the player's chapters, up to hundreds): only the lines
+ * on screen are composed. The same padding and divider rules as [ChoiceList]; the caller owns
+ * [state] (to start on a line, and to jump by Page keys with `pageKeys`).
+ */
+@Composable
+fun ColumnScope.ChoiceLazyList(state: LazyListState, content: LazyListScope.() -> Unit) {
+    val touch = isTouch()
+    val scrolls = LocalListScrolls.current
+    val outgrown = state.canScrollForward || state.canScrollBackward
+    SideEffect { if (scrolls != null && scrolls.value != outgrown) scrolls.value = outgrown }
+    CompositionLocalProvider(LocalChoiceInset provides if (touch) PANEL_PAD_TOUCH else 20.dp) {
+        LazyColumn(
+            state = state,
+            modifier = Modifier
+                .weight(1f, fill = false)
+                // A lazy list cannot be measured without a bound: never let one reach past the screen's height.
+                .heightIn(max = LocalConfiguration.current.screenHeightDp.dp)
+                .then(if (touch) Modifier.bleed(PANEL_PAD_TOUCH) else Modifier),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = if (touch) 0.dp else Tv.FocusClearance),
+            verticalArrangement = Arrangement.spacedBy(if (touch) 0.dp else 6.dp),
+            content = content,
+        )
+    }
+}
+
 /** Lays this out [by] wider on each side than its parent's padding allows, edge to edge. */
 private fun Modifier.bleed(by: Dp): Modifier = layout { measurable, constraints ->
     val extra = (by * 2).roundToPx()
@@ -406,21 +453,33 @@ private fun Modifier.bleed(by: Dp): Modifier = layout { measurable, constraints 
 /**
  * A group's subheader inside a [ChoiceList] (the subtitle picker's Timing and Look): Material's
  * list subheader, `titleSmall` in the primary colour as Settings' group titles are on a phone,
- * lined up with the lines' radio or tick, with a gap above it that parts the groups.
+ * lined up with the lines' radio or tick, with a gap above it that parts the groups. [detail] is
+ * one muted line of words under it.
  */
 @Composable
-fun ChoiceSection(title: String) {
+fun ChoiceSection(title: String, detail: String? = null) {
     val touch = isTouch()
+    val start = if (touch) PANEL_PAD_TOUCH else 20.dp
     Text(
         title,
         style = MaterialTheme.typography.titleSmall,
         color = Tone.accent,
-        modifier = Modifier.padding(
-            start = if (touch) PANEL_PAD_TOUCH else 20.dp,
+        // A heading for TalkBack, and never a focus stop: the remote walks the lines only.
+        modifier = Modifier.semantics { heading() }.padding(
+            start = start,
             top = if (touch) 16.dp else 12.dp,
-            bottom = if (touch) 4.dp else 2.dp,
+            bottom = if (detail != null) 0.dp else if (touch) 4.dp else 2.dp,
         ),
     )
+    // One line under the heading that says what the group is (the engine sheet's ExoPlayer).
+    if (detail != null) {
+        Text(
+            detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = Tone.muted,
+            modifier = Modifier.padding(start = start, end = start, top = 2.dp, bottom = if (touch) 4.dp else 2.dp),
+        )
+    }
 }
 
 /**
@@ -435,12 +494,14 @@ fun ChoiceLine(
     selected: Boolean? = null,
     icon: ImageVector? = null,
     enabled: Boolean = true,
+    tags: List<com.tmplayer.data.FormatFacts.Tag> = emptyList(),
+    service: Service? = null,
     onClick: () -> Unit,
 ) {
     if (isTouch()) {
-        ChoiceRow(title, modifier.fillMaxWidth(), detail, selected, icon, enabled, onClick)
+        ChoiceRow(title, modifier.fillMaxWidth(), detail, selected, icon, enabled, tags, service, onClick)
     } else {
-        TvChoiceRow(title, modifier, detail, selected = selected, icon = icon, enabled = enabled, onClick = onClick)
+        TvChoiceRow(title, modifier, detail, selected = selected, icon = icon, enabled = enabled, tags = tags, service = service, onClick = onClick)
     }
 }
 

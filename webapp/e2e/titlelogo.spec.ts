@@ -106,3 +106,40 @@ test('a touchpad swipe across the carousel turns one page and never goes Back', 
     const cancelled = await hero.evaluate((el) => !el.dispatchEvent(new WheelEvent('wheel', { deltaX: 30, deltaY: 0, bubbles: true, cancelable: true })))
     expect(cancelled).toBe(true)
 })
+
+test('the carousel has its facts and overview, dots on a desktop (no arrow buttons) and arrows on a phone, and keys: Left and Right turn, Enter opens the details', async ({ page, context }) => {
+    await fakeCase(context, 'big')
+    await mockTmdb(page, null)
+    await noSizeFloor(page)
+    await page.goto('/')
+    const hero = page.locator('section.hero')
+    await expect(hero).toBeVisible()
+    const dots = hero.locator('.hero-dots button')
+    await expect(dots.nth(1)).toBeVisible()
+    // The words: kind, year and genres, and the overview, as the apps' carousel writes them.
+    const words = hero.locator('.hero-text:not(.leaving)').first()
+    await expect(words.locator('.hero-facts')).toContainText('2019')
+    await expect(words.locator('.hero-facts')).toContainText('Drama, Mystery')
+    await expect(words.locator('.hero-overview')).toContainText('A harbour town keeps its notes.')
+    const desktop = (await page.evaluate(() => document.documentElement.dataset.form)) === 'desktop'
+    // No arrow buttons on any form (HX65, D1, and the 2026-12-08 answer): the dots, keys, drag and swipe turn the pages.
+    await hero.hover()
+    await expect(hero.getByRole('button', { name: 'Scroll on' })).toHaveCount(0)
+    await expect(hero.getByRole('button', { name: 'Scroll back' })).toHaveCount(0)
+    let start = 0
+    if (desktop) {
+        await dots.nth(1).click()
+        await expect(dots.nth(1)).toHaveAttribute('aria-selected', 'true')
+        await page.mouse.move(5, 5)
+        start = 1
+    }
+    // The carousel takes the keyboard: Tab reaches it the arrow keys turn the page.
+    await hero.focus()
+    await expect(hero).toBeFocused()
+    await page.keyboard.press('ArrowRight')
+    await expect(dots.nth(start + 1)).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('ArrowLeft')
+    await expect(dots.nth(start)).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(/\/video\//)
+})

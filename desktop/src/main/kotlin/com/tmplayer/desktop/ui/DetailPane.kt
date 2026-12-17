@@ -1,18 +1,26 @@
 package com.tmplayer.desktop.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import com.tmplayer.ui.components.ToastKind
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationVector1D
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsPropertyKey
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import com.tmplayer.ui.browse.LocalImmediateFirstPaint
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.browse.tookFocus
+import kotlin.math.roundToInt
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.ui.draw.clip
@@ -66,6 +74,7 @@ import com.tmplayer.desktop.DownloadIndex
 import com.tmplayer.desktop.os.OpenExternal
 import com.tmplayer.desktop.setWatchLater
 import com.tmplayer.desktop.setWatched
+import com.tmplayer.ui.browse.downloadStatusLine
 import com.tmplayer.ui.browse.DetailRow
 import com.tmplayer.ui.browse.WideDetailPanel
 import com.tmplayer.ui.browse.detailRow
@@ -92,44 +101,116 @@ import java.io.File
  * The sheet slides a little way in from the end edge as it fades in, and back out as it closes;
  * with less motion asked for it only fades.
  */
+internal const val DETAIL_PANE_SHEET_TAG = "detail-pane-sheet"
+internal val DetailPaneSlideOffsetPxKey = SemanticsPropertyKey<Float>("DetailPaneSlideOffsetPx")
+
+private const val PANEL_FRAME_NANOS = 16_000_000L
+private val VectorizedPanelEnter = tween<Float>(
+    com.tmplayer.ui.theme.Motion.Normal,
+    easing = com.tmplayer.ui.theme.Motion.Decelerate,
+).vectorize(Float.VectorConverter)
+private val PanelEnterFirstFrameValue: Float = VectorizedPanelEnter.getValueFromNanos(
+    playTimeNanos = PANEL_FRAME_NANOS,
+    initialValue = AnimationVector1D(0f),
+    targetValue = AnimationVector1D(1f),
+    initialVelocity = AnimationVector1D(0f),
+).value
+private val PanelEnterFirstFrameVelocity: Float = VectorizedPanelEnter.getVelocityFromNanos(
+    playTimeNanos = PANEL_FRAME_NANOS,
+    initialValue = AnimationVector1D(0f),
+    targetValue = AnimationVector1D(1f),
+    initialVelocity = AnimationVector1D(0f),
+).value
+
 @Composable
 fun BoxScope.DetailPaneHost(state: ShellState) {
     val request = state.detail
-    // The last request shown, so the sheet keeps its content while it leaves. Not state: it only
-    // ever changes along with [ShellState.detail], which already recomposes this.
+    // The last request shown, so the sheet keeps its content while it leaves.
     val last = remember { arrayOfNulls<DetailRequest>(1) }
     if (request != null) last[0] = request
     val shown = request ?: last[0]
     val open = request != null
     BackHandler(enabled = open) { state.closeDetail() }
     val still = com.tmplayer.ui.components.rememberLessMotion()
-    val fade = androidx.compose.animation.core.tween<Float>(com.tmplayer.ui.theme.Motion.Normal)
-    AnimatedVisibility(
-        visible = open,
-        modifier = Modifier.matchParentSize(),
-        enter = fadeIn(fade),
-        exit = fadeOut(fade),
-    ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(FloatingTone.scrim)
-                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { state.closeAllDetails() },
-        )
+    val wasOpen = remember { booleanArrayOf(open) }
+    val progress = remember { Animatable(if (open) 1f else 0f) }
+    val enteringFirstFrame = open && !wasOpen[0] && progress.value == 0f
+    val effectiveProgress = when {
+        still -> if (open) 1f else 0f
+        enteringFirstFrame -> PanelEnterFirstFrameValue
+        else -> progress.value
     }
+    LaunchedEffect(open, still) {
+        wasOpen[0] = open
+        if (open) {
+            if (still) {
+                progress.snapTo(1f)
+            } else {
+                val from = if (progress.value <= PanelEnterFirstFrameValue) {
+                    progress.snapTo(PanelEnterFirstFrameValue)
+                    PanelEnterFirstFrameValue
+                } else {
+                    progress.value
+                }
+                val remainingMs = ((1f - from) * com.tmplayer.ui.theme.Motion.Normal).roundToInt().coerceAtLeast(1)
+                progress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(remainingMs, easing = com.tmplayer.ui.theme.Motion.Decelerate),
+                    initialVelocity = if (from == PanelEnterFirstFrameValue) PanelEnterFirstFrameVelocity else 0f,
+                )
+            }
+        } else {
+            if (still) {
+                progress.snapTo(0f)
+            } else if (progress.value > 0f) {
+                val remainingMs = (progress.value * com.tmplayer.ui.theme.Motion.Normal).roundToInt().coerceAtLeast(1)
+                progress.animateTo(
+                    targetValue = 0f,
+                    animationSpec = tween(remainingMs, easing = com.tmplayer.ui.theme.Motion.Standard),
+                )
+            }
+            last[0] = null
+        }
+    }
+    val visible = shown != null && (open || effectiveProgress > 0f)
+    if (!visible) return
+
+    Box(
+        Modifier
+            .matchParentSize()
+            .graphicsLayer { alpha = effectiveProgress }
+            .background(FloatingTone.scrim)
+            .then(
+                if (open) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { state.closeAllDetails() }
+                } else {
+                    Modifier
+                },
+            ),
+    )
     BoxWithConstraints(Modifier.matchParentSize()) {
         val width = sheetWidth(maxWidth)
-        val slide = androidx.compose.animation.core.tween<androidx.compose.ui.unit.IntOffset>(
-            com.tmplayer.ui.theme.Motion.Normal,
-            easing = com.tmplayer.ui.theme.Motion.Standard,
-        )
-        AnimatedVisibility(
-            visible = open,
-            modifier = Modifier.align(Alignment.CenterEnd),
-            enter = fadeIn(fade) + if (still) EnterTransition.None else slideInHorizontally(slide) { it / 10 },
-            exit = fadeOut(fade) + if (still) ExitTransition.None else slideOutHorizontally(slide) { it / 10 },
-        ) {
-            shown?.let { PaneSheet(state, it, open, Modifier.width(width)) }
+        val density = LocalDensity.current
+        val slideSpanPx = with(density) { (width / 10f).toPx() }
+        val slideOffsetPx = if (still) 0f else (1f - effectiveProgress) * slideSpanPx
+        CompositionLocalProvider(LocalImmediateFirstPaint provides true) {
+            shown?.let { active ->
+                PaneSheet(
+                    state = state,
+                    request = active,
+                    open = open,
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(width)
+                        .testTag(DETAIL_PANE_SHEET_TAG)
+                        .semantics { set(DetailPaneSlideOffsetPxKey, slideOffsetPx) }
+                        .offset { IntOffset(slideOffsetPx.roundToInt(), 0) }
+                        .graphicsLayer { alpha = effectiveProgress },
+                )
+            }
         }
     }
 }
@@ -199,7 +280,7 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
     val title = request.chatTitle.ifBlank { state.chatTitleOf(item.chatId) }
     val chat = state.chatOf(item.chatId)
     val free by produceState(0L, item.id) {
-        value = withContext(Dispatchers.IO) { DiskInfo.of(DesktopPaths.downloadsDir).freeBytes }
+        value = withContext(Dispatchers.IO) { DiskInfo.of(DesktopPaths.profileDownloadsDir).freeBytes }
     }
     val first = remember(item.id) { FocusRequester() }
     val back = state.detailReturn
@@ -209,9 +290,12 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
     // The viewer's corrections to this file, and whether a provider's match is showing for it.
     val corrections by com.tmplayer.data.VideoCorrections.state.collectAsState()
     val correction = corrections[item.id]
-    val matched = com.tmplayer.ui.online.rememberMatched(item) != null
+    val shownMatch = com.tmplayer.ui.online.rememberMatched(item)?.info
+    val matched = shownMatch != null
     // The comments under a channel post (CP81).
     val comments = com.tmplayer.ui.browse.rememberCommentCount(item)
+    // The named lists' picker (HX43), held by the window so it outlives the pane.
+    val pickList = com.tmplayer.ui.browse.LocalListPicker.current
 
     val actions = DetailActions.of(
         DetailContext(
@@ -219,6 +303,7 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
             resumeMs = point?.positionMs ?: 0L,
             finished = finished,
             watchLater = key in laterKeys,
+            lists = pickList != null,
             inDownloads = record != null,
             copyInDownloads = copyKept,
             cached = item.onDevice,
@@ -229,6 +314,7 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
             hasClipboard = true,
             outsideChat = request.outsideChat && chat != null,
             canCorrect = true,
+            canReportTitle = com.tmplayer.data.TitleReports.canReport(item),
             grouped = item.versions.size > 1,
             separated = correction?.separate == true,
             matched = matched,
@@ -246,18 +332,22 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
     val outlives = Background.scope
     // "Remove from Downloads?" is asked over the pane, which stays open until it is answered.
     var confirmingRemove by remember(item.id) { mutableStateOf(false) }
-    // "Rename" is asked over the pane too, which closes once the title is saved.
-    var renaming by remember(item.id) { mutableStateOf(false) }
+    // "Fix this video" is asked over the pane, which stays open under it (the keyboard is back on
+    // its button when it closes).
+    var fixing by remember(item.id) { mutableStateOf(false) }
     // The comments' videos open over the pane, which stays until they close.
     var commentsOpen by remember(item.id) { mutableStateOf(false) }
+
+    // Cancel on a download that is coming down asks first, over the pane, which stays open.
+    val stopDownload = rememberStopDownload { OfflineDownloads.cancel(state.downloads, it.fileId) }
 
     fun run(action: DetailAction) {
         if (action == DetailAction.RemoveDownload) {
             confirmingRemove = record != null
             return
         }
-        if (action == DetailAction.Rename) {
-            renaming = true
+        if (action == DetailAction.FixVideo) {
+            fixing = true
             return
         }
         if (action == DetailAction.CommentVideos) {
@@ -274,12 +364,13 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
                 return
             }
             DetailAction.CancelDownload -> {
-                OfflineDownloads.cancel(state.downloads, coming?.fileId ?: item.fileId)
+                val live = coming
+                if (live != null) stopDownload(live) else OfflineDownloads.cancel(state.downloads, item.fileId)
                 return
             }
             // The player puts the pane away and brings it back when it closes (see
             // ShellState.openPlayer), so leaving the video lands here, not on the page behind.
-            DetailAction.Resume, DetailAction.Play, DetailAction.StartOver -> {
+            DetailAction.Resume, DetailAction.Play, DetailAction.PlayInTmPlayer, DetailAction.StartOver -> {
                 state.openPlayer(item, startFromBeginning = action == DetailAction.StartOver)
                 return
             }
@@ -287,8 +378,21 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
             // for a change they could have seen right here.
             DetailAction.MarkWatched, DetailAction.MarkUnwatched -> {
                 val mark = action == DetailAction.MarkWatched
-                // Not said: the button and the tick on the card show it.
-                outlives.launch { runCatching { setWatched(state.watched, state.settings, item, title, mark) } }
+                if (mark) {
+                    // Marking forgets the place, so it is said with Undo, which puts the place back.
+                    outlives.launch {
+                        val undo = runCatching { com.tmplayer.data.HistoryEdits.markWatched(state.settings, state.watched, item, title) }.getOrNull()
+                        if (undo != null && !undo.isEmpty) {
+                            val name = com.tmplayer.ui.browse.continueCardTitle(item, s.messages).ifBlank { item.title }
+                            undoToast(s.mainMarkedWatched(name), s.browseUndo) {
+                                outlives.launch { val _ = runCatching { com.tmplayer.data.HistoryEdits.undo(state.settings, state.watched, undo) } }
+                            }
+                        }
+                    }
+                } else {
+                    // Not said: the button and the tick on the card show it.
+                    outlives.launch { val _ = runCatching { setWatched(state.watched, state.settings, item, title, false) } }
+                }
                 return
             }
             // The pane stays: Resume turns into Play, and the line under the title says Undo.
@@ -297,7 +401,7 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
                     val undo = runCatching { com.tmplayer.data.HistoryEdits.removeVideo(state.settings, state.watched, item) }.getOrNull()
                     if (undo != null && !undo.isEmpty) {
                         undoToast(s.browseRemovedFromHistory(1), s.browseUndo) {
-                            outlives.launch { runCatching { com.tmplayer.data.HistoryEdits.undo(state.settings, state.watched, undo) } }
+                            outlives.launch { val _ = runCatching { com.tmplayer.data.HistoryEdits.undo(state.settings, state.watched, undo) } }
                         }
                     }
                 }
@@ -306,7 +410,7 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
             DetailAction.AddWatchLater, DetailAction.RemoveWatchLater -> {
                 val add = action == DetailAction.AddWatchLater
                 outlives.launch {
-                    runCatching { setWatchLater(state.watched, item, title, add) }
+                    val _ = runCatching { setWatchLater(state.watched, item, title, add) }
                     toast(if (add) s.detailWatchLaterAdded(item.title) else s.detailWatchLaterRemoved(item.title))
                 }
                 return
@@ -319,9 +423,11 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
         if (!staysOpen) close()
         when (action) {
             // Handled above, with the pane left open.
-            DetailAction.Resume, DetailAction.Play, DetailAction.StartOver -> Unit
+            DetailAction.Resume, DetailAction.Play, DetailAction.PlayInTmPlayer, DetailAction.StartOver -> Unit
             DetailAction.MarkWatched, DetailAction.MarkUnwatched -> Unit
             DetailAction.AddWatchLater, DetailAction.RemoveWatchLater, DetailAction.RemoveFromHistory -> Unit
+            // The pane closes and the picker opens over the page, held by the window ([ListPickerHost]).
+            DetailAction.AddToList -> pickList?.invoke(com.tmplayer.data.WatchLaterRecord.of(item, title, System.currentTimeMillis()))
             DetailAction.Download, DetailAction.SaveToDownloads, DetailAction.CancelDownload -> Unit
             DetailAction.InDownloads -> state.go(Destination.Downloads)
             DetailAction.RemoveDownload -> Unit
@@ -345,21 +451,16 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
                     toast(s.commonNoLinks)
                 } else {
                     Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(link), null)
-                    toast(s.commonLinkCopied)
+                    toast(s.commonLinkCopied, ToastKind.Success)
                 }
             }
             DetailAction.OpenChat -> chat?.let(state::openChat)
             DetailAction.SplitCopy, DetailAction.JoinCopies -> {
                 val apart = action == DetailAction.SplitCopy
-                outlives.launch { runCatching { state.settings.correct(listOf(item)) { it.copy(separate = apart) } } }
+                outlives.launch { val _ = runCatching { state.settings.correct(listOf(item)) { it.copy(separate = apart) } } }
             }
-            DetailAction.WrongMatch, DetailAction.UseMatch -> {
-                val wrong = action == DetailAction.WrongMatch
-                outlives.launch {
-                    runCatching { state.settings.correct(com.tmplayer.data.VideoCorrections.filesOf(item)) { it.copy(wrongMatch = wrong) } }
-                }
-            }
-            DetailAction.Rename, DetailAction.CommentVideos -> Unit
+            // The desktop never sets canReport: reporting is the Android app's (CP35 DM14).
+            DetailAction.FixVideo, DetailAction.CommentVideos, DetailAction.Report -> Unit
             DetailAction.ExportCopy -> outlives.launch {
                 val file = record?.localPath?.let(::File)?.takeIf { it.isFile }
                 if (file == null) {
@@ -371,7 +472,7 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
                     toast(ContentProtection.NOT_SAVABLE)
                     return@launch
                 }
-                val folder = com.tmplayer.desktop.os.FolderPicker.pick(s.keepExportFolder, DesktopPaths.downloadsDir.parentFile) ?: return@launch
+                val folder = com.tmplayer.desktop.os.FolderPicker.pick(s.keepExportFolder, DesktopPaths.profileDownloadsDir.parentFile) ?: return@launch
                 toast(s.keepExporting(item.title))
                 val said = withContext(Dispatchers.IO) {
                     runCatching {
@@ -392,7 +493,15 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
             .let { if (it.action == DetailAction.ExportCopy) it.copy(label = s.keepExportFolder, detail = s.keepExportFolderDetail, icon = TmIcons.Folder) else it }
         // The desktop's own words where it has them: the queue lives on the Downloads page.
         // and the ring round the button fills as the download comes down.
-        if (action == DetailAction.CancelDownload) row.copy(label = s.downloadsCancel, progress = coming?.fraction ?: 0f) else row
+        if (action == DetailAction.CancelDownload) {
+            row.copy(
+                label = s.downloadsCancel,
+                progress = coming?.fraction ?: 0f,
+                status = coming?.let { downloadStatusLine(it, s) },
+            )
+        } else {
+            row
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -402,9 +511,14 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
             DetailRequest(copy, state.chatTitleOf(copy.chatId).ifBlank { request.chatTitle }, request.outsideChat, request.selectThis, request.onClosed),
         )
         LaunchedEffect(item.id) {
-            if (item.versions.size <= 1) return@LaunchedEffect
-            val pick = runCatching { state.settings.copyToPlay(item) }.getOrNull() ?: return@LaunchedEffect
-            if (pick.id != item.id) turnTo(pick)
+            if (item.versions.size > 1) {
+                val pick = runCatching { state.settings.copyToPlay(item) }.getOrNull()
+                if (pick != null && pick.id != item.id) {
+                    turnTo(pick)
+                    return@LaunchedEffect
+                }
+            }
+            state.warmStream(item)
         }
         // Keyed by the video, so "More like this" opening another starts it at the top, and the
         // one Back comes down to starts afresh, its focus on the poster it was left by.
@@ -431,7 +545,7 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
                 },
                 onPickCopy = { copy ->
                     scope.launch {
-                        runCatching { state.settings.setCopyPick(copy) }
+                        val _ = runCatching { state.settings.setCopyPick(copy) }
                         turnTo(copy)
                     }
                 },
@@ -468,25 +582,30 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
         )
     }
 
-    if (renaming) {
-        RenameDialog(
-            initial = correction?.title ?: com.tmplayer.data.SeriesShelf.filmTitle(item),
-            onSave = { title ->
-                renaming = false
-                // Every copy of the tile, so the title holds whichever one it shows.
+    if (fixing) {
+        val fixState = com.tmplayer.ui.browse.rememberFixVideoState(
+            item, correction, shownMatch, canReportTitle = com.tmplayer.data.TitleReports.canReport(item),
+        )
+        FixVideoDialog(
+            state = fixState,
+            onSave = {
+                fixing = false
+                // On the process's scope: the dialog goes now. The review the viewer ticked lives in
+                // the window, not in this pane.
                 outlives.launch {
-                    runCatching { state.settings.correct(com.tmplayer.data.VideoCorrections.filesOf(item)) { it.copy(title = title) } }
+                    val fault = runCatching { com.tmplayer.ui.browse.saveFix(state.settings, fixState, title.ifBlank { null }) }.getOrNull()
+                    // Everything else was saved; only the picture could not be kept: say why.
+                    if (fault != null) toast(s.fixOwnSavedNot(com.tmplayer.ui.browse.ownPosterMessage(fault, s)), ToastKind.Error)
                 }
-                close()
             },
-            onDismiss = { renaming = false },
+            onDismiss = { fixing = false },
         )
     }
 
     if (confirmingRemove) {
         ConfirmDialog(
             title = s.gridRemoveDownloadTitle,
-            message = s.gridRemoveDownloadMessage(item.title),
+            message = com.tmplayer.ui.browse.removeDownloadMessage(item, s),
             confirmLabel = s.commonRemove,
             onDismiss = { confirmingRemove = false },
             onConfirm = {
@@ -494,7 +613,8 @@ private fun DetailPane(state: ShellState, request: DetailRequest) {
                 val kept = record
                 scope.launch {
                     if (kept != null) {
-                        toast(if (DownloadIndex.delete(state.settings, kept)) s.downloadsRemoved(item.title) else s.downloadsInUse)
+                        val removed = DownloadIndex.delete(state.settings, kept)
+                        toast(if (removed) s.downloadsRemoved(item.title) else s.downloadsInUse, if (removed) ToastKind.Success else ToastKind.Error)
                     }
                     close()
                 }

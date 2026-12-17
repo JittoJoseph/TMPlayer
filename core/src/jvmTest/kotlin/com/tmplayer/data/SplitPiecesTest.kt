@@ -83,9 +83,59 @@ class SplitPiecesTest {
             "Night.Train.Part1.mkv",
             "Lecture 07.mp4",
             "Night.Train.2019.7z.001",
-            "Night.Train.2019.zip.002",
             "Night.Train.2019.rar.part001",
         ).forEach { assertNull(it, SplitPieces.pieceOf(it)) }
+        // A zip's pieces are the one archive kind that is a video's: its stored video plays out of it.
+        assertEquals(2, SplitPieces.pieceOf("Night.Train.2019.zip.002")?.number)
+    }
+
+    @Test
+    fun `a release kept in a zip is listed, a backup or a module is not`() {
+        val gb4 = 4_194_304_000L
+        // The names from a real chat: pieces of one zipped release, the name cut short by Telegram.
+        listOf(
+            "Avengers.Endgame.Encore.2026.IMAX.1080p.DSNP.WEB-DL..zip.001",
+            "Avengers.Endgame.Encore.2026.IMAX.1080p.DSNP.WEB-DL..zip.003",
+            "Colony (2026) UHD 2160p BluRay SDR HEVC [(Hindi + Tamil .zip.018",
+        ).forEach { assertTrue(it, MediaText.looksLikeVideoArchive(it, if (it.endsWith("003") || it.endsWith("018")) 1_233_811_809L else gb4)) }
+        // The last piece is the remainder, however small.
+        assertTrue(MediaText.looksLikeVideoArchive("Colony (2026) UHD 2160p BluRay SDR HEVC [(Hindi + Tamil .zip.019", 5_000_000L))
+        // One zip as large as a video, named like a release.
+        assertTrue(MediaText.looksLikeVideoArchive("Night.Train.2019.1080p.BluRay.mkv.zip", 2_000 * MB))
+        // What else is in a chat of files: nothing to play.
+        listOf(
+            "IvyWalletBackup_20260930-1830.zip" to 165_710L,
+            "ReZygisk-v1.0.0-release.zip" to 506_334L,
+            "Zenith-KSU-Miatoll-20260820-2142.zip" to 15_407_567L,
+            "signed-ota_update.zip" to 2_152_708_427L,
+            "Night.Train.2019.1080p.BluRay.zip" to 3_000_000L,
+            "Film.mkv" to 2_000 * MB,
+            "" to 0L,
+        ).forEach { (name, size) -> assertFalse(name, MediaText.looksLikeVideoArchive(name, size)) }
+    }
+
+    @Test
+    fun `eighteen zip pieces are one video, not eighteen`() {
+        val gb4 = 4_194_304_000L
+        val name = "Colony (2026) UHD 2160p BluRay SDR HEVC [(Hindi + Tamil .zip"
+        val pieces = (1..18).map { n -> file("$name.%03d".format(n), size = if (n == 18) 3_769_561_462L else gb4, mime = "application/zip") }
+        // Listed newest piece first, as a chat is.
+        val listed = SplitPieces.join(pieces.reversed())
+        assertEquals(1, listed.size)
+        val joined = listed.single()
+        assertEquals(18, joined.pieces.size)
+        assertEquals((1..18).map { "$name.%03d".format(it) }, joined.pieces.map { it.fileName })
+        assertEquals(17 * gb4 + 3_769_561_462L, joined.sizeBytes)
+        assertEquals(0, SplitPieces.report(joined.pieces).missing.size)
+    }
+
+    @Test
+    fun `a zip set with a piece missing reports it`() {
+        val gb4 = 4_194_304_000L
+        val name = "Avengers.Endgame.Encore.2026.IMAX.1080p.DSNP.WEB-DL..zip"
+        val pieces = listOf(1, 3).map { n -> file("$name.%03d".format(n), size = gb4, mime = "application/zip") }
+        val joined = SplitPieces.join(pieces).single()
+        assertEquals(listOf(2), SplitPieces.report(joined.pieces).missing)
     }
 
     @Test
@@ -111,7 +161,7 @@ class SplitPiecesTest {
         assertEquals(2026, parsed.year)
         assertNull(parsed.part)
         assertNull(LessonSteps.lessonOf(file("$SPIDER.part002")))
-        assertEquals("Night Train (2019)", MediaName.tileTitle("Night.Train.2019.1080p.mkv.003"))
+        assertEquals("Night Train", MediaName.tileTitle("Night.Train.2019.1080p.mkv.003"))
     }
 
     @Test
@@ -129,7 +179,7 @@ class SplitPiecesTest {
         assertEquals("7 parts", SplitPieces.countLabel(video))
         assertNull(SplitPieces.missingLine(video))
         assertTrue(EpisodeCopies.label(video).contains("7 parts"))
-        assertEquals("Spider Man Brand New Day (2026)", SeriesShelf.tileTitle(video))
+        assertEquals("Spider Man Brand New Day", SeriesShelf.tileTitle(video))
     }
 
     @Test
@@ -149,6 +199,24 @@ class SplitPiecesTest {
         assertEquals(3, SplitPieces.playablePieces(video.pieces).size)
         assertEquals("Part 4 of 7 is not in this chat", SplitPieces.missingLine(video))
         assertEquals("Part 4 of 7 is not in this chat, so the video plays up to it.", SplitPieces.playerNotice(video.pieces))
+    }
+
+    @Test
+    fun `a read past the last byte names the part wanting, or a file cut short (TMP-5XBU)`() {
+        Translator.use(Languages.ENGLISH)
+        assertEquals("This video needs a part that is not in this chat to go on. It plays once that part is posted.", SplitPieces.pastEndReason(3, missing = true))
+        assertEquals("This video goes on past the last of its parts in this chat. It plays once the rest is posted.", SplitPieces.pastEndReason(4, missing = false))
+        assertEquals("This file ends before its video does, so it cannot play. A different copy may work.", SplitPieces.pastEndReason(1, missing = false))
+        assertEquals(SplitPieces.pastEndReason(1, missing = false), SplitPieces.pastEndReason(0, missing = false))
+        assertEquals(SplitPieces.pastEndReason(1, missing = false), SplitPieces.pastEndReason(-1, missing = false))
+    }
+
+    @Test
+    fun `a downloaded piece the disk cannot size streams instead of counting as 0 bytes (TMP-5XBU)`() {
+        assertNull(PieceMap.knownSize(null))
+        assertNull(PieceMap.knownSize(0))
+        assertNull(PieceMap.knownSize(-1))
+        assertEquals(PIECE, PieceMap.knownSize(PIECE))
     }
 
     @Test
@@ -254,6 +322,137 @@ class SplitPiecesTest {
         assertNull(SplitPieces.lookUp(unrelated) { _, _ -> null })
     }
 
+    // The Optimus Prime chat on the stick: two sets of ZIP pieces, listed newest first as a window
+    // of the chat's newest messages gives them (Home read to Colony's piece 2 and stopped).
+
+    private fun colony(numbers: List<Int> = (1..18).toList()) = numbers.map { n ->
+        file("$COLONY.zip.%03d".format(n), size = if (n == 18) 3_769_561_462 else 4_194_304_000, mime = "application/zip", date = 1_794_572_403)
+    }
+
+    private fun avengers() = (1..3).map { n ->
+        file("$AVENGERS.zip.%03d".format(n), size = if (n == 3) 1_233_811_809 else 4_194_304_000, mime = "application/zip", date = 1_794_580_475)
+    }
+
+    /** Pages of [all] as the chat's search answers them: newest first, [size] a page. */
+    private fun pagesOf(all: List<MediaItem>, size: Int = 5): suspend (String, MediaCursors) -> MediaPage? {
+        val newest = all.sortedByDescending { it.messageId }
+        return { _, cursors ->
+            val from = cursors.document.toInt()
+            val page = newest.drop(from).take(size)
+            val end = from + size >= newest.size
+            MediaPage(page, cursors.copy(document = (from + size).toLong(), videoDone = true, animationDone = true, documentDone = end), endReached = end)
+        }
+    }
+
+    @Test
+    fun `a window that ends at Colony's second piece is an open set and the Avengers are whole`() {
+        val colony = colony()
+        val window = (avengers() + colony.drop(1)).sortedByDescending { it.messageId }
+        val open = SplitPieces.openSets(window)
+        assertEquals(1, open.size)
+        assertTrue(open.single().fileName.startsWith("Colony"))
+        // Joined as it is, the set has 17 pieces and says its first is missing.
+        val joined = SplitPieces.join(window).filter { it.fileName.startsWith("Colony") }.single()
+        assertEquals(17, joined.pieces.size)
+        assertEquals(1, SplitPieces.report(joined)!!.firstMissing)
+        assertEquals(18, SplitPieces.report(joined)!!.total)
+    }
+
+    @Test
+    fun `a lone piece 2 of Colony finds all 18 pieces including the first over several pages`() = runBlocking {
+        val colony = colony()
+        val chat = avengers() + colony + (1..6).map { file("Holiday.$it.mp4") }
+        val found = SplitPieces.lookUp(colony[1], fetch = pagesOf(chat))!!
+        assertEquals(colony.map { it.id }, found.map { it.id })
+        assertTrue(SplitPieces.report(found).complete)
+        assertEquals(1, found.first().splitPiece!!.number)
+    }
+
+    @Test
+    fun `pieces handed over without the first are completed from the chat`() = runBlocking {
+        val colony = colony()
+        val chat = avengers() + colony
+        val found = SplitPieces.lookUp(colony[1], known = colony.drop(1), fetch = pagesOf(chat))!!
+        assertEquals(18, found.size)
+        assertNull(SplitPieces.report(found).firstMissing)
+    }
+
+    @Test
+    fun `a whole set is returned as handed over with no search`() = runBlocking {
+        val colony = colony()
+        var asked = 0
+        val found = SplitPieces.lookUp(colony[3], known = colony) { _, _ -> asked++; null }!!
+        assertEquals(18, found.size)
+        assertEquals(0, asked)
+    }
+
+    @Test
+    fun `the plain listing finds a first piece the title search does not match`() = runBlocking {
+        val colony = colony()
+        // Telegram's name search answers the pieces whose name it matched: here not the first.
+        val byName = pagesOf(colony.drop(1))
+        val listing = pagesOf(colony)
+        val fetch: suspend (String, MediaCursors) -> MediaPage? = { query, cursors -> if (query.isEmpty()) listing(query, cursors) else byName(query, cursors) }
+        val deep = SplitPieces.lookUp(colony[1], known = colony.drop(1), fetch = fetch)!!
+        assertEquals(18, deep.size)
+        // Home searches by the title only, and leaves the rest to the player.
+        val shallow = SplitPieces.lookUp(colony[1], known = colony.drop(1), deep = false, fetch = fetch)!!
+        assertEquals(17, shallow.size)
+        assertEquals(1, SplitPieces.report(shallow).firstMissing)
+    }
+
+    @Test
+    fun `a chat without the first piece still says it is missing`() = runBlocking {
+        val colony = colony(numbers = (2..18).toList())
+        val found = SplitPieces.lookUp(colony[0], fetch = pagesOf(colony))!!
+        assertEquals(17, found.size)
+        assertEquals(1, SplitPieces.report(found).firstMissing)
+    }
+
+    @Test
+    fun `missingFrom adds the pieces a window lacks and so the shelf folds each set into one video`() = runBlocking {
+        val colony = colony()
+        val avengers = avengers()
+        val window = (avengers + colony.drop(1)).sortedByDescending { it.messageId }
+        val extra = SplitPieces.missingFrom(window) { lead, known ->
+            SplitPieces.lookUp(lead, known = known, deep = false, fetch = pagesOf(avengers + colony))
+        }
+        assertEquals(listOf(colony[0].id), extra.map { it.id })
+        val entries = SeriesShelf.arrange(window + extra).filterIsInstance<ShelfEntry.File>().map { it.item }
+        // One entry for each video, each carrying all its pieces: what Play hands the player.
+        assertEquals(2, entries.size)
+        val colonyEntry = entries.single { it.fileName.startsWith("Colony") }
+        assertEquals(18, colonyEntry.pieces.size)
+        assertNull(SplitPieces.report(colonyEntry)!!.firstMissing)
+        assertEquals(3, entries.single { it.fileName.startsWith("Avengers") }.pieces.size)
+        assertTrue(SplitPieces.openSets(window + extra).isEmpty())
+    }
+
+    @Test
+    fun `missingFrom looks at the newest sets only and survives a failing search`() = runBlocking {
+        val sets = (1..5).map { n -> (2..4).map { file("Film.$n.2020.1080p.mkv.%03d".format(it), size = PIECE, date = 100 + n) } }
+        var looked = 0
+        val extra = SplitPieces.missingFrom(sets.flatten(), limit = 2) { _, _ -> looked++; error("offline") }
+        assertEquals(2, looked)
+        assertTrue(extra.isEmpty())
+    }
+
+    @Test
+    fun `best prefers the reading that plays furthest`() {
+        val colony = colony()
+        assertEquals(colony.map { it.id }, SplitPieces.best(colony.drop(1), colony, null).map { it.id })
+        assertEquals(colony.drop(1).map { it.id }, SplitPieces.best(colony.drop(1), listOf(colony[5])).map { it.id })
+        assertTrue(SplitPieces.best(null, emptyList()).isEmpty())
+    }
+
+    @Test
+    fun `lookUp takes whatever a garbage page holds`() = runBlocking {
+        val colony = colony()
+        val junk = listOf(file(""), file("."), file("zip.001"), file("x.zip.99999999999999999999"))
+        val found = SplitPieces.lookUp(colony[1]) { _, cursors -> MediaPage(junk, cursors.copy(documentDone = true, videoDone = true, animationDone = true), endReached = true) }!!
+        assertEquals(1, found.size)
+    }
+
     @Test
     fun `a position in the joined stream maps to its piece`() {
         val map = PieceMap(listOf(100, 100, 40))
@@ -271,9 +470,110 @@ class SplitPiecesTest {
         assertEquals(PieceMap.Spot(2, 0), PieceMap(listOf(10, 0, 5)).locate(10))
     }
 
+    // TMP-5XBU: one 4K MKV cut by 7-Zip into four raw pieces, forwarded as an album of documents
+    // named "..._HEVC.001" to ".004" (no ".mkv" in the name, only in the caption) and typed
+    // application/zip by the sender's client.
+
+    private fun endgame(numbers: List<Int> = (1..4).toList()) = numbers.map { n ->
+        file("$ENDGAME.%03d".format(n), size = if (n == 4) 3_464_435_788 else 4_194_304_000, mime = "application/zip", date = 1_797_008_655)
+    }
+
+    @Test
+    fun `the Endgame pieces are pieces of one video that could be ordinary files`() {
+        val piece = SplitPieces.pieceOf("$ENDGAME.004")!!
+        assertEquals(ENDGAME, piece.base)
+        assertEquals(4, piece.number)
+        assertFalse(piece.certain)
+        assertTrue(MediaText.looksLikeVideo("$ENDGAME.001", "application/zip"))
+    }
+
+    @Test
+    fun `the Endgame pieces join into one video of all four`() {
+        val joined = SplitPieces.join(endgame().reversed()).single()
+        assertEquals(4, joined.pieces.size)
+        assertEquals(1, joined.splitPiece!!.number)
+        assertEquals(3 * 4_194_304_000 + 3_464_435_788, joined.sizeBytes)
+    }
+
+    @Test
+    fun `a player opened on one Endgame piece with no set in hand looks for the rest`() {
+        assertTrue(SplitPieces.worthLookingUp("$ENDGAME.001"))
+        assertTrue(SplitPieces.worthLookingUp("$ENDGAME.004"))
+        assertTrue(SplitPieces.worthLookingUp("$SPIDER.part001"))
+        // A name with a video extension may be a whole video: it plays as one unless its set is handed over.
+        assertFalse(SplitPieces.worthLookingUp("Night.Train.part001.mkv"))
+        assertFalse(SplitPieces.worthLookingUp("Night.Train.2019.1080p.mkv"))
+    }
+
+    @Test
+    fun `a Continue watching record of the joined Endgame finds all four pieces and plays them joined`() = runBlocking {
+        val pieces = endgame()
+        // The record carries the first piece's message with the joined video's size.
+        val record = pieces[0].copy(sizeBytes = 3 * 4_194_304_000 + 3_464_435_788, mimeType = "", pieces = emptyList())
+        val found = SplitPieces.lookUp(record, fetch = pagesOf(pieces + (1..3).map { file("Holiday.$it.mp4") }))!!
+        assertEquals(pieces.map { it.id }, found.map { it.id })
+        assertEquals(pieces.map { it.id }, SplitPieces.forPlayer(found).map { it.id })
+        // The record's lead keeps what it was handed with, and takes the chat's size for its piece.
+        assertEquals("", found.first().mimeType)
+        assertEquals(4_194_304_000, found.first().sizeBytes)
+    }
+
+    @Test
+    fun `an unsure set handed over short of pieces is completed from the chat`() = runBlocking {
+        val pieces = endgame()
+        val handed = pieces.drop(1)
+        // The phone's player and the desktop's both ask this before they search.
+        assertTrue(SplitPieces.worthLookingUp("$ENDGAME.002", handed = handed))
+        assertTrue(SplitPieces.worthLookingUp("Night.Train.part002.mkv", handed = listOf(file("Night.Train.part002.mkv"))))
+        val found = SplitPieces.lookUp(pieces[1], known = handed, fetch = pagesOf(pieces))!!
+        assertEquals(pieces.map { it.id }, SplitPieces.forPlayer(SplitPieces.best(handed, found)).map { it.id })
+    }
+
+    @Test
+    fun `a set mixing a certain name and an unsure one is judged as unsure`() {
+        val alike = listOf(file("Holiday.2019.mkv.001", size = 50 * MB), file("Holiday.2019.002", size = 40 * MB))
+        assertEquals(alike, SplitPieces.forPlayer(alike))
+        val unlike = listOf(file("Holiday.2019.mkv.001", size = 50 * MB), file("Holiday.2019.002", size = 80 * MB))
+        assertTrue(SplitPieces.forPlayer(unlike).isEmpty())
+    }
+
+    @Test
+    fun `an unsure set with a size unknown or garbage never plays joined`() {
+        listOf(0L, -1L, Long.MIN_VALUE).forEach { bad ->
+            val set = listOf(file("Night.Train.2019.001", size = bad), file("Night.Train.2019.002", size = bad))
+            assertTrue("size $bad", SplitPieces.forPlayer(set).isEmpty())
+            val one = listOf(file("Night.Train.2019.001", size = 700 * MB), file("Night.Train.2019.002", size = bad))
+            assertTrue("size $bad", SplitPieces.forPlayer(one).isEmpty())
+        }
+    }
+
+    @Test
+    fun `a copy picked as the fourth Endgame piece plays the whole video from the first`() = runBlocking {
+        val pieces = endgame()
+        val found = SplitPieces.lookUp(pieces[3], fetch = pagesOf(pieces))!!
+        val played = SplitPieces.forPlayer(found)
+        assertEquals(pieces.map { it.id }, played.map { it.id })
+        assertTrue(SplitPieces.report(played).complete)
+    }
+
+    @Test
+    fun `a name like a piece with no fellow cut alike plays as the file it is`() {
+        val lone = endgame(listOf(1))
+        assertTrue(SplitPieces.forPlayer(lone).isEmpty())
+        val unlike = listOf(file("Night.Train.2019.001", size = 700 * MB), file("Night.Train.2019.002", size = 900 * MB))
+        assertTrue(SplitPieces.forPlayer(unlike).isEmpty())
+        // A splitter's name beyond doubt plays joined even alone, as before.
+        val certain = spiderPieces(listOf(1))
+        assertEquals(certain, SplitPieces.forPlayer(certain))
+        assertTrue(SplitPieces.forPlayer(emptyList()).isEmpty())
+    }
+
     private companion object {
         const val MB = 1024L * 1024
         const val PIECE = 3_900 * MB
+        const val COLONY = "Colony (2026) UHD 2160p BluRay SDR HEVC [(Hindi + Tamil "
+        const val AVENGERS = "Avengers.Endgame.Encore.2026.IMAX.1080p.DSNP.WEB-DL."
+        const val ENDGAME = "Avengers_Endgame_2019_2160p_4K_UHD_HDR10_BluRay_x265_10bit_HEVC"
         const val SPIDER =
             "Spider Man Brand New Day 2026 TRUE WEB-DL - 4K HDR - 2160p HQ - HEVC - TAM + TEL + HIN + MAL + KAN + ENG ATMOS"
     }

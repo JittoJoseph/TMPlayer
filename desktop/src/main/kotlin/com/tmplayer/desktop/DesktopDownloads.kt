@@ -1,6 +1,11 @@
 package com.tmplayer.desktop
 
+import com.tmplayer.data.AccountOwner
+import com.tmplayer.data.AccountStamp
+import com.tmplayer.data.Accounts
 import com.tmplayer.data.CacheShelf
+import com.tmplayer.data.DownloadStamps
+import com.tmplayer.data.OwnedSessions
 import com.tmplayer.data.ChatGate
 import com.tmplayer.data.DownloadResults
 import com.tmplayer.data.Notice
@@ -11,6 +16,7 @@ import com.tmplayer.data.DiskInfo
 import com.tmplayer.data.DownloadFiles
 import com.tmplayer.data.DownloadRequest
 import com.tmplayer.data.DownloadRunner
+import com.tmplayer.data.DownloadYieldController
 import com.tmplayer.data.Failures
 import com.tmplayer.data.LocalFileAvailability
 import com.tmplayer.data.OfflineDownloads
@@ -34,11 +40,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -58,13 +64,14 @@ import java.io.IOException
  * rather than in its one slot, because it may have to wait for a player to let the file go, and a
  * film being watched is no reason for the next download to sit idle.
  *
- * @param downloadsDir where finished files go, asked each time, since a storage move changes it.
+ * @param downloadsDir where finished files go for the profile on a folder name (null: the adopted
+ *   one), asked each time, since a storage move changes it (HX88: the owner's own folder).
  * @param isOpen whether a player has the file open, and the move must wait.
  * @param disk free space where TDLib writes, and in the Downloads folder.
  */
 class DesktopDownloadRunner(
     private val settings: SettingsStore,
-    private val downloadsDir: () -> File = { DesktopPaths.downloadsDir },
+    private val downloadsDir: (String?) -> File = { DesktopPaths.downloadsDirFor(it) },
     private val isOpen: (Int) -> Boolean = ActiveStreams::isOpen,
     private val cacheDisk: () -> DiskInfo = { DesktopPaths.disk() },
     private val downloadsDisk: (File) -> DiskInfo = { DiskInfo.of(it) },
@@ -99,8 +106,57 @@ class DesktopDownloadRunner(
     /** Every download as it lands in the Downloads folder. */
     val finished: SharedFlow<Finished> = _finished.asSharedFlow()
 
+    private val _pausedAtLaunch = kotlinx.coroutines.flow.MutableStateFlow(0)
+
+    /**
+     * How many downloads a restore brought back paused and nobody has been told about yet (WP-46):
+     * the window says "3 downloads were paused" with a Resume, then calls [noticeShown].
+     */
+    val pausedAtLaunch: kotlinx.coroutines.flow.StateFlow<Int> = _pausedAtLaunch
+
+    fun noticeShown() {
+        _pausedAtLaunch.value = 0
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + com.tmplayer.platform.JobFailures.handler("DesktopDownloads"))
     private val lock = Any()
+
+    /**
+     * The profile each request was asked under and the rows it was queued in (HX88, review LOW 2),
+     * taken when it is queued: a request asked before a switch never starts in the next profile,
+     * whose database knows nothing of its file id. Guarded by [lock].
+     */
+    private val stamps = DownloadStamps()
+
+    /** What a job of [id] runs as: its profile, and the set of rows it was queued in. Call under [lock]. */
+    private fun ownerOf(id: Int) = AccountOwner(stamps.of(id)) + OfflineDownloads.Rows(stamps.rowsOf(id))
+
+    /** A row update of a job: dropped once the rows it was queued in are gone (a switch, a sign out, an ended session). */
+    private suspend inline fun ownRows(crossinline update: () -> Unit) {
+        val rows = kotlinx.coroutines.currentCoroutineContext()[OfflineDownloads.Rows]?.generation
+        OfflineDownloads.ifRows(rows) { update() }
+    }
+
+    /**
+     * A call to the notifier as the work of the running job's profile (HX88, review P5): a transfer
+     * begun, or a result never begun, belongs to it, not to the profile open by then.
+     */
+    private suspend inline fun asOwner(crossinline call: () -> Unit) {
+        val owner = kotlinx.coroutines.currentCoroutineContext()[AccountOwner]?.stamp
+        notifyAs(owner) { call() }
+    }
+
+    /**
+     * Runs a call to [notifier] as the work of a profile; the desktop sets it to
+     * `ProfileOutside.asOwner` with its notifier (this file is compiled for iOS too, which has no
+     * such notifier, so it is not named here).
+     */
+    @Volatile
+    var notifyAs: (AccountStamp?, () -> Unit) -> Unit = { _, call -> call() }
+
+    /** The profile the running job works for; the open one for work with no owner. */
+    private suspend fun ownerNow(): AccountStamp = kotlinx.coroutines.currentCoroutineContext()[AccountOwner]?.stamp ?: Accounts.stamp
+
     private val requests = mutableMapOf<Int, DownloadRequest>()
     private val waiting = ArrayDeque<Int>()
     private val running = mutableMapOf<Int, Job>()
@@ -111,9 +167,22 @@ class DesktopDownloadRunner(
     /** File ids already asked about again. See [resourceAndRequeue]. */
     private val resourced = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     private var arrivals = 0L
-    private val persistLock = Mutex()
+
+    /**
+     * Steps downloads aside for a video playing from the network ([DownloadYield]). Held rows are
+     * in memory only, so a crash restores them paused like every other, never waiting for a
+     * player that is gone.
+     */
+    private val yielding = DownloadYieldController(
+        scope = scope,
+        enabled = settings.pauseDownloadsWhilePlaying,
+        hold = ::holdForPlayback,
+        release = ::releaseFromPlayback,
+    )
 
     init {
+        yielding.start()
+        followProfiles()
         // A download that stopped because the network did waits rather than failing, and goes
         // back on the queue by itself when the network returns: nobody asked for it to stop.
         connectivity?.let { net ->
@@ -127,14 +196,50 @@ class DesktopDownloadRunner(
         }
     }
 
+    /**
+     * A switch (HX88): the jobs of the profile left stop where they are (their queue is written for
+     * the profile that asked) and what is in memory belongs to a database that is closed now.
+     * Nothing of it is started, finished or written in the next one. A new database of the same
+     * profile (a sign out, an ended session) does the same.
+     */
+    private fun followProfiles() {
+        scope.launch { Accounts.activeFolder.drop(1).collect { stopForSwitch() } }
+        scope.launch { OfflineDownloads.databaseChanges.collect { stopForSwitch() } }
+    }
+
+    private fun stopForSwitch() {
+        val (jobs, ids) = synchronized(lock) {
+            val all = running.values.toList() + moves.values.toList()
+            val ids = (running.keys + moves.keys + waiting).toSet()
+            running.clear()
+            moves.clear()
+            waiting.clear()
+            requests.clear()
+            stamps.clear()
+            all to ids
+        }
+        // The ids asked about again were the last database's: the next one may need its own asked.
+        resourced.clear()
+        jobs.forEach { it.cancel() }
+        ids.forEach {
+            notifier.cancel(it.toLong())
+            notifier.cancel(moveId(it))
+        }
+        if (jobs.isNotEmpty()) Logger.i(TAG, "A profile switch: ${jobs.size} download(s) of the last profile stopped")
+    }
+
     override fun download(request: DownloadRequest) {
         val known = OfflineDownloads.active.value[request.fileId]
         // Already coming down or already waiting: pressing download twice is not two downloads.
         if (known != null && known.busy) return
+        // Started again by hand: the viewer's decision, which carries on beside a playing video.
+        if (known != null) yielding.exempt(request.fileId)
         val position = synchronized(lock) {
             adoptExistingQueue()
             if (running.containsKey(request.fileId) || waiting.contains(request.fileId)) return
             requests[request.fileId] = request
+            // The profile and the rows it is asked in, now, not when the queue reaches it.
+            stamps.queued(request.fileId)
             waiting.addLast(request.fileId)
             known?.order ?: arrivals++
         }
@@ -149,6 +254,42 @@ class DesktopDownloadRunner(
         )
         persist()
         pump()
+    }
+
+    /** Stops the named downloads where they are, keeping the bytes, and says why on their rows. */
+    private fun holdForPlayback(ids: List<Int>) {
+        val jobs = ArrayList<Job>()
+        val held = ArrayList<Int>()
+        synchronized(lock) {
+            for (id in ids) {
+                val stage = OfflineDownloads.active.value[id]?.stage
+                if (stage != OfflineDownloads.Stage.Running && stage != OfflineDownloads.Stage.Queued) continue
+                waiting.remove(id)
+                running.remove(id)?.let { jobs.add(it) }
+                held.add(id)
+            }
+        }
+        if (held.isEmpty()) return
+        // The rows first, so a fetch that notices it was cancelled finds a row that is not its to
+        // write over.
+        held.forEach { OfflineDownloads.stage(it, OfflineDownloads.Stage.Yielding) }
+        jobs.forEach { it.cancel() }
+        held.forEach {
+            Td.cancelDownloadInBackground(it)
+            notifier.cancel(it.toLong())
+        }
+        pump()
+    }
+
+    /** The video is over, or paused for long: the held rows go back on the queue in their order. */
+    private fun releaseFromPlayback(ids: List<Int>) {
+        ids.mapNotNull { OfflineDownloads.active.value[it] }
+            .filter { it.stage == OfflineDownloads.Stage.Yielding }
+            .sortedBy { it.order }
+            .forEach { row ->
+                // Still no network: waiting for that instead, and the network's own watcher puts it back.
+                if (offline()) OfflineDownloads.stage(row.fileId, OfflineDownloads.Stage.Offline) else requeue(row.fileId)
+            }
     }
 
     override fun cancel(fileId: Int) {
@@ -200,12 +341,18 @@ class DesktopDownloadRunner(
      */
     suspend fun restore() {
         OfflineDownloads.restore(settings)
+        var moved = 0
+        val held = OfflineDownloads.ordered.count { !it.busy }
         for (row in OfflineDownloads.ordered) {
             if (row.busy) continue
             if (runCatching { Td.localFileAvailability(row.fileId) }.getOrNull() == LocalFileAvailability.Complete) {
                 OfflineDownloads.resume(this, row.fileId)
+                moved++
             }
         }
+        // What is left paused is what the viewer is told about, once, with a Resume in the notice
+        // (the finished ones above are carried on, not paused).
+        _pausedAtLaunch.value = (held - moved).coerceAtLeast(0)
     }
 
     private fun idsFor(fileId: Int): List<Int> =
@@ -214,7 +361,7 @@ class DesktopDownloadRunner(
     /** Takes on rows a restored queue left behind, so their order survives a resume. */
     private fun adoptExistingQueue() {
         for (progress in OfflineDownloads.ordered) {
-            requests.getOrPut(progress.fileId) { progress.request }
+            val _ = requests.getOrPut(progress.fileId) { progress.request }
             arrivals = maxOf(arrivals, progress.order + 1)
         }
     }
@@ -229,7 +376,15 @@ class DesktopDownloadRunner(
                     OfflineDownloads.forget(id)
                     return@synchronized null
                 }
-                val job = scope.launch { fetch(request) }
+                // Asked under another profile or database than the open one: its file id means
+                // nothing here, so it never starts. It is that profile's paused row again there.
+                if (!stamps.startable(id)) {
+                    requests.remove(id)
+                    stamps.forget(id)
+                    return@synchronized null
+                }
+                // As the work of the profile it was asked under (HX88): its writes never land in another.
+                val job = scope.launch(ownerOf(id)) { fetch(request) }
                 running[id] = job
                 job.invokeOnCompletion {
                     synchronized(lock) { running.remove(id) }
@@ -243,7 +398,7 @@ class DesktopDownloadRunner(
 
     private suspend fun fetch(request: DownloadRequest) = coroutineScope {
         if (Td.localFileAvailability(request.fileId) == LocalFileAvailability.Complete) {
-            withContext(NonCancellable) { startMove(request) }
+            withContext(NonCancellable) { startMove(request, kotlinx.coroutines.currentCoroutineContext()) }
             return@coroutineScope
         }
 
@@ -262,7 +417,8 @@ class DesktopDownloadRunner(
             return@coroutineScope
         }
 
-        val session = if (offline()) null else Td.awaitConnectedSessionOrNull(CONNECT_WAIT_MS)
+        // The client of the profile the download was queued under (HX88), never the next one's.
+        val session = if (offline()) null else Td.sessionFor(ownerNow(), CONNECT_WAIT_MS)
         if (session == null) {
             withContext(NonCancellable) {
                 if (offline()) {
@@ -280,12 +436,12 @@ class DesktopDownloadRunner(
         // current id. Once per id, so a video whose number keeps moving cannot become a loop.
         if (withContext(NonCancellable) { resourceAndRequeue(request) }) return@coroutineScope
 
-        notifier.begin(request.fileId.toLong(), TransferNotifier.Kind.Download, request.title)
+        asOwner { notifier.begin(request.fileId.toLong(), TransferNotifier.Kind.Download, request.title) }
         val ticker = launch {
             while (isActive) {
                 delay(PROGRESS_INTERVAL_MS)
                 val done = Td.localDownloadedBytes(request.fileId)
-                OfflineDownloads.sample(request.fileId, done)
+                ownRows { OfflineDownloads.sample(request.fileId, done) }
                 val rate = OfflineDownloads.active.value[request.fileId]?.bytesPerSecond?.takeIf { it > 0 }
                 notifier.progress(request.fileId.toLong(), done, request.sizeBytes.takeIf { it > 0 }, rate)
             }
@@ -326,7 +482,7 @@ class DesktopDownloadRunner(
             val complete = Td.localFileAvailability(request.fileId) == LocalFileAvailability.Complete
             if (error == null && complete) {
                 notifier.cancel(request.fileId.toLong())
-                startMove(request)
+                startMove(request, kotlinx.coroutines.currentCoroutineContext())
             } else if (offline()) {
                 hold(request)
             } else {
@@ -350,6 +506,7 @@ class DesktopDownloadRunner(
      */
     private suspend fun resourceAndRequeue(request: DownloadRequest): Boolean {
         if (request.chatId == 0L || request.messageId == 0L) return false
+        if (!OwnedSessions.mayAct(ownerNow())) return false
         if (!resourced.add(request.fileId)) return false
         val fresh = runCatching { Td.refreshMedia(request.chatId, request.messageId) }.getOrNull()
         val id = fresh?.fileId ?: return false
@@ -358,38 +515,50 @@ class DesktopDownloadRunner(
         val moved = request.copy(fileId = id, sizeBytes = fresh.sizeBytes.takeIf { it > 0 } ?: request.sizeBytes)
         resourced.add(id)
         val old = OfflineDownloads.active.value[request.fileId]
+        val rows = kotlinx.coroutines.currentCoroutineContext()[OfflineDownloads.Rows]?.generation
+        // Only into the rows it was queued in: after a switch or a sign out the id is another's.
+        if (OfflineDownloads.ifRows(rows) { Unit } == null) return true
         synchronized(lock) {
             requests.remove(request.fileId)
             requests[id] = moved
+            stamps.forget(request.fileId)
+            stamps.queued(id)
             waiting.remove(id)
             waiting.addFirst(id)
         }
-        OfflineDownloads.forget(request.fileId)
-        OfflineDownloads.note(
+        ownRows { OfflineDownloads.forget(request.fileId) }
+        val landed = Td.localDownloadedBytes(id)
+        ownRows { OfflineDownloads.note(
             OfflineDownloads.Progress(
                 request = moved,
-                downloadedBytes = Td.localDownloadedBytes(id),
+                downloadedBytes = landed,
                 totalBytes = moved.sizeBytes,
                 stage = OfflineDownloads.Stage.Queued,
                 order = old?.order ?: OfflineDownloads.nextOrder(),
             ),
-        )
+        ) }
         persistNow()
         return true
     }
 
     /**
      * Hands a complete file to its own coroutine for the move into Downloads, so the queue's slot
-     * is free for the next video while this one waits for a player or copies across drives.
+     * is free for the next video while this one waits for a player or copies across drives. It
+     * runs as the profile and rows of the fetch that called it ([fetchJob]), taken from that job,
+     * never looked up again: a switch has cleared the stamps by then (HX88, review D1).
      */
-    private fun startMove(request: DownloadRequest) {
+    private fun startMove(request: DownloadRequest, fetchJob: kotlin.coroutines.CoroutineContext) {
+        val context = moveContextOf(fetchJob) ?: run {
+            Logger.i(TAG, "Not moving ${request.title}: its profile or its rows are no longer the open ones")
+            return
+        }
         synchronized(lock) {
             if (moves.containsKey(request.fileId)) return
-            val job = scope.launch { finished(request) }
+            val job = scope.launch(context) { finished(request) }
             moves[request.fileId] = job
             job.invokeOnCompletion { synchronized(lock) { if (moves[request.fileId] === job) moves.remove(request.fileId) } }
         }
-        OfflineDownloads.moving(request.fileId)
+        OfflineDownloads.ifRows(context[OfflineDownloads.Rows]?.generation) { OfflineDownloads.moving(request.fileId) }
     }
 
     /** Waits for every move into Downloads now in flight; a storage move must not start under one. */
@@ -407,6 +576,10 @@ class DesktopDownloadRunner(
      */
     private suspend fun finished(request: DownloadRequest) {
         val fileId = request.fileId
+        // Its profile is no longer open (a switch since it was handed over): nothing is read from
+        // the next profile's client, moved or written.
+        val owner = ownerNow()
+        if (!OwnedSessions.mayAct(owner)) return
         val path = Td.localFilePath(fileId)
         if (path == null) {
             fail(request, Td.localDownloadedBytes(fileId), FAILED_TEXT)
@@ -414,29 +587,32 @@ class DesktopDownloadRunner(
         }
         // Moving a file a player is reading loses the picture, and on Windows is refused outright.
         if (isOpen(fileId)) {
-            OfflineDownloads.moving(fileId, heldByPlayer = true)
+            ownRows { OfflineDownloads.moving(fileId, heldByPlayer = true) }
             while (isOpen(fileId)) delay(HOLD_POLL_MS)
         }
-        OfflineDownloads.moving(fileId)
+        ownRows { OfflineDownloads.moving(fileId) }
+        // Its profile is no longer open (a switch while it waited): nothing is moved or written.
+        if (!OwnedSessions.mayAct(owner)) return
 
         // Asked again at the last moment: the chat may have turned on "restrict saving content"
         // since the download was queued. The file stays in TDLib's cache, counted there like any
         // played video so the cache rules evict it in their turn, and the row goes, since trying
         // again would only meet the same answer.
-        if (!Td.maySave(request.chatId, request.messageId)) {
+        if (!Td.mayKeepDownload(request.chatId, request.messageId)) {
             Logger.i(TAG, "Not moving ${request.title} into Downloads: its chat does not allow saving")
             withContext(NonCancellable) {
-                runCatching { settings.rememberCachedVideo(request.item(), request.chatTitle) }
+                val _ = runCatching { settings.rememberCachedVideo(request.item(), request.chatTitle) }
                 synchronized(lock) { requests.remove(fileId) }
-                OfflineDownloads.forget(fileId)
+                ownRows { OfflineDownloads.forget(fileId) }
                 persistNow()
-                notifier.fail(fileId.toLong(), request.title, ContentProtection.NOT_SAVABLE, retryable = false)
+                asOwner { notifier.fail(fileId.toLong(), request.title, ContentProtection.NOT_SAVABLE, retryable = false) }
             }
             return
         }
 
         val src = File(path)
-        val dir = downloadsDir()
+        // The owner's own downloads folder, from its folder name (invariant 4), never the open one's.
+        val dir = downloadsDir(owner.folder)
         if (!DownloadFiles.sameStore(src, dir)) {
             val room = downloadsDisk(dir)
             val needed = src.length() + CacheShelf.HEADROOM_BYTES
@@ -451,10 +627,11 @@ class DesktopDownloadRunner(
         }
 
         val moveId = moveId(fileId)
-        notifier.begin(moveId, TransferNotifier.Kind.MoveToDownloads, request.title)
+        val rowsOfJob = kotlinx.coroutines.currentCoroutineContext()[OfflineDownloads.Rows]?.generation
+        asOwner { notifier.begin(moveId, TransferNotifier.Kind.MoveToDownloads, request.title) }
         val target = try {
             DownloadFiles.moveIntoDownloads(src, dir, DownloadFiles.safeName(request.title, request.fileName)) { done, total ->
-                OfflineDownloads.moving(fileId, movedBytes = done)
+                OfflineDownloads.ifRows(rowsOfJob) { OfflineDownloads.moving(fileId, movedBytes = done) }
                 notifier.progress(moveId, done, total, null)
             }
         } catch (e: CancellationException) {
@@ -467,15 +644,24 @@ class DesktopDownloadRunner(
             return
         }
 
-        withContext(NonCancellable) {
+        // The file is in the owner's folder now: its record is written for the owner even after a
+        // switch ([com.tmplayer.data.AccountAddress]), so it never points at a copy that is gone.
+        withContext(NonCancellable + com.tmplayer.data.AccountAddress(owner.folder)) {
             settings.noteDownload(request.item(), request.chatTitle, target.absolutePath)
+        }
+        withContext(NonCancellable) {
             com.tmplayer.data.SupportReminder.downloadFinished()
+            com.tmplayer.data.DownloadsLanded.note()
             // It belongs to the viewer now: no cache rule may count it, and TDLib, whose copy has
-            // just left its directory, is told so instead of finding out on the next stream.
-            runCatching { settings.forgetCachedVideo(request.chatId, request.messageId) }
-            runCatching { Td.deleteFile(fileId) }
-            synchronized(lock) { requests.remove(fileId) }
-            OfflineDownloads.forget(fileId)
+            // just left its directory, is told so instead of finding out on the next stream. Only
+            // while its profile's client is the live one (invariant 3).
+            val _ = runCatching { settings.forgetCachedVideo(request.chatId, request.messageId) }
+            if (OwnedSessions.mayAct(owner)) { val _ = runCatching { Td.deleteFile(fileId) } }
+            synchronized(lock) {
+                requests.remove(fileId)
+                stamps.forget(fileId)
+            }
+            ownRows { OfflineDownloads.forget(fileId) }
             persistNow()
             settled(request, ok = true, notifierId = moveId, reason = null, target = target)
             _finished.tryEmit(Finished(request.title, target))
@@ -486,9 +672,10 @@ class DesktopDownloadRunner(
     private suspend fun hold(request: DownloadRequest) {
         val row = OfflineDownloads.active.value[request.fileId] ?: return
         if (row.stage != OfflineDownloads.Stage.Running) return
-        OfflineDownloads.note(
-            row.copy(downloadedBytes = Td.localDownloadedBytes(request.fileId), stage = OfflineDownloads.Stage.Offline, bytesPerSecond = 0),
-        )
+        val landed = Td.localDownloadedBytes(request.fileId)
+        ownRows {
+            OfflineDownloads.note(row.copy(downloadedBytes = landed, stage = OfflineDownloads.Stage.Offline, bytesPerSecond = 0))
+        }
         notifier.cancel(request.fileId.toLong())
         persistNow()
     }
@@ -497,15 +684,19 @@ class DesktopDownloadRunner(
     private suspend fun fail(request: DownloadRequest, landed: Long, text: String) {
         val row = OfflineDownloads.active.value[request.fileId]
         if (row != null && (row.stage == OfflineDownloads.Stage.Running || row.stage == OfflineDownloads.Stage.Moving)) {
-            OfflineDownloads.note(
-                row.copy(
-                    downloadedBytes = landed,
-                    stage = OfflineDownloads.Stage.Failed,
-                    failure = text,
-                    bytesPerSecond = 0,
-                    heldByPlayer = false,
-                ),
-            )
+            val rows = kotlinx.coroutines.currentCoroutineContext()[OfflineDownloads.Rows]?.generation
+            // A late failure of a job whose rows are gone (a switch, a sign out) is no one's to show.
+            OfflineDownloads.ifRows(rows) {
+                OfflineDownloads.note(
+                    row.copy(
+                        downloadedBytes = landed,
+                        stage = OfflineDownloads.Stage.Failed,
+                        failure = text,
+                        bytesPerSecond = 0,
+                        heldByPlayer = false,
+                    ),
+                )
+            } ?: return
             settled(request, ok = false, notifierId = request.fileId.toLong(), reason = text, target = null)
         }
         persistNow()
@@ -531,7 +722,7 @@ class DesktopDownloadRunner(
             DownloadResults.isPrivate(request.chatId, ChatGate.awaitReady(), settings.appLock.first())
         }.getOrDefault(false)
         val words = DownloadResults.words(result, private, reason.takeIf { result.total == 1 })
-        when {
+        asOwner { when {
             result.failed.isNotEmpty() -> notifier.fail(notifierId, words.title, words.body.orEmpty(), retryable = true)
             result.total == 1 && target != null && !private -> notifier.complete(
                 notifierId,
@@ -540,17 +731,20 @@ class DesktopDownloadRunner(
                 TransferNotifier.OpenTarget.File(target.absolutePath),
             )
             else -> notifier.complete(notifierId, words.title, words.body.orEmpty(), TransferNotifier.OpenTarget.DownloadsScreen)
-        }
+        } }
     }
 
     private fun persist() {
         scope.launch { persistNow() }
     }
 
-    private suspend fun persistNow() = persistLock.withLock {
-        runCatching { settings.saveDownloadQueue(OfflineDownloads.ordered.map { it.request }) }
-        Unit
-    }
+    /**
+     * The one write path of the queue (HX88): [OfflineDownloads.persistQueue] reads the rows and
+     * the profile they belong to together, writes for that owner only, and re-checks the rows
+     * generation inside the edit, so a persist that straddles a switch or a session end can never
+     * tag one database's rows with another's marker or write into the next profile's queue.
+     */
+    private suspend fun persistNow() = OfflineDownloads.persistQueue(settings)
 
     private companion object {
         const val TAG = "DesktopDownloads"
@@ -568,4 +762,21 @@ class DesktopDownloadRunner(
         /** The notifier id of a move, apart from the download's own so the two never collide. */
         fun moveId(fileId: Int): Long = (1L shl 33) + fileId
     }
+}
+
+/**
+ * What the move of a finished download runs as (HX88, review D1): the owner and the rows of the
+ * fetch job that finished it ([fetchJob]), never looked up again by its file id, since a switch
+ * clears the runner's stamps and a lookup would record the profile open at that moment. Null when
+ * the job carries no owner or its rows are no longer the open ones ([rowsNow]: a switch, a sign
+ * out, an ended session): the move does not start and the file stays where its profile fetched it.
+ */
+internal fun moveContextOf(
+    fetchJob: kotlin.coroutines.CoroutineContext,
+    rowsNow: () -> Long = { OfflineDownloads.rowsGeneration },
+): kotlin.coroutines.CoroutineContext? {
+    val owner = fetchJob[AccountOwner] ?: return null
+    val rows = fetchJob[OfflineDownloads.Rows] ?: return null
+    if (rows.generation != rowsNow()) return null
+    return AccountOwner(owner.stamp) + OfflineDownloads.Rows(rows.generation)
 }

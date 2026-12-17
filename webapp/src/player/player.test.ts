@@ -4,8 +4,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { chapterAt, chapterMarks, chapterNext, chapterPrevious, readChapters, skipSegments } from './chapters.ts'
-import { fineRate, pressLoop, SeekUndo, wrapLoop } from './extras.ts'
-import { cardLeft, cardSize, frameSlot, parseStoryboardMap } from './seekpreview.ts'
+import { fineRate, pressLoop, repeats, repeatState, SeekUndo, wrapLoop } from './extras.ts'
+import { cardLeft, cardSize, parseStoryboardMap } from './seekpreview.ts'
 import type { TgFile } from '../stream/reader'
 
 const media = (name: string) => new Uint8Array(readFileSync(new URL(`../../e2e/media/${name}`, import.meta.url)))
@@ -103,16 +103,6 @@ test('the seek card is 16:9 at its standard size and stays inside the bar', () =
     assert.equal(cardLeft(50, 240, 100), -70)
 })
 
-test('frames are grabbed at the middle of a slot, a second apart on a short video', () => {
-    assert.equal(frameSlot(3600, 0), 5)
-    assert.equal(frameSlot(3600, 1234), 1235)
-    assert.equal(frameSlot(30, 7.4), 7.5)
-    // Unknown or zero length: ten second slots; never past the end.
-    assert.equal(frameSlot(0, 12), 15)
-    assert.equal(frameSlot(NaN, -4), 5)
-    assert.ok(frameSlot(2, 1.9) <= 2)
-})
-
 test('a storyboard map is read in either shape, garbage skipped', () => {
     const plain = parseStoryboardMap('file=sb.jpg\nframe_width=160\nframe_height=90\n10,160,0\n0,0,0\nnot,a,line\n')
     assert.deepEqual(plain, { width: 160, height: 90, frames: [{ t: 0, x: 0, y: 0 }, { t: 10, x: 160, y: 0 }] })
@@ -122,4 +112,16 @@ test('a storyboard map is read in either shape, garbage skipped', () => {
     assert.equal(parseStoryboardMap('frame_width=160\nframe_height=90\n'), null)
     assert.equal(parseStoryboardMap('\u0000￿ garbage'.repeat(1000)), null)
     assert.equal(parseStoryboardMap('frame_width=99999\nframe_height=90\n0,0,0'), null)
+})
+
+test('Repeat this video lasts for the video it was set on, unless Keep repeat on carries it', () => {
+    repeatState.of = null
+    assert.equal(repeats('7:10', false), false)
+    repeatState.of = '7:10'
+    assert.equal(repeats('7:10', false), true)
+    // Another video starts: the repeat has lapsed, with nothing to switch off.
+    assert.equal(repeats('7:20', false), false)
+    assert.equal(repeats('7:20', true), true)
+    repeatState.of = null
+    assert.equal(repeats('7:20', true), false)
 })

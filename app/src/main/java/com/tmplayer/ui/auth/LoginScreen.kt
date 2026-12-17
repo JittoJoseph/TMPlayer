@@ -3,7 +3,6 @@ package com.tmplayer.ui.auth
 import com.tmplayer.i18n.L
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.nav.BackHandler
-import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.aspectRatio
@@ -15,13 +14,22 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.border
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -36,6 +44,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,10 +59,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.onFillData
 import androidx.compose.ui.semantics.semantics
@@ -63,6 +77,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.MaterialTheme as M3
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
@@ -83,11 +98,17 @@ import com.tmplayer.ui.components.BrandLoader
 import com.tmplayer.ui.components.Pane
 import com.tmplayer.ui.components.TmButton
 import com.tmplayer.ui.components.TmSecondaryButton
+import com.tmplayer.ui.components.dpadLeavesField
 import com.tmplayer.ui.components.isTouch
 import com.tmplayer.ui.components.paneAction
-import com.tmplayer.ui.components.rememberToast
+import com.tmplayer.ui.components.GroupPlace
+import com.tmplayer.ui.components.PhonePad
+import com.tmplayer.ui.components.PressIconButton
+import com.tmplayer.ui.components.groupedCard
+import com.tmplayer.ui.components.pressScale
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
+import com.tmplayer.ui.theme.LocalDarkTheme
 import com.tmplayer.ui.theme.Tone
 import com.tmplayer.ui.theme.Tv
 import kotlinx.coroutines.Dispatchers
@@ -189,6 +210,7 @@ fun LoginScreen(
                     onResend = onResendCode,
                     onChangeNumber = { changingNumber = true },
                     onStartOver = onStartOver,
+                    onUseQr = onRefreshQr,
                 )
             }
         is AuthState.Password ->
@@ -213,6 +235,17 @@ fun LoginScreen(
 @Composable
 private fun FailedPane(state: AuthState.Failed, onStartOver: () -> Unit) {
     val s = LocalStrings.current
+    // The own API pair's file could not be read (HX112): Try again would fail the same way, so the
+    // ways out are to enter the pair again or to start over on this device.
+    if (state.apiPair == com.tmplayer.data.ApiPairTrouble.Damaged) {
+        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+            com.tmplayer.ui.connect.ApiPairDamagedPane(
+                onEnterAgain = { com.tmplayer.ui.connect.ApiIdScreenState.open = true },
+                onStartOver = { Td.startOverApiPair() },
+            )
+        }
+        return
+    }
     val left = rememberCountdown(state.waitSeconds, state)
     if (left > 0) {
         BigError("${state.message}\n${s.loginTryAgainIn(SignInWords.clock(left))}", onRetry = null)
@@ -232,17 +265,32 @@ private fun FailedPane(state: AuthState.Failed, onStartOver: () -> Unit) {
  * is a second code sent to the user.
  */
 @Stable
-private class Submission {
+internal class Submission {
     var busy by mutableStateOf(false)
+        private set
+
+    /**
+     * The answer has not come within the ceiling ([PENDING_CEILING_MS]): on a network that blocks
+     * Telegram the code never arrives, and the proxy settings (hidden under the keyboard in the
+     * footer) are offered in the pane itself (ON-17). Cleared by the next press.
+     */
+    var slow by mutableStateOf(false)
         private set
 
     fun start(send: () -> Unit) {
         if (busy) return
         busy = true
+        slow = false
         send()
     }
 
     fun finish() {
+        busy = false
+    }
+
+    /** The ceiling passed with the answer still out. */
+    fun giveUp() {
+        if (busy) slow = true
         busy = false
     }
 }
@@ -264,39 +312,16 @@ private fun rememberSubmission(state: AuthState, error: String?): Submission {
     LaunchedEffect(submission.busy) {
         if (!submission.busy) return@LaunchedEffect
         delay(PENDING_CEILING_MS)
-        submission.finish()
+        submission.giveUp()
     }
     return submission
-}
-
-/**
- * Back on the first screen of the sign-in, which means leaving the app.
- *
- * Two presses, the same guard the chat list uses: on a remote Back sits right beside the D-pad, so
- * a stray press must not drop the viewer out of the app in the middle of scanning a code.
- */
-@Composable
-private fun ExitOnBack() {
-    val s = LocalStrings.current
-    val activity = LocalActivity.current
-    val toast = rememberToast()
-    var armed by remember { mutableStateOf(false) }
-    BackHandler {
-        if (armed) activity?.finish() else { armed = true; toast(s.loginPressBackAgain) }
-    }
-    LaunchedEffect(armed) {
-        if (armed) {
-            delay(EXIT_WINDOW_MS)
-            armed = false
-        }
-    }
 }
 
 /**
  * The number pane, which is where a phone's sign-in begins.
  *
  * Back means two different things on the two devices, and both are what the viewer expects. On a
- * phone this is the first screen, so Back leaves the app, guarded the way the chat list guards it.
+ * phone this is the first screen, so Back leaves the app.
  * On a television it was reached from the QR pane, so Back goes there. The one exception is a
  * number being changed part way through a sign-in, where Back belongs to the code pane that sent
  * the viewer here, and that is what [onBack] carries. [initial] is the number being changed.
@@ -312,7 +337,8 @@ private fun PhonePane(
 ) {
     val s = LocalStrings.current
     // Nothing has been sent yet, so leaving costs nothing either way.
-    if (onBack == null) ExitOnBack() else BackHandler(onBack = onBack)
+    // On the first screen there is no handler: Back leaves the app at once (no exit confirmation).
+    if (onBack != null) BackHandler(onBack = onBack)
 
     if (isTouch()) {
         TouchPhonePane(state, error, onSubmit, onBack, onUseQr, initial)
@@ -380,9 +406,11 @@ private fun PhonePane(
         onBack = onBack ?: onUseQr,
         extras = {
             TmSecondaryButton(onClick = { picking = true }, enabled = !detecting) { Text(s.loginChooseCountry) }
-            // Reached from the QR pane, Back already returns there; from the code pane it does
-            // not, so the other way in gets its own button.
-            if (onBack != null) TmSecondaryButton(onClick = onUseQr) { Text(s.loginUseQr) }
+            if (submission.slow) ProxyLink()
+            // Reached from the QR pane, Back already returns there, so a second button to the same
+            // place is one button too many (owner, 2026-12-08). From the code pane (a number being
+            // changed, [initial] set) Back returns to the code, so the other way in gets its own.
+            if (initial != null) TmSecondaryButton(onClick = onUseQr) { Text(s.loginUseQr) }
         },
     )
 }
@@ -474,6 +502,9 @@ private fun TouchPhonePane(
                 else -> s.loginChooseCountry
             },
             onClick = { picking = true },
+            // The chip: "India +91", the whole row pressable, so the country and its code read as
+            // one thing and the small code box below is not the only place the code shows.
+            trailing = country?.let { SignInWords.dialChip(entry.dial) },
             loading = detecting,
         )
 
@@ -522,7 +553,7 @@ private fun TouchPhonePane(
                         // Backspace in an empty number goes back into the code, as in Telegram.
                         .onPreviewKeyEvent { event ->
                             val back = event.type == KeyEventType.KeyDown && event.key == Key.Backspace && entry.national.isEmpty()
-                            if (back) runCatching { dialField.requestFocus() }
+                            if (back) { val _ = runCatching { dialField.requestFocus() } }
                             back
                         }
                         .semantics { contentType = ContentType.PhoneNumberNational },
@@ -531,7 +562,7 @@ private fun TouchPhonePane(
         }
 
         if (error != null) {
-            Text(error, style = MaterialTheme.typography.bodyLarge, color = Tone.danger)
+            PaneError(error)
         }
 
         TmButton(
@@ -543,6 +574,9 @@ private fun TouchPhonePane(
         ) {
             Text(s.loginSendCode)
         }
+        // No code after the wait: the network may block Telegram, and the footer's proxy entry is
+        // hidden while the keyboard is up, so the way to it is here (ON-17).
+        if (submission.slow) ProxyLink()
         TmSecondaryButton(onClick = onUseQr, modifier = Modifier.paneAction()) {
             Text(s.loginUseQr)
         }
@@ -550,7 +584,25 @@ private fun TouchPhonePane(
 
     // The keyboard is up either way on this pane, so it may as well be pointed at the field the
     // user came here to fill, the moment it opens.
-    LaunchedEffect(detecting) { if (!detecting) runCatching { field.requestFocus() } }
+    LaunchedEffect(detecting) { if (!detecting) { val _ = runCatching { field.requestFocus() } } }
+}
+
+/**
+ * "Proxy settings" in the pane, once Send code has had no answer for the ceiling (ON-17): the same
+ * [com.tmplayer.ui.connect.ProxyScreenState] the footer opens. A plain secondary button on a
+ * television so the remote reaches it, a quiet text link under the button on a phone.
+ */
+@Composable
+private fun ProxyLink() {
+    val s = LocalStrings.current
+    val open = { com.tmplayer.ui.connect.ProxyScreenState.open = true }
+    if (isTouch()) {
+        androidx.compose.material3.TextButton(onClick = open, modifier = Modifier.paneAction()) {
+            Text(s.loginProxySettings)
+        }
+    } else {
+        TmSecondaryButton(onClick = open) { Text(s.loginProxySettings) }
+    }
 }
 
 @Composable
@@ -561,12 +613,13 @@ private fun CodePane(
     onResend: () -> Unit,
     onChangeNumber: () -> Unit,
     onStartOver: () -> Unit,
+    onUseQr: () -> Unit,
 ) {
     val s = LocalStrings.current
     BackHandler(onBack = onStartOver)
 
     if (isTouch()) {
-        TouchCodePane(state, error, onSubmit, onResend, onChangeNumber, onStartOver)
+        TouchCodePane(state, error, onSubmit, onResend, onChangeNumber, onStartOver, onUseQr)
         return
     }
 
@@ -629,7 +682,11 @@ private fun CodePane(
                 ) {
                     Text(if (remaining > 0) s.loginResendIn(SignInWords.clock(remaining)) else SignInWords.resendLabel(state.next))
                 }
+            } else {
+                // Never just gone: with no other route the row says what is left to do.
+                SignInWords.resendNone(state)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Tone.muted) }
             }
+            if (SignInWords.qrInstead(state)) TmSecondaryButton(onClick = onUseQr) { Text(s.loginUseQr) }
             TmSecondaryButton(onClick = onChangeNumber) { Text(s.loginWrongNumber) }
         },
     )
@@ -650,6 +707,7 @@ private fun TouchCodePane(
     onResend: () -> Unit,
     onChangeNumber: () -> Unit,
     onStartOver: () -> Unit,
+    onUseQr: () -> Unit,
 ) {
     val s = LocalStrings.current
     val boxed = SignInWords.isDigits(state.delivery)
@@ -680,13 +738,6 @@ private fun TouchCodePane(
         if (CodeInput.shouldAutoSubmit(code, length, boxed, submitted)) submit()
     }
 
-    // A code that went by text can be filled from that text, with the viewer's say so in a system
-    // prompt, and only in a build with Play Services ([SmsCodeConsent]).
-    SmsCodeConsent(
-        active = state.delivery == CodeDelivery.Sms || state.delivery == CodeDelivery.SmsWord || state.delivery == CodeDelivery.SmsPhrase,
-        onMessage = { message -> code = CodeInput.clean(message, boxed, if (boxed) length else 0) },
-    )
-
     Pane {
         PaneHeader(onBack = onStartOver)
         Text(s.loginCodeTitle, style = MaterialTheme.typography.headlineLarge)
@@ -716,7 +767,7 @@ private fun TouchCodePane(
         }
 
         if (error != null) {
-            Text(error, style = MaterialTheme.typography.bodyLarge, color = Tone.danger)
+            PaneError(error)
         }
 
         TmButton(
@@ -745,6 +796,15 @@ private fun TouchCodePane(
                 modifier = Modifier.paneAction(),
             ) {
                 Text(if (remaining > 0) s.loginResendIn(SignInWords.clock(remaining)) else SignInWords.resendLabel(state.next))
+            }
+        } else {
+            // Never just gone: with no other route the row says what is left to do.
+            SignInWords.resendNone(state)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Tone.muted) }
+        }
+
+        if (SignInWords.qrInstead(state)) {
+            TmSecondaryButton(onClick = onUseQr, modifier = Modifier.paneAction()) {
+                Text(s.loginUseQr)
             }
         }
 
@@ -787,6 +847,8 @@ private fun CodeBoxes(
         ),
         modifier = modifier
             .fillMaxWidth()
+            // A remote's arrows leave the code box (a one line field keeps them for its cursor).
+            .then(if (isTouch()) Modifier else Modifier.dpadLeavesField())
             .semantics {
                 contentType = ContentType.SmsOtpCode
                 onFillData { data ->
@@ -860,13 +922,16 @@ private fun PaneHeader(onBack: () -> Unit) {
  * mind. Nothing is lost either way, because nobody is signed in yet.
  *
  * Back means two different things on the two devices, and both are what the viewer expects. On a
- * television this is the first screen, so Back leaves the app, guarded the way the chat list guards
- * it. On a phone it was reached from the number pane, so Back goes there.
+ * television this is the first screen, so Back leaves the app. On a phone it was reached from the
+ * number pane, so Back goes there.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QrPane(link: String, scanned: Boolean, onUsePhone: () -> Unit, onRefresh: () -> Unit) {
     val s = LocalStrings.current
-    if (isTouch()) BackHandler(onBack = onUsePhone) else ExitOnBack()
+    val deviceContext = LocalContext.current
+    StartCountryPrefetch { DeviceCountry.code(deviceContext) }
+    if (isTouch()) BackHandler(onBack = onUsePhone)
 
     val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(initialValue = null, key1 = link) {
         value = withContext(Dispatchers.Default) { QrCode.render(link, QR_PIXELS) }
@@ -875,20 +940,18 @@ private fun QrPane(link: String, scanned: Boolean, onUsePhone: () -> Unit, onRef
     // could not renew it (no line).
     val life = rememberQrClock(link)
 
-    // The code itself gets a white plate; contrast is what makes it scannable across a room.
-    // A fixed 300dp square is fine on a television and wider than the content column on the
-    // narrowest phones, where it would be clipped: the plate is square either way, but on touch it
-    // takes the width it is given rather than the width it wants.
-    val plateSize = if (isTouch()) {
-        Modifier.fillMaxWidth().widthIn(max = PLATE).aspectRatio(1f)
-    } else {
-        Modifier.size(PLATE)
+    // A phone has its own, smaller pane: three short steps and a tap that enlarges the code.
+    if (isTouch()) {
+        PhoneQrPane(bitmap, scanned, life, onUsePhone, onRefresh)
+        return
     }
 
+    // The code itself gets a white plate; contrast is what makes it scannable across a room.
     val plate: @Composable () -> Unit = {
-        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Box(
-                plateSize
+                Modifier
+                    .size(PLATE)
                     .clip(RoundedCornerShape(Corner.ExtraLarge))
                     .background(Color.White),
                 contentAlignment = Alignment.Center,
@@ -909,7 +972,11 @@ private fun QrPane(link: String, scanned: Boolean, onUsePhone: () -> Unit, onRef
                 // A code TDLib could not renew (no line) is veiled, never left looking usable.
                 QrExpiredVeil(life.phase == QrPhase.Expired && !scanned, onRefresh, Modifier.matchParentSize())
             }
-            if (!scanned) QrLifeCue(life, Modifier.widthIn(max = PLATE).fillMaxWidth())
+            // The cue hangs under the plate without taking height, so the plate itself is what the
+            // row centres, on the same axis as the text column beside it.
+            if (!scanned) {
+                QrLifeCue(life, Modifier.widthIn(max = PLATE).fillMaxWidth().noHeight(10.dp))
+            }
         }
     }
 
@@ -930,22 +997,7 @@ private fun QrPane(link: String, scanned: Boolean, onUsePhone: () -> Unit, onRef
         )
     }
 
-    // Side by side is a television's shape: wide, and read from a sofa. A phone held upright has
-    // no room beside a 300dp plate for a paragraph, so the same parts stack instead.
-    if (isTouch()) {
-        Pane(horizontalAlignment = Alignment.CenterHorizontally) {
-            PaneHeader(onBack = onUsePhone)
-            plate()
-            words()
-            Spacer(Modifier.height(8.dp))
-            TmSecondaryButton(onClick = onUsePhone, modifier = Modifier.paneAction()) {
-                Text(s.loginUsePhone)
-            }
-            QrRefreshButton(onRefresh)
-        }
-        return
-    }
-
+    // Side by side is a television's shape: wide, and read from a sofa.
     val first = remember { FocusRequester() }
     Row(
         Modifier.fillMaxSize().padding(horizontal = Tv.SafeH, vertical = Tv.SafeV),
@@ -953,7 +1005,9 @@ private fun QrPane(link: String, scanned: Boolean, onUsePhone: () -> Unit, onRef
         horizontalArrangement = Arrangement.spacedBy(40.dp),
     ) {
         plate()
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Scrolls: at a large font the words outgrow the 540 dp the television has, and the buttons
+        // at the foot were pushed off the screen (the remote's focus scrolls them back into view).
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             // A television's first screen: which app is asking to be let in.
             com.tmplayer.ui.components.BrandLockup(
                 size = com.tmplayer.ui.components.BrandSize.Medium,
@@ -964,14 +1018,249 @@ private fun QrPane(link: String, scanned: Boolean, onUsePhone: () -> Unit, onRef
             Spacer(Modifier.height(8.dp))
             // On a remote these are the only focusable things on the pane, so they are also what
             // gives the D-pad somewhere to be. Without them the screen takes no input at all.
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            // One height for all three (a pill's 40 dp, as every TV button): the refresh pill was 44.
+            // Wraps to a second row at a large font instead of squeezing.
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
                 TmSecondaryButton(onClick = onUsePhone, modifier = Modifier.focusRequester(first)) { Text(s.loginUsePhone) }
-                QrRefreshButton(onRefresh)
+                QrRefreshButton(onRefresh, Modifier.height(40.dp))
+                TvSignInMore()
             }
         }
     }
     // The remote starts on a button, not nowhere, so the first press does something.
-    LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
+    LaunchedEffect(Unit) { val _ = runCatching { first.requestFocus() } }
+}
+
+/**
+ * The phone's QR pane: a smaller code that opens large on a tap, three numbered steps in one card,
+ * and the way to the number at the foot. A phone cannot scan its own screen, so the steps say
+ * "your other phone". The television keeps its own words and layout ([QrPane]).
+ */
+@Composable
+private fun PhoneQrPane(
+    bitmap: androidx.compose.ui.graphics.ImageBitmap?,
+    scanned: Boolean,
+    life: QrLife,
+    onUsePhone: () -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val s = LocalStrings.current
+    var enlarged by rememberSaveable { mutableStateOf(false) }
+    val config = LocalConfiguration.current
+    val landscape = config.screenHeightDp < QR_LANDSCAPE_BELOW_DP && config.screenWidthDp > config.screenHeightDp
+    val tablet = !landscape && config.screenWidthDp >= QR_TABLET_FROM_DP
+    val side = when {
+        landscape -> 180.dp
+        tablet -> 240.dp
+        else -> 200.dp
+    }
+    val column = when {
+        landscape -> 640.dp
+        tablet -> 400.dp
+        else -> 360.dp
+    }
+    val expired = life.phase == QrPhase.Expired && !scanned
+
+    val plate: @Composable () -> Unit = {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            QrPlate(bitmap, scanned, expired, side, onRefresh, onEnlarge = { enlarged = true })
+            EnlargeButton(onClick = { enlarged = true }, enabled = !scanned && !expired)
+        }
+    }
+    val steps: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth().groupedCard(GroupPlace.Alone)) {
+            QrStep(1, s.loginQrPhoneStepOpen, TmIcons.Phone)
+            QrStep(2, s.loginQrPhoneStepDevices, TmIcons.Settings)
+            QrStep(3, s.loginQrPhoneStepLink, TmIcons.QrCode)
+        }
+        Row(
+            Modifier.padding(top = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            androidx.compose.material3.Icon(TmIcons.Lock, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(16.dp))
+            Text(s.loginQrPhonePrivate, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
+        }
+    }
+    val usePhone: @Composable () -> Unit = {
+        TmSecondaryButton(onClick = onUsePhone, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(s.loginUsePhone) }
+    }
+    val title: @Composable (Modifier) -> Unit = {
+        Text(
+            s.loginQrPhoneTitle,
+            style = MaterialTheme.typography.headlineSmall,
+            textAlign = TextAlign.Center,
+            modifier = it.fillMaxWidth(),
+        )
+    }
+
+    Box(Modifier.fillMaxSize().safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
+        Column(Modifier.widthIn(max = column).fillMaxHeight().padding(horizontal = PhonePad.Side)) {
+            PaneHeader(onBack = onUsePhone)
+            if (landscape) {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.Center) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                        plate()
+                        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                            title(Modifier.padding(bottom = 16.dp))
+                            steps()
+                            Spacer(Modifier.height(16.dp))
+                            usePhone()
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    title(Modifier.padding(top = 8.dp, bottom = 20.dp))
+                    plate()
+                    RenewalLine(life)
+                    steps()
+                }
+                Column(Modifier.padding(top = 12.dp, bottom = 8.dp)) { usePhone() }
+            }
+        }
+    }
+
+    if (enlarged) {
+        QrEnlarged(
+            bitmap = bitmap,
+            scanned = scanned,
+            expired = expired,
+            onRefresh = onRefresh,
+            onClose = { enlarged = false },
+        )
+    }
+}
+
+/**
+ * One quiet line under the code in its last seconds, so a code that changes under the camera is
+ * expected. It sits in the 12 dp gap above the steps, which grows by a few dp while it shows.
+ */
+@Composable
+private fun RenewalLine(life: QrLife) {
+    val s = LocalStrings.current
+    val text = when (life.phase) {
+        QrPhase.ExpiringSoon -> s.loginQrExpiresSoon
+        QrPhase.Renewing -> s.loginQrRenewing
+        QrPhase.Fresh, QrPhase.Expired -> ""
+    }
+    Box(Modifier.fillMaxWidth().heightIn(min = 12.dp), contentAlignment = Alignment.Center) {
+        if (text.isNotEmpty()) {
+            Text(
+                text,
+                style = MaterialTheme.typography.bodySmall,
+                color = Tone.muted,
+                maxLines = 1,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+    }
+}
+
+/** The white plate with the code: a button that opens it large, veiled when scanned or out of date. */
+@Composable
+private fun QrPlate(
+    bitmap: androidx.compose.ui.graphics.ImageBitmap?,
+    scanned: Boolean,
+    expired: Boolean,
+    side: Dp,
+    onRefresh: () -> Unit,
+    onEnlarge: () -> Unit,
+) {
+    val s = LocalStrings.current
+    val shape = RoundedCornerShape(Corner.Large)
+    val source = remember { MutableInteractionSource() }
+    // The plate is white on a white page in the light theme, so it gets a hairline there.
+    val outline = if (LocalDarkTheme.current) Modifier else Modifier.border(1.dp, M3.colorScheme.outlineVariant, shape)
+    Box(
+        Modifier
+            .size(side)
+            .pressScale(source, PLATE_PRESS)
+            .clip(shape)
+            .background(Color.White)
+            .then(outline)
+            .clickable(
+                interactionSource = source,
+                indication = null,
+                enabled = !scanned && !expired,
+                role = Role.Button,
+                onClickLabel = s.loginQrEnlarge,
+                onClick = onEnlarge,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bitmap == null) {
+            BigLoader(null)
+        } else {
+            Image(
+                bitmap = bitmap,
+                contentDescription = s.loginQrDescription,
+                // The quiet zone a scanner needs to find the corners.
+                modifier = Modifier.fillMaxSize().padding(12.dp),
+            )
+        }
+        QrScannedVeil(scanned, Modifier.matchParentSize())
+        QrExpiredVeil(expired, onRefresh, Modifier.matchParentSize())
+    }
+}
+
+@Composable
+private fun EnlargeButton(onClick: () -> Unit, enabled: Boolean) {
+    val s = LocalStrings.current
+    androidx.compose.material3.TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.heightIn(min = 48.dp),
+        colors = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = Tone.accent),
+    ) {
+        androidx.compose.material3.Icon(TmIcons.Fullscreen, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.width(8.dp))
+        Text(s.loginQrEnlarge, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+/** One step of the phone's card: number disc, the words, and a quiet glyph at the end. */
+@Composable
+private fun QrStep(number: Int, text: String, icon: androidx.compose.ui.graphics.vector.ImageVector) {
+    // As big as its number: a fixed 28 dp disc cut the digit at twice the font.
+    val disc = with(androidx.compose.ui.platform.LocalDensity.current) { maxOf(28.dp, 28.sp.toDp()) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Box(
+            Modifier.size(disc).clip(CircleShape).background(M3.colorScheme.primaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "$number",
+                style = MaterialTheme.typography.labelLarge.copy(fontSize = 14.sp),
+                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                color = M3.colorScheme.onPrimaryContainer,
+            )
+        }
+        Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        androidx.compose.material3.Icon(icon, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(22.dp))
+    }
+}
+
+/** Measured at its own size, placed [gap] below, and reported as no height: it overhangs the space under it. */
+private fun Modifier.noHeight(gap: Dp): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    val below = gap.roundToPx()
+    layout(placeable.width, 0) { placeable.place(0, below) }
 }
 
 @Composable
@@ -981,9 +1270,11 @@ private fun Step(number: Int, text: String) {
         // container pair rather than the accent itself: full accent here competes with the button
         // underneath it, and on a wallpaper palette it can be loud enough to read as the subject.
         val touch = isTouch()
+        // As big as its number: a fixed 28 dp disc cut the digit at twice the font (phone audit, 2026-11-25).
+        val disc = with(androidx.compose.ui.platform.LocalDensity.current) { maxOf(28.dp, 28.sp.toDp()) }
         Box(
             Modifier
-                .size(28.dp)
+                .size(disc)
                 .clip(CircleShape)
                 .background(if (touch) M3.colorScheme.primaryContainer else Tone.focusFill),
             contentAlignment = Alignment.Center,
@@ -1002,8 +1293,7 @@ private fun Step(number: Int, text: String) {
 /**
  * Two-step verification: the password with show and hide, the account's own hint, and "Forgot
  * password?". With a recovery email that mails a code ([PasswordRecoveryPane]); without one it
- * says what is left, which is changing the password from a device still signed in, or Telegram's
- * account reset, offered only behind a second, plainly worded confirmation.
+ * points to Telegram's own app and help page: TMPlayer never resets an account.
  */
 @Composable
 private fun PasswordPane(
@@ -1016,21 +1306,14 @@ private fun PasswordPane(
     val s = LocalStrings.current
     var password by remember { mutableStateOf("") }
     var shown by rememberSaveable { mutableStateOf(false) }
-    // The "no recovery email" step, and within it the confirmation of the reset.
+    // The "no recovery email" step.
     var forgot by rememberSaveable { mutableStateOf(false) }
-    var confirming by rememberSaveable { mutableStateOf(false) }
     val submission = rememberSubmission(state, error)
     val asking = rememberSubmission(state, error)
 
     if (forgot) {
-        BackHandler { if (confirming) confirming = false else forgot = false }
-        NoRecoveryPane(
-            confirming = confirming,
-            error = error,
-            busy = asking.busy,
-            onReset = { if (confirming) asking.start { onRun { Td.resetAccount() } } else confirming = true },
-            onBack = { if (confirming) confirming = false else forgot = false },
-        )
+        BackHandler { forgot = false }
+        NoRecoveryPane(error = error, onBack = { forgot = false })
         return
     }
 
@@ -1039,7 +1322,7 @@ private fun PasswordPane(
 
     val reveal = if (shown) s.loginHidePassword else s.loginShowPassword
     LoginForm(
-        title = s.loginPasswordTitle,
+        title = s.loginTelegramPasswordTitle,
         blurb = s.loginPasswordBlurb,
         note = state.hint.takeIf { it.isNotBlank() }?.let { s.loginPasswordHint(it) },
         value = password,
@@ -1048,7 +1331,7 @@ private fun PasswordPane(
         keyboardType = KeyboardType.Password,
         masked = !shown,
         trailing = {
-            androidx.compose.material3.IconButton(onClick = { shown = !shown }) {
+            PressIconButton(onClick = { shown = !shown }) {
                 androidx.compose.material3.Icon(if (shown) TmIcons.VisibilityOff else TmIcons.Visibility, contentDescription = reveal)
             }
         },
@@ -1079,13 +1362,10 @@ private fun PasswordPane(
     )
 }
 
-/** No password and no recovery email: what is left, and the account reset behind a confirmation. */
+/** No password and no recovery email: Telegram's own app and help page are the way back in. */
 @Composable
 private fun NoRecoveryPane(
-    confirming: Boolean,
     error: String?,
-    busy: Boolean,
-    onReset: () -> Unit,
     onBack: () -> Unit,
 ) {
     val s = LocalStrings.current
@@ -1094,25 +1374,14 @@ private fun NoRecoveryPane(
     Pane {
         PaneHeader(onBack = onBack)
         Text(s.loginNoRecoveryTitle, style = MaterialTheme.typography.headlineLarge)
-        Text(if (confirming) s.loginResetAccountSure else s.loginNoRecoveryBody, style = MaterialTheme.typography.bodyLarge)
-        if (error != null) Text(error, style = MaterialTheme.typography.bodyLarge, color = Tone.danger)
-        val buttons: @Composable () -> Unit = {
-            // Back first and in focus on a remote: a reset is never one stray press away.
-            TmButton(onClick = onBack, modifier = (if (touch) Modifier.paneAction() else Modifier).focusRequester(back)) {
-                Text(if (confirming) s.commonCancel else s.loginBackToPassword)
-            }
-            TmSecondaryButton(
-                onClick = onReset,
-                loading = busy,
-                busyLabel = s.loginResetAccount,
-                modifier = if (touch) Modifier.paneAction() else Modifier,
-            ) {
-                Text(if (confirming) s.loginResetAccountConfirm else s.loginResetAccount, color = Tone.danger)
-            }
+        Text(s.loginNoRecoveryHelp, style = MaterialTheme.typography.bodyLarge)
+        if (error != null) PaneError(error)
+        TmButton(onClick = onBack, modifier = (if (touch) Modifier.paneAction() else Modifier).focusRequester(back)) {
+            Text(s.loginBackToPassword)
         }
-        if (touch) buttons() else Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { buttons() }
+        if (!touch) TvSignInMore()
     }
-    LaunchedEffect(confirming) { if (!touch) runCatching { back.requestFocus() } }
+    LaunchedEffect(Unit) { if (!touch) { val _ = runCatching { back.requestFocus() } } }
 }
 
 /**
@@ -1163,7 +1432,7 @@ private fun PasswordRecoveryPane(state: AuthState.PasswordRecovery, error: Strin
         keyboardType = KeyboardType.Password,
         masked = !shown,
         trailing = {
-            androidx.compose.material3.IconButton(onClick = { shown = !shown }) {
+            PressIconButton(onClick = { shown = !shown }) {
                 androidx.compose.material3.Icon(if (shown) TmIcons.VisibilityOff else TmIcons.Visibility, contentDescription = reveal)
             }
         },
@@ -1291,7 +1560,7 @@ private fun EmailCodePane(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LoginForm(
+internal fun LoginForm(
     title: String,
     blurb: String,
     note: String?,
@@ -1323,8 +1592,19 @@ private fun LoginForm(
     // and a screen with nothing focused leaves the D-pad with nowhere to start from.
     val waitFocus = remember { FocusRequester() }
     val touch = isTouch()
+    // D-3: with the keyboard up the buttons stay in sight. A television opens it over the lower half
+    // of the screen without moving the page, so its column starts at the top (the buttons end
+    // above the keyboard); a phone scrolls to the buttons when the keyboard comes up, the field
+    // staying in view above them.
+    val scroll = rememberScrollState()
+    val keyboardUp = WindowInsets.isImeVisible
+    if (touch) {
+        LaunchedEffect(keyboardUp, scroll.maxValue) {
+            if (keyboardUp) { val _ = runCatching { scroll.animateScrollTo(scroll.maxValue) } }
+        }
+    }
 
-    Pane {
+    Pane(topOnTv = true, scroll = scroll) {
         PaneHeader(onBack = onBack)
         Text(title, style = MaterialTheme.typography.headlineLarge)
         Text(blurb, style = MaterialTheme.typography.bodyLarge)
@@ -1358,7 +1638,7 @@ private fun LoginForm(
         if (error != null) {
             // Red, not the accent blue: the accent is the focus colour on this very screen,
             // so a rejection painted in it reads as a status line rather than as a problem.
-            Text(error, style = MaterialTheme.typography.bodyLarge, color = Tone.danger)
+            PaneError(error)
         }
 
         if (touch) {
@@ -1391,10 +1671,14 @@ private fun LoginForm(
         FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             extras()
         }
+        // Its own row under the step's buttons, so Down from the last of them reaches the step's own
+        // buttons first and More after them: the proxy, API ID and logs lines of every sign in step
+        // sit behind this one button (owner, 2026-12-08).
+        TvSignInMore()
     }
 
     LaunchedEffect(enabled) {
-        runCatching {
+        val _ = runCatching {
             when {
                 enabled -> focus.requestFocus()
                 !touch -> waitFocus.requestFocus()
@@ -1412,12 +1696,16 @@ private fun LoginForm(
  */
 private const val PENDING_CEILING_MS = 8_000L
 
-/** How long a first press of Back stays armed before it is forgotten, as on the chat list. */
-private const val EXIT_WINDOW_MS = 2_000L
-
 private const val QR_PIXELS = 560
 
 private val PLATE = 300.dp
+
+/** The phone plate sinks this far under a finger. */
+private const val PLATE_PRESS = 0.97f
+
+/** A phone on its side is shorter than this; a tablet is at least this wide. */
+private const val QR_LANDSCAPE_BELOW_DP = 480
+private const val QR_TABLET_FROM_DP = 600
 
 /**
  * Wide enough for "+888", which is the longest code Telegram issues, and now also for the floating

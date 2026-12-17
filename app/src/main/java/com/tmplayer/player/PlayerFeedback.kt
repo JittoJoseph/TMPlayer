@@ -24,6 +24,9 @@ import androidx.core.content.ContextCompat
 import com.tmplayer.R
 import com.tmplayer.i18n.L
 import com.tmplayer.i18n.Translator
+import com.tmplayer.ui.components.Haptic
+import com.tmplayer.ui.theme.Motion
+import com.tmplayer.ui.theme.systemAnimatorsEnabled
 import kotlin.math.roundToInt
 
 /**
@@ -84,26 +87,94 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             null,
         )
     }
+    /**
+     * "Above 100%: loud sound can distort and hurt your ears": one short line next to the volume gauge
+     * (on a television, at the right edge), with a warning icon in the gauge's yellow. Never a
+     * dialog, never takes a touch, a polite live region so TalkBack reads it. Shown by
+     * [volumeLevelChanged] by the rule in [VolumeWarningRule].
+     */
+    private val volumeWarning = pill().apply {
+        layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER_VERTICAL or Gravity.END)
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
+        setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+        maxLines = 4
+        compoundDrawablePadding = dp(8f)
+        gravity = Gravity.CENTER_VERTICAL
+        isClickable = false
+        isFocusable = false
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        ContextCompat.getDrawable(context, R.drawable.ic_warning)?.mutate()?.let { icon ->
+            icon.setTint(WARNING_YELLOW)
+            icon.setBounds(0, 0, dp(18f), dp(18f))
+            setCompoundDrawablesRelative(icon, null, null, null)
+        }
+    }
+    private val hideVolumeWarning = Runnable {
+        volumeWarning.animate().alpha(0f).setDuration(FADE_MS).withEndAction { volumeWarning.visibility = View.GONE }.start()
+    }
+    private val warningRule = VolumeWarningRule()
+
+    /** From the viewer's Settings ("Warn when volume goes above 100%"): off drops the line and the tick, never the colour. */
+    var volumeWarningEnabled = true
+
+    /** Whether this is the first warning on the install, which stays 4 s; read when a line is about to show. */
+    var volumeWarningFirstTime: () -> Boolean = { false }
+
+    /** A line was shown: the first time per install is spent. */
+    var onVolumeWarningShown: () -> Unit = {}
+
+    /** False where the boost does nothing (a Dolby or DTS bitstream): the existing "Not applied" note speaks instead. */
+    var volumeBoostApplied: () -> Boolean = { true }
+
+    /** The clock the gap between two lines is measured on; the tests move it. */
+    var clock: () -> Long = { SystemClock.uptimeMillis() }
+
+    private var onShapeReset: (() -> Unit)? = null
+    private var shapeChipText: String? = null
+    private var shapeFlash = false
+    private val endShapeFlash = Runnable {
+        shapeFlash = false
+        renderShapeChip()
+    }
+
+    /**
+     * "Stretched. Tap to reset" (T5): up while a shape that bends the picture is in force and the row
+     * is up, and for a few seconds after it is chosen. At the top left, under the title: the offer
+     * stands in the middle there, the play disc below it, so nothing meets.
+     */
+    private val shapeChip = pill().apply {
+        layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.START)
+            .apply { topMargin = dp(SHAPE_CHIP_TOP_DP); marginStart = dp(16f) }
+        minHeight = dp(48f)
+        gravity = Gravity.CENTER_VERTICAL
+        maxLines = 2
+        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        isClickable = true
+        setOnClickListener { onShapeReset?.invoke() }
+    }
     private val level = LevelPill(context)
     private val scrub = ScrubCard(context)
     private val offer = OfferPill(context)
+    /**
+     * The play disc's spinner while the row is down: the same glass disc (bg_glass_disc at rest) at
+     * the same size and place, with the same ring inside it ([fitSpinner]), so the row going or
+     * coming moves nothing.
+     */
     private val spinner = ProgressBar(context).apply {
         isIndeterminate = true
         indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-        // The same tonal disc as the play button it stands in for, so a white ring still reads
-        // on a bright frame; the ring is drawn inside the padding.
         background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(ContextCompat.getColor(context, R.color.player_tonal_button))
+            setColor(ContextCompat.getColor(context, R.color.player_glass_fill))
+            setStroke(dp(1f), ContextCompat.getColor(context, R.color.player_glass_edge))
         }
-        val inset = dp(12f)
-        setPadding(inset, inset, inset, inset)
     }
 
     init {
         val at = insertBelow?.let { root.indexOfChild(it) }?.takeIf { it >= 0 } ?: root.childCount
         // Inserted in reverse so they land in this order, bottom to top.
-        listOf(spinner, scrub, level, hold, zoomChip, note, offer, ripple).forEach { view ->
+        listOf(spinner, scrub, level, hold, zoomChip, shapeChip, volumeWarning, note, offer, ripple).forEach { view ->
             if (view.layoutParams == null) {
                 view.layoutParams = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -113,16 +184,42 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             view.visibility = View.GONE
             root.addView(view, at)
         }
-        level.layoutParams = FrameLayout.LayoutParams(dp(36f), dp(196f), Gravity.CENTER_VERTICAL)
+        level.layoutParams = FrameLayout.LayoutParams(dp(GAUGE_WIDTH_DP), dp(196f), Gravity.CENTER_VERTICAL)
         scrub.layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.CENTER)
-        spinner.layoutParams = FrameLayout.LayoutParams(dp(72f), dp(72f), Gravity.CENTER)
+        spinner.layoutParams = FrameLayout.LayoutParams(0, 0, Gravity.CENTER)
+        fitSpinner()
+    }
+
+    /**
+     * The play disc's figures for the screen as it is now (player_play_size, its ring
+     * player_play_spinner, per form factor and turn): read again each time the spinner shows,
+     * since a turn keeps these views. The ring is drawn inside the padding, where the disc's own
+     * spinner stands centred in the disc.
+     */
+    private fun fitSpinner() {
+        val res = spinner.resources
+        val side = res.getDimensionPixelSize(R.dimen.player_play_size)
+        val ring = res.getDimensionPixelSize(R.dimen.player_play_spinner).coerceAtMost(side)
+        val start = (side - ring) / 2
+        val end = side - ring - start
+        spinner.setPadding(start, start, end, end)
+        val lp = spinner.layoutParams
+        if (lp.width != side || lp.height != side) {
+            lp.width = side
+            lp.height = side
+            spinner.layoutParams = lp
+        }
     }
 
     // ---- waiting -----------------------------------------------------------------------------
 
     private var waiting = false
     private var controlsUp = false
-    private val showSpinner = Runnable { spinner.visibility = View.VISIBLE }
+    private val showSpinner = Runnable {
+        fitSpinner()
+        spinner.visibility = View.VISIBLE
+    }
+    private val hideSpinner = Runnable { spinner.visibility = View.GONE }
 
     /** A stall mid-play. Shown a beat late, so the brief wait after each jump does not flicker. */
     fun buffering(on: Boolean) {
@@ -130,18 +227,28 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
         renderSpinner()
     }
 
-    /** While the row is up its play disc spins instead, in the same spot. */
+    /**
+     * While the row is up its play disc spins instead, in the same spot. The two hand over without
+     * a gap: the row going, this one shows at once where the disc was; the row coming, this one
+     * stays over the disc until the row has faded in.
+     */
     fun controlsShown(up: Boolean) {
         controlsUp = up
-        renderSpinner()
+        renderSpinner(handOver = true)
+        renderShapeChip()
     }
 
-    private fun renderSpinner() {
+    private fun renderSpinner(handOver: Boolean = false) {
         spinner.removeCallbacks(showSpinner)
-        if (!waiting || controlsUp) {
-            spinner.visibility = View.GONE
-        } else if (spinner.visibility != View.VISIBLE) {
-            spinner.postDelayed(showSpinner, SPINNER_DELAY_MS)
+        spinner.removeCallbacks(hideSpinner)
+        val shown = spinner.visibility == View.VISIBLE
+        when {
+            !waiting -> spinner.visibility = View.GONE
+            controlsUp -> if (handOver && shown) spinner.postDelayed(hideSpinner, PlayerControls.FADE_IN_MS) else spinner.visibility = View.GONE
+            shown -> Unit
+            // The disc was spinning here a moment ago: no beat of nothing between the two.
+            handOver -> showSpinner.run()
+            else -> spinner.postDelayed(showSpinner, SPINNER_DELAY_MS)
         }
     }
 
@@ -157,8 +264,10 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
      * reads as an answer to it: [PlayerGestures.SIDE_LEFT], [PlayerGestures.SIDE_RIGHT] or the middle.
      * It stays [holdMs], which a first-run hint stretches so there is time to read it.
      */
-    fun message(text: String, side: Int = PlayerGestures.SIDE_CENTRE, holdMs: Long = NOTE_MS) {
+    fun message(text: String, side: Int = PlayerGestures.SIDE_CENTRE, holdMs: Long = NOTE_MS, tint: Int? = null) {
         note.text = text
+        // [tint]: the volume boost's yellow while the sound is lifted over 100 per cent; every other note is plain.
+        note.setTextColor(tint ?: ContextCompat.getColor(context, R.color.text_primary))
         (note.layoutParams as FrameLayout.LayoutParams).let { params ->
             val gravity = Gravity.CENTER_VERTICAL or when (side) {
                 PlayerGestures.SIDE_LEFT -> Gravity.START
@@ -173,6 +282,9 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
                 note.layoutParams = params
             }
         }
+        // Standing on the middle it drew over the play disc and its glyph (T5): the answer to a press
+        // on the row sits above the transport instead, and a side figure stays beside the finger.
+        note.translationY = if (side == PlayerGestures.SIDE_CENTRE) -dp(NoteLift.dp(root.height / density)).toFloat() else 0f
         note.removeCallbacks(hideNote)
         note.animate().cancel()
         note.alpha = 1f
@@ -219,28 +331,86 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
 
     /**
      * A key's jump, from a remote or a keyboard: the double tap's half-moon, chevrons and running
-     * total on the side the jump went, as if the tap had landed in the middle of that side.
+     * total on the side the jump went, as if the tap had landed in the middle of that side. A held
+     * key's [pace] (how many plain steps this one was, to one decimal) shows after the
+     * total as the glyph and figure, so the viewer sees the scan speed up.
      */
-    fun jump(zone: TapZone, totalSeconds: Long) {
+    fun jump(zone: TapZone, totalSeconds: Long, pace: Float = 1f) {
         val sideCentre = root.width * TapZone.SIDE_FRACTION / 2f
         val x = if (zone == TapZone.Left) sideCentre else root.width - sideCentre
-        ripple.step(zone, totalSeconds, x, root.height / 2f)
+        ripple.step(zone, totalSeconds, x, root.height / 2f, pace)
     }
 
     // ---- hold --------------------------------------------------------------------------------
 
-    fun holdStarted(speed: Float) {
+    /**
+     * The speed rail at the right of the picture (HX105), fastest at the top: up while a finger is
+     * held on the phone's picture, the step it plays at lit and the others dim. Never on a
+     * television, whose held key has no finger to slide.
+     */
+    private val rail = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        background = ContextCompat.getDrawable(context, R.drawable.bg_player_chip)
+        setPadding(dp(6f), dp(8f), dp(6f), dp(8f))
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        HoldRail.SPEEDS.asReversed().forEach { speed ->
+            addView(
+                TextView(context).apply {
+                    text = TouchPrefs.holdLabel(speed)
+                    gravity = Gravity.CENTER
+                    minWidth = dp(52f)
+                    minHeight = dp(40f)
+                    textSize = 15f
+                    setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                },
+            )
+        }
+        layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.RIGHT or Gravity.CENTER_VERTICAL)
+            .apply { rightMargin = dp(SIDE_MARGIN_DP) }
+        visibility = View.GONE
+    }
+
+    init {
+        root.addView(rail, root.indexOfChild(hold) + 1)
+    }
+
+    /** [speed] lit on the rail, the other steps dim. */
+    private fun renderRail(speed: Float) {
+        HoldRail.SPEEDS.asReversed().forEachIndexed { at, step ->
+            val label = rail.getChildAt(at) as TextView
+            val lit = step == speed
+            label.alpha = if (lit) 1f else RAIL_DIM
+            label.typeface = if (lit) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    /** A held finger plays fast at [speed]; [withRail] (the phone's finger) puts up the rail it can slide along. */
+    fun holdStarted(speed: Float, withRail: Boolean = false) {
         root.haptic(com.tmplayer.ui.components.Haptic.GestureStart, hapticsEnabled)
         hold.text = "${TouchPrefs.holdLabel(speed)}   ▶▶"
         hold.animate().cancel()
         hold.alpha = 1f
         hold.visibility = View.VISIBLE
+        if (withRail) {
+            renderRail(speed)
+            rail.visibility = View.VISIBLE
+        }
     }
 
+    /** The held finger slid to another step of the rail: a light tick, and the new speed lit. */
+    fun holdSpeed(speed: Float) {
+        root.haptic(com.tmplayer.ui.components.Haptic.Tick, hapticsEnabled)
+        hold.text = "${TouchPrefs.holdLabel(speed)}   ▶▶"
+        renderRail(speed)
+    }
+
+    /** Gone at once, with the speed: a pill fading out after the lift read as the hold lingering. */
     fun holdEnded() {
+        rail.visibility = View.GONE
         if (hold.visibility != View.VISIBLE) return
         root.haptic(com.tmplayer.ui.components.Haptic.GestureEnd, hapticsEnabled)
-        hold.animate().alpha(0f).setDuration(FADE_MS).withEndAction { hold.visibility = View.GONE }.start()
+        hold.animate().cancel()
+        hold.visibility = View.GONE
     }
 
     // ---- zoom --------------------------------------------------------------------------------
@@ -278,10 +448,68 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
         return rawX >= at[0] && rawX < at[0] + zoomChip.width && rawY >= at[1] && rawY < at[1] + zoomChip.height
     }
 
+    /**
+     * The chip for a shape that bends the picture: [text] is what it says (null: the shape is
+     * Original or Fill, no chip); [onReset] puts the picture back. Shown for a few seconds as the
+     * shape is chosen, then only while the row is up.
+     */
+    fun shapeDistorted(text: String?, onReset: () -> Unit) {
+        onShapeReset = onReset
+        val changed = text != shapeChipText
+        shapeChipText = text
+        shapeChip.removeCallbacks(endShapeFlash)
+        shapeFlash = text != null && changed
+        if (shapeFlash) shapeChip.postDelayed(endShapeFlash, SHAPE_FLASH_MS)
+        renderShapeChip()
+    }
+
+    private fun renderShapeChip() {
+        val text = shapeChipText
+        val show = ShapeChip.visible(text != null, controlsUp, shapeFlash)
+        if (text != null && shapeChip.text.toString() != text) shapeChip.text = text
+        if (show) {
+            shapeChip.animate().cancel()
+            shapeChip.alpha = 1f
+            shapeChip.visibility = View.VISIBLE
+        } else if (shapeChip.visibility == View.VISIBLE) {
+            shapeChip.visibility = View.GONE
+        }
+    }
+
+    /** Whether the shape chip is on screen now. */
+    val shapeChipShown: Boolean get() = shapeChip.visibility == View.VISIBLE
+
+    /** Whether a touch at these window coordinates lands on the shape chip, which takes it. */
+    fun isOnShapeChip(rawX: Float, rawY: Float): Boolean {
+        if (shapeChip.visibility != View.VISIBLE) return false
+        val at = IntArray(2)
+        shapeChip.getLocationInWindow(at)
+        return rawX >= at[0] && rawX < at[0] + shapeChip.width && rawY >= at[1] && rawY < at[1] + shapeChip.height
+    }
+
     // ---- brightness and volume ---------------------------------------------------------------
+
+    /** What a tap on the brightness pill does: back to the system's own level (WP-27). */
+    var onBrightnessReset: (() -> Unit)? = null
+
+    /** True while the pill on screen is the brightness one. */
+    private var levelIsBrightness = false
+
+    init {
+        level.setOnClickListener { if (levelIsBrightness) onBrightnessReset?.invoke() }
+    }
+
+    /** Whether a touch at these window coordinates lands on the brightness pill, which takes it. */
+    fun isOnBrightnessPill(rawX: Float, rawY: Float): Boolean {
+        if (!levelIsBrightness || level.visibility != View.VISIBLE || level.alpha < 0.5f) return false
+        val at = IntArray(2)
+        level.getLocationInWindow(at)
+        return rawX >= at[0] && rawX < at[0] + level.width && rawY >= at[1] && rawY < at[1] + level.height
+    }
 
     /** [fraction] 0 to 1; the pill sits on [left]'s side, the side the finger is dragging. */
     fun level(left: Boolean, fraction: Float, brightness: Boolean) {
+        levelIsBrightness = brightness
         (level.layoutParams as FrameLayout.LayoutParams).let { params ->
             val gravity = Gravity.CENTER_VERTICAL or if (left) Gravity.START else Gravity.END
             if (params.gravity != gravity) {
@@ -292,22 +520,119 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             }
         }
         level.show(fraction, brightness)
+        if (!brightness) volumeLevelChanged(fraction)
+    }
+
+    /** A volume drag begins at [level] (0 to 2): where it starts is not a crossing of 100. */
+    fun volumeLevelStart(level: Float) {
+        warningBuzzed = false
+        warningRule.sync(VolumeWarning.percentOfLevel(level).toFloat())
+    }
+
+    /** The warning line's own tick played during this drag: the boost's entry does not buzz on top of it. */
+    private var warningBuzzed = false
+
+    /**
+     * A brightness or volume drag reached a stop (MI4): one light tick, the same on a phone and a
+     * tablet, nothing on a television, nothing with "Vibrate on tap" off. The boost's entry is the
+     * warning line's tick where that played, and its own tick where the warning is off or resting.
+     */
+    fun levelEdge(edge: LevelEdge) {
+        if (edge == LevelEdge.BoostEntry && warningBuzzed) return
+        root.haptic(Haptic.Tick, hapticsEnabled)
+    }
+
+    /**
+     * The volume is at [level] (0 to 2; 1.5 is 150 per cent), by a drag, a key or the Volume boost
+     * switch: shows the warning line when it first passes 100 per cent ([VolumeWarningRule]), with
+     * a haptic tick on a phone. Garbage clamps; with the setting off nothing shows but the level is followed.
+     */
+    fun volumeLevelChanged(level: Float, side: Int = PlayerGestures.SIDE_RIGHT) {
+        val percent = if (level.isNaN()) 0f else level * 100f
+        val decision = warningRule.observe(percent, clock(), volumeWarningEnabled, volumeBoostApplied(), volumeWarningFirstTime())
+        if (!decision.show) return
+        showVolumeWarning(L.playerVolumeBoostWarning, decision.holdMs, side)
+        if (VolumeWarning.hapticAllowed(!com.tmplayer.data.FormFactor.isTv(context), volumeWarningEnabled, hapticsEnabled)) {
+            root.haptic(Haptic.Tick, hapticsEnabled)
+            warningBuzzed = true
+        }
+        onVolumeWarningShown()
+    }
+
+    /**
+     * The menu's Volume boost was switched: [line] says so in the chip, in the boost's yellow while
+     * the sound is lifted over 100 per cent ([level], 0 to 2, above 1 where the boost acts:
+     * [volumeBoostApplied]), and passing 100 brings the warning line, at the start edge. The menu
+     * stays open at the end edge while its switch is pressed, and on a television it stood over the
+     * line, so turning the boost on said nothing (Mi TV, 2026-12-07). Where the boost does nothing
+     * ([line] is then "Not applied") the chip is plain and no warning comes.
+     */
+    fun boostSwitched(line: String, level: Float) {
+        val lifted = volumeBoostApplied() && VolumeWarning.isAbove(VolumeWarning.percentOfLevel(level))
+        message(line, tint = if (lifted) WARNING_YELLOW else null)
+        volumeLevelChanged(level, PlayerGestures.SIDE_LEFT)
+    }
+
+    private fun showVolumeWarning(text: String, holdMs: Long, side: Int = PlayerGestures.SIDE_RIGHT) {
+        volumeWarning.text = text
+        (volumeWarning.layoutParams as FrameLayout.LayoutParams).let { params ->
+            // Next to the gauge: its margin, its 36 dp and a gap, so the line never covers the bar. Without a gauge
+            // up (a television has none, nor does the Volume boost switch) the line stands at the edge's margin.
+            val gaugeUp = level.visibility == View.VISIBLE && !levelIsBrightness
+            val inboard = dp(SIDE_MARGIN_DP + if (gaugeUp) GAUGE_WIDTH_DP + 8f else 0f)
+            val room = (root.width - inboard - dp(16f)).coerceAtLeast(dp(160f))
+            volumeWarning.maxWidth = minOf(dp(WARNING_MAX_DP), room)
+            if (side == PlayerGestures.SIDE_LEFT) {
+                // The start edge, clear of the menu that stands at the end while its switch is pressed.
+                params.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                params.marginStart = dp(SIDE_MARGIN_DP)
+                params.marginEnd = dp(16f)
+            } else {
+                params.gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                params.marginEnd = inboard
+                params.marginStart = dp(16f)
+            }
+            volumeWarning.layoutParams = params
+        }
+        volumeWarning.removeCallbacks(hideVolumeWarning)
+        volumeWarning.animate().cancel()
+        volumeWarning.alpha = 1f
+        volumeWarning.visibility = View.VISIBLE
+        volumeWarning.postDelayed(hideVolumeWarning, holdMs)
     }
 
     // ---- sideways scrub ----------------------------------------------------------------------
 
-    fun scrub(deltaMs: Long, targetMs: Long, durationMs: Long, rate: Float = 1f) = scrub.show(deltaMs, targetMs, durationMs, rate)
+    /** A sideways swipe is travelling: its first step is felt as the drag taking hold, its end as the finger letting go. */
+    private var swipeScrubbing = false
 
-    fun scrubEnded() = scrub.hideSoon()
+    fun scrub(deltaMs: Long, targetMs: Long, durationMs: Long, rate: Float = 1f) {
+        if (!swipeScrubbing) {
+            swipeScrubbing = true
+            root.haptic(Haptic.GestureStart, hapticsEnabled)
+        }
+        scrub.show(deltaMs, targetMs, durationMs, rate)
+    }
+
+    fun scrubEnded() {
+        if (swipeScrubbing) {
+            swipeScrubbing = false
+            root.haptic(Haptic.GestureEnd, hapticsEnabled)
+        }
+        scrub.hideSoon()
+    }
 
     /** Drops everything at once, for picture in picture and the lock. */
     fun clear() {
+        swipeScrubbing = false
         waiting = false
         spinner.removeCallbacks(showSpinner)
+        spinner.removeCallbacks(hideSpinner)
         note.removeCallbacks(hideNote)
         zoomChip.removeCallbacks(hideZoom)
+        volumeWarning.removeCallbacks(hideVolumeWarning)
         offer.dismiss()
-        listOf(ripple, hold, zoomChip, note, level, scrub, spinner).forEach {
+        listOf(ripple, hold, rail, zoomChip, note, volumeWarning, level, scrub, spinner).forEach {
             it.animate().cancel()
             it.visibility = View.GONE
         }
@@ -331,36 +656,43 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
 
     /**
      * YouTube's double tap answer, re-implemented: a pale half-moon over that third of the
-     * picture, a ripple from the finger, three chevrons lighting in turn, and the run's total.
+     * picture, Hugeicons Forward02 (stroke rounded, mirrored going back) with its two triangles
+     * lighting in turn, and the run's total ("10s"). No backing plate and no shadow under the
+     * glyph (user, 2026-12-12); the figure keeps a soft text shadow so it reads on a bright frame. The side is the time's direction (left is back), so a
+     * right to left layout does not mirror it.
      */
     private inner class SeekRipple(context: Context) : View(context) {
         private val moon = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x38FFFFFF }
-        private val wave = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-        private val chevron = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+
+        /** Television glyphs are drawn larger, for the viewing distance. */
+        private val scale = if (com.tmplayer.data.FormFactor.isTv(context)) TV_SCALE else 1f
+        private val glyphHeight = GLYPH_DP * density * scale
+        private val chevron = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = FORWARD_STROKE
+        }
+
+        /** Forward02's two triangles in its 24 unit box: the left (first in time) and the right. */
+        private val triangles = arrayOf(
+            androidx.core.graphics.PathParser.createPathFromPathData(FORWARD_LEFT),
+            androidx.core.graphics.PathParser.createPathFromPathData(FORWARD_RIGHT),
+        )
         private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textAlign = Paint.Align.CENTER
-            textSize = 14f * density
+            textSize = 16f * density * scale
             typeface = Typeface.DEFAULT_BOLD
+            setShadowLayer(SHADOW_DP * density * scale, 0f, SHADOW_DY_DP * density * scale, SHADOW_COLOUR)
         }
 
-        /**
-         * The tonal pill the chevrons and the figure sit on. The half-moon is pale on purpose, so
-         * on a bright frame white chevrons and a white figure over it were white on white; the
-         * pill is the player's caption tone, the same as every other small text over the picture.
-         */
-        private val plate = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = ContextCompat.getColor(context, R.color.player_tonal)
-        }
-        private val plateRect = RectF()
         private val oval = RectF()
-        private val path = Path()
 
         private var zone = TapZone.Right
         private var seconds = 0L
-        private var tapX = 0f
-        private var tapY = 0f
-        private var tappedAt = 0L
+        private var pace = 1f
         private var ticker: ValueAnimator? = null
         private val hide = Runnable {
             animate().alpha(0f).setDuration(FADE_MS).withEndAction {
@@ -369,17 +701,16 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             }.start()
         }
 
-        fun step(side: TapZone, totalSeconds: Long, x: Float, y: Float) {
+        fun step(side: TapZone, totalSeconds: Long, x: Float, y: Float, pace: Float = 1f) {
             zone = side
             seconds = totalSeconds
-            tapX = x
-            tapY = y
-            tappedAt = SystemClock.uptimeMillis()
+            this.pace = pace
             removeCallbacks(hide)
             animate().cancel()
             alpha = 1f
             visibility = VISIBLE
-            if (ticker == null) {
+            contentDescription = L.playerSeekSeconds(totalSeconds)
+            if (ticker == null && !Motion.reduced && systemAnimatorsEnabled(context)) {
                 ticker = ValueAnimator.ofFloat(0f, 1f).apply {
                     duration = CHEVRON_CYCLE_MS
                     repeatCount = ValueAnimator.INFINITE
@@ -417,44 +748,27 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             canvas.drawOval(oval, moon)
             canvas.clipPath(Path().apply { addOval(oval, Path.Direction.CW) })
 
-            // The ripple from the finger, growing out and fading over its first stretch.
-            val age = (SystemClock.uptimeMillis() - tappedAt).coerceAtLeast(0L)
-            if (age < WAVE_MS) {
-                val t = age / WAVE_MS.toFloat()
-                wave.alpha = ((1f - t) * 0x33).roundToInt()
-                canvas.drawCircle(tapX, tapY, side * (0.2f + 0.9f * t), wave)
-            }
             canvas.restoreToCount(save)
 
-            // Three chevrons, each lit in turn, pointing the way the jump went.
+            // Forward02, each triangle lit in turn (left to right going forward; mirrored going back).
             val cx = if (left) side * 0.5f else w - side * 0.5f
-            val cy = h / 2f - 14f * density
-            val size = 9f * density
-            val phase = ticker?.animatedValue as? Float ?: 0f
-            val text = L.playerSeekSeconds(seconds)
-            val baseline = cy + size + 22f * density
-            val halfWidth = maxOf(label.measureText(text), size * 4.2f) / 2f + 16f * density
-            plateRect.set(cx - halfWidth, cy - size / 2f - 12f * density, cx + halfWidth, baseline + label.descent() + 10f * density)
-            val corner = 24f * density
-            canvas.drawRoundRect(plateRect, corner, corner, plate)
-            for (i in 0 until 3) {
-                val order = if (left) 2 - i else i
-                val lit = ((phase * 3f) - order).let { if (it in 0f..1f) 1f - it else 0f }
-                chevron.alpha = (0x55 + 0xAA * lit).roundToInt().coerceIn(0, 255)
-                val x = cx + (i - 1) * size * 1.6f
-                path.reset()
-                if (left) {
-                    path.moveTo(x + size / 2, cy - size / 2)
-                    path.lineTo(x - size / 2, cy)
-                    path.lineTo(x + size / 2, cy + size / 2)
-                } else {
-                    path.moveTo(x - size / 2, cy - size / 2)
-                    path.lineTo(x + size / 2, cy)
-                    path.lineTo(x - size / 2, cy + size / 2)
-                }
-                path.close()
-                canvas.drawPath(path, chevron)
+            val cy = h / 2f - 14f * density * scale
+            val moving = !Motion.reduced && systemAnimatorsEnabled(context)
+            val phase = if (moving) ticker?.animatedValue as? Float ?: 0f else 0f
+            val text = seekLabel(seconds, pace, left)
+            // Forward02's triangles fill the middle half of its box's height.
+            val baseline = cy + glyphHeight / 4f + 8f * density * scale + label.textSize
+            val unit = glyphHeight / FORWARD_VIEWPORT
+            val glyph = canvas.save()
+            canvas.translate(cx, cy)
+            canvas.scale(if (left) -unit else unit, unit)
+            canvas.translate(-FORWARD_VIEWPORT / 2f, -FORWARD_VIEWPORT / 2f)
+            for (order in 0 until 2) {
+                val lit = if (moving) ((phase * 2f) - order).let { if (it in 0f..1f) 1f - it else 0f } else 1f
+                chevron.alpha = (0x80 + 0x7F * lit).roundToInt().coerceIn(0, 255)
+                canvas.drawPath(triangles[order], chevron)
             }
+            canvas.restoreToCount(glyph)
             canvas.drawText(text, cx, baseline, label)
         }
     }
@@ -477,9 +791,37 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             animate().alpha(0f).setDuration(FADE_MS).withEndAction { visibility = GONE }.start()
         }
 
+        /** The part of the level over 100 per cent: yellow, so a lift above the device's maximum is not read as plain volume. */
+        private val boostFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = BOOST_COLOUR }
+
+        /** 0 is the plain white figure and icon, 1 the yellow one; moves over [VolumeWarning.CROSSFADE_MS] as the level passes 100. */
+        private var yellowMix = 0f
+        private var mixAnimator: ValueAnimator? = null
+
+        /** The figure's and the icon's colour now: the white and the yellow, [yellowMix] of the way. */
+        val inkColour: Int get() = android.animation.ArgbEvaluator().evaluate(yellowMix, Color.WHITE, BOOST_COLOUR) as Int
+
+        private fun mixTo(target: Float, animate: Boolean) {
+            mixAnimator?.cancel()
+            val ms = VolumeWarning.crossfadeMs(Motion.reduced || !systemAnimatorsEnabled(context))
+            if (!animate || ms == 0 || yellowMix == target) {
+                yellowMix = target
+                return
+            }
+            mixAnimator = ValueAnimator.ofFloat(yellowMix, target).apply {
+                duration = ms.toLong()
+                addUpdateListener { yellowMix = it.animatedValue as Float; invalidate() }
+                start()
+            }
+        }
+
         fun show(value: Float, isBrightness: Boolean) {
-            fraction = value.coerceIn(0f, 1f)
+            // Volume goes on to 2 (200 per cent) once the boost is in play; brightness ends at 1.
+            fraction = if (value.isNaN()) 0f else value.coerceIn(0f, if (isBrightness) 1f else 2f)
             brightness = isBrightness
+            // Yellow exactly above 100 (101 and up), crossfaded; a gauge that was away comes up in its colour.
+            mixTo(if (!isBrightness && VolumeWarning.isAbove(VolumeWarning.percentOfLevel(fraction))) 1f else 0f, animate = visibility == VISIBLE && alpha > 0.5f)
+            contentDescription = if (isBrightness) null else L.playerVolumePercent(Translator.messages.formatter.scalePercent((fraction * 100).roundToInt()))
             removeCallbacks(hide)
             animate().cancel()
             alpha = 1f
@@ -498,8 +840,15 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             val barHalf = 3f * density
             rect.set(w / 2 - barHalf, top, w / 2 + barHalf, bottom)
             canvas.drawRoundRect(rect, barHalf, barHalf, track)
-            rect.top = bottom - (bottom - top) * fraction
+            rect.top = bottom - (bottom - top) * fraction.coerceAtMost(1f)
             canvas.drawRoundRect(rect, barHalf, barHalf, fill)
+            val boosted = VolumeWarning.isAbove(VolumeWarning.percentOfLevel(fraction)) && fraction > 1f
+            if (boosted) {
+                // The boost over 100 per cent rises inside the full bar, wide as the bar, in amber.
+                rect.top = bottom - (bottom - top) * (fraction - 1f)
+                canvas.drawRoundRect(rect, barHalf, barHalf, boostFill)
+            }
+            text.color = inkColour
             canvas.drawText(Translator.messages.formatter.number((fraction * 100).roundToInt()), w / 2, 20f * density, text)
             val iconRes = when {
                 brightness -> R.drawable.ic_brightness
@@ -511,7 +860,7 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
                 val left = ((w - s) / 2).roundToInt()
                 val iconTop = (h - 8f * density - s).roundToInt()
                 icon.setBounds(left, iconTop, left + s, iconTop + s)
-                icon.setTint(Color.WHITE)
+                icon.setTint(inkColour)
                 icon.draw(canvas)
             }
         }
@@ -636,8 +985,15 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
             addView(tickView, LayoutParams(dp(22f), dp(22f)).apply { marginEnd = dp(10f) })
             addView(label, LayoutParams(wrap, wrap).apply { marginEnd = dp(8f) })
             addView(button, LayoutParams(wrap, wrap))
-            layoutParams = FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
-                .apply { bottomMargin = dp(OFFER_BOTTOM_DP) }
+            // A phone puts it under the top bar (T5): low in the picture it stood over the transport buttons
+            // and the bar while the row was up. A television keeps the foot, where its focused button is.
+            layoutParams = if (com.tmplayer.data.FormFactor.isTv(context)) {
+                FrameLayout.LayoutParams(wrap, wrap, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+                    .apply { bottomMargin = dp(OFFER_BOTTOM_DP) }
+            } else {
+                FrameLayout.LayoutParams(wrap, wrap, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                    .apply { topMargin = dp(OFFER_TOP_DP) }
+            }
             // The pill takes its own touches; the picture's gestures never see them.
             isClickable = true
         }
@@ -705,6 +1061,14 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
 
     private companion object {
         const val FADE_MS = 300L
+
+        /** Yellow for the volume above 100 per cent ([VolumeWarning.YELLOW_ARGB]): the bar's upper part, the figure and the icon. */
+        const val BOOST_COLOUR = VolumeWarning.YELLOW_ARGB.toInt()
+        const val WARNING_YELLOW = BOOST_COLOUR
+
+        /** The gauge's width, and the widest the warning line grows before it wraps. */
+        const val GAUGE_WIDTH_DP = 36f
+        const val WARNING_MAX_DP = 280f
         const val NOTE_MS = 900L
 
         /** How long the zoom's figure stays after the fingers lift: long enough to reach for it. */
@@ -714,13 +1078,71 @@ class PlayerFeedback(private val root: FrameLayout, insertBelow: View?) {
         const val TICK_MS = 260L
         const val OFFER_BOTTOM_DP = 148f
 
+        /** Under the phone's top bar (its title block ends near 78 dp). */
+        const val OFFER_TOP_DP = 88f
+
+        /** The shape chip stands at the same height, to the left, clear of the offer in the middle. */
+        const val SHAPE_CHIP_TOP_DP = 88f
+
+        /** How long the chip stays after the shape is chosen with the row down. */
+        const val SHAPE_FLASH_MS = 4_000L
+
         /** What the offer leaves of the screen's width for its text: the button, the padding and a margin. */
         const val OFFER_SIDE_ROOM_DP = 160f
         const val SPINNER_DELAY_MS = 400L
-        const val WAVE_MS = 650L
         const val CHEVRON_CYCLE_MS = 750L
+
+        /** The jump glyph (Hugeicons Forward02, @hugeicons/core-free-icons 4.3.5, MIT): its box in dp, viewport, stroke and paths. */
+        const val GLYPH_DP = 40f
+        const val FORWARD_VIEWPORT = 24f
+        const val FORWARD_STROKE = 1.75f
+        const val FORWARD_LEFT = "M11.8371 12.9178C11.5547 13.6884 10.7014 14.3047 8.99482 15.5372C6.66769 17.218 5.50413 18.0583 4.5312 17.9969C3.78818 17.9499 3.09758 17.6007 2.62232 17.0315C2 16.2863 2 14.8575 2 12C2 9.14246 2 7.71369 2.62232 6.96846C3.09758 6.39933 3.78818 6.0501 4.5312 6.00315C5.50413 5.94167 6.66769 6.78203 8.99482 8.46275C10.7014 9.6953 11.5547 10.3116 11.8371 11.0822C12.0543 11.675 12.0543 12.325 11.8371 12.9178Z"
+        const val FORWARD_RIGHT = "M21.8371 12.9178C21.5547 13.6884 20.7014 14.3047 18.9948 15.5372C16.6677 17.218 15.5041 18.0583 14.5312 17.9969C13.7882 17.9499 13.0976 17.6007 12.6223 17.0315C12 16.2863 12 14.8575 12 12C12 9.14246 12 7.71369 12.6223 6.96846C13.0976 6.39933 13.7882 6.0501 14.5312 6.00315C15.5041 5.94167 16.6677 6.78203 18.9948 8.46275C20.7014 9.6953 21.5547 10.3116 21.8371 11.0822C22.0543 11.675 22.0543 12.325 21.8371 12.9178Z"
+        const val TV_SCALE = 1.4f
+        const val SHADOW_DP = 3f
+        const val SHADOW_DY_DP = 1f
+        const val SHADOW_COLOUR = 0x80000000.toInt()
         const val LINGER_MS = 1_000L
         const val SCRUB_LINGER_MS = 400L
         const val SIDE_MARGIN_DP = 40f
+
+        /** The rail's steps the finger is not on. */
+        const val RAIL_DIM = 0.45f
     }
+}
+
+/**
+ * The figure under a jump's chevrons: the run's total, and for a held key past its first stretch
+ * the pace after it, the glyph pointing the way the jump goes and the figure as the speed menu
+ * writes it ("40 seconds   ▶▶ 3x"). The timeline runs left to right in every language, so back is
+ * always the left-pointing glyph.
+ */
+internal fun seekLabel(seconds: Long, pace: Float, back: Boolean): String {
+    val total = L.playerSeekSecondsShort(seconds)
+    if (pace <= 1f) return total
+    val glyph = if (back) "◀◀" else "▶▶"
+    return "$total   $glyph ${TouchPrefs.holdLabel(pace)}"
+}
+
+/**
+ * How far above the middle of the screen the text pill stands (T5). The play disc is 72 dp (88 on a
+ * tablet) and sits on the middle, so half of it, a gap and half of the pill's own height clears it;
+ * a short window (a phone held sideways is about 360 dp) takes at most 30 per cent of its height,
+ * so the pill never rides up under the top bar.
+ */
+internal object NoteLift {
+    /** Half the largest disc (44), the gap (14) and half the pill (20), in dp. */
+    const val CLEAR_DP = 78f
+
+    /** The share of the window's height the lift may take. */
+    const val MAX_SHARE = 0.3f
+
+    fun dp(windowHeightDp: Float): Float =
+        if (windowHeightDp <= 0f) CLEAR_DP else minOf(CLEAR_DP, windowHeightDp * MAX_SHARE)
+}
+
+/** When the "Stretched. Tap to reset" chip shows (T5). */
+internal object ShapeChip {
+    /** Up while the shape bends the picture and the row is up, or for a moment after the shape was chosen. */
+    fun visible(distorted: Boolean, controlsUp: Boolean, justChosen: Boolean): Boolean = distorted && (controlsUp || justChosen)
 }

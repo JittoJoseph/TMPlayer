@@ -16,7 +16,8 @@ class ChatsGateTest {
         listComplete: Boolean = true,
         total: Int = 40,
         waitedOut: Boolean = false,
-    ) = ChatsGate.decide(mode, setupPending, kidsLocked, chatsLoaded, listComplete, total, waitedOut)
+        waived: Boolean = false,
+    ) = ChatsGate.decide(mode, setupPending, kidsLocked, chatsLoaded, listComplete, total, waitedOut, waived)
 
     @Test
     fun `an unanswered account with enough chats is asked`() {
@@ -56,6 +57,17 @@ class ChatsGateTest {
     }
 
     @Test
+    fun `going on without choosing lets the app through, waiting or not`() {
+        assertEquals(ChatsGate.Move.None, decide(waived = true))
+        assertEquals(ChatsGate.Move.None, decide(waived = true, chatsLoaded = false))
+        // The waiver is in memory only and a sign out clears it.
+        ChatsGate.waive()
+        assertTrue(ChatsGate.waived.value)
+        ChatsGate.clearWaiver()
+        assertFalse(ChatsGate.waived.value)
+    }
+
+    @Test
     fun `too few chats are not asked about and nothing is written for them`() {
         assertEquals(ChatsGate.Move.None, decide(total = 0))
         assertEquals(ChatsGate.Move.None, decide(total = ChatsGate.MIN_CHATS - 1))
@@ -74,5 +86,29 @@ class ChatsGateTest {
         assertFalse(ChatsGate.up(ChatsGate.Move.None))
         assertTrue(ChatsGate.up(ChatsGate.Move.Wait))
         assertTrue(ChatsGate.up(ChatsGate.Move.Show))
+    }
+
+    @Test
+    fun `a gate that was answered gives the next sign in a new picker run`() {
+        var run = ChatsGate.Run(-1, shown = false)
+        run = ChatsGate.advance(run, ChatsGate.Move.None)
+        assertEquals("nothing shown yet, nothing moves", ChatsGate.Run(-1, false), run)
+        run = ChatsGate.advance(run, ChatsGate.Move.Wait)
+        run = ChatsGate.advance(run, ChatsGate.Move.Show)
+        assertEquals("shown keeps the run, so a rotation keeps the ticks", ChatsGate.Run(-1, true), run)
+        run = ChatsGate.advance(run, ChatsGate.Move.Show)
+        assertEquals(ChatsGate.Run(-1, true), run)
+        run = ChatsGate.advance(run, ChatsGate.Move.None)
+        assertEquals("answered: the next gate is another model", ChatsGate.Run(-2, false), run)
+        run = ChatsGate.advance(run, ChatsGate.Move.None)
+        assertEquals(ChatsGate.Run(-2, false), run)
+        run = ChatsGate.advance(ChatsGate.advance(run, ChatsGate.Move.Show), ChatsGate.Move.None)
+        assertEquals("a second sign in and answer moves on again", ChatsGate.Run(-3, false), run)
+    }
+
+    @Test
+    fun `a short wait while the gate is up keeps its run`() {
+        val shown = ChatsGate.Run(-1, shown = true)
+        assertEquals(shown, ChatsGate.advance(shown, ChatsGate.Move.Wait))
     }
 }

@@ -1,8 +1,10 @@
 package com.tmplayer.ui.settings
 
 import com.tmplayer.ui.components.keepTopInSight
+import com.tmplayer.ui.components.rememberMoved
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -18,18 +20,19 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.TopAppBar
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -45,6 +48,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.testTag
+import com.tmplayer.ui.components.liveMessage
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -66,6 +71,7 @@ import com.tmplayer.ui.about.About
 import com.tmplayer.ui.components.AppLogo
 import com.tmplayer.ui.components.PhonePad
 import com.tmplayer.ui.components.isTouch
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
@@ -96,17 +102,25 @@ fun AboutScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val touch = isTouch()
     var qr by remember { mutableStateOf<About.Link?>(null) }
-    var supporting by remember { mutableStateOf(false) }
     var coffee by remember { mutableStateOf(false) }
     val supporter by remember { com.tmplayer.data.SettingsStore(context).supportCounters }
         .collectAsState(initial = com.tmplayer.data.SupportReminder.Counters())
+    // The sponsor sheet and medal (S3a, a dialog on a television since S4c); null where the shell is not drawn.
+    val sponsor = com.tmplayer.ui.sponsor.LocalSponsor.current
+    val supportShown = com.tmplayer.ui.about.rememberSupportGroupShown()
     val first = remember { FocusRequester() }
+    // The rows that open a dialog, which the remote goes back to when it closes (WP-15).
+    val coffeeRow = remember { FocusRequester() }
+    val openSponsor = sponsor?.let { com.tmplayer.ui.sponsor.rememberSponsorRowOpen(it, coffeeRow, tv = !touch) }
+    val linkRows = remember { HashMap<String, FocusRequester>() }
     val insets = WindowInsets.safeDrawing.asPaddingValues()
     val open = { link: About.Link -> if (!openLink(context, link.url)) qr = link }
 
+    val aboutState = rememberLazyListState()
     val list: @Composable () -> Unit = {
         LazyColumn(
-            Modifier
+            state = aboutState,
+            modifier = Modifier
                 .fillMaxSize()
                 .then(
                     if (touch) {
@@ -117,14 +131,30 @@ fun AboutScreen(onBack: () -> Unit) {
                 )
                 .padding(horizontal = if (touch) PhonePad.Side else Tv.SafeH),
             contentPadding = PaddingValues(
-                top = if (touch) 4.dp else Tv.SafeV,
+                // A television's list starts under the pinned header, which owns the safe area's top.
+                top = 4.dp,
                 bottom = if (touch) insets.calculateBottomPadding() + 32.dp else 40.dp,
             ),
             verticalArrangement = Arrangement.spacedBy(if (touch) 0.dp else 10.dp),
         ) {
             item { Masthead() }
+            if (sponsor != null) {
+                // "I already support" only changes the row's heading: no badge, no medal, no perk.
+                val gave = supporter.supporter
+                if (sponsor.available) {
+                    item(key = "sponsor") {
+                        ActionRow(
+                            title = if (gave) About.SUPPORT_THANKS_TITLE else About.SUPPORT_TITLE,
+                            subtitle = s.supportPlaceCard,
+                            icon = TmIcons.Favorite,
+                            modifier = Modifier.focusRequester(coffeeRow),
+                            onClick = openSponsor ?: sponsor::openFromSettings,
+                        )
+                    }
+                }
+            }
 
-            About.groups(Updates.installedVersion, supporter = supporter.supporter).forEachIndexed { index, group ->
+            About.groups(Updates.installedVersion, support = supportShown, supporter = supporter.supporter).forEachIndexed { index, group ->
                 item { SectionTitle(group.title) }
                 group.note?.let { note ->
                     item {
@@ -158,16 +188,20 @@ fun AboutScreen(onBack: () -> Unit) {
                         )
                     }
                 }
-                // Buy Me a Coffee first and in its own yellow, then GitHub Sponsors, then the
-                // codes and the page that lists every way to help.
+                // Buy Me a Coffee first, then GitHub Sponsors, then the codes and the page that lists
+                // every way to help. A phone has BMC's own yellow button; a television has the same
+                // row as the others, with the cup on a yellow tile (nothing on a remote grows, WP-03).
                 if (group.support) {
-                    item {
-                        CoffeeButton(
-                            onClick = { if (touch) open(About.Link(s.supportBuyCoffee, "", About.COFFEE)) else coffee = true },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = if (touch) 16.dp else 0.dp, vertical = 8.dp),
-                        )
+                    // On a phone the sponsor sheet above carries Buy Me a Coffee.
+                    if (sponsor == null) item {
+                        if (touch) {
+                            CoffeeButton(
+                                onClick = { open(About.Link(s.supportBuyCoffee, "", About.COFFEE)) },
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        } else {
+                            CoffeeRow(onClick = { coffee = true }, modifier = Modifier.focusRequester(coffeeRow))
+                        }
                     }
                     item {
                         ActionRow(
@@ -178,22 +212,14 @@ fun AboutScreen(onBack: () -> Unit) {
                         )
                     }
                 }
-                // Both support links as codes on one screen, to scan from any device.
-                if (group.support) {
-                    item {
-                        ActionRow(
-                            title = s.aboutSupportQr,
-                            subtitle = s.aboutSupportQrDetail,
-                            icon = TmIcons.Favorite,
-                            onClick = { supporting = true },
-                        )
-                    }
-                }
+                // No Support QR row here (WP-08): Settings has one Support row, and its dialog shows the codes.
                 items(group.links, key = { it.url + it.title }) { link ->
                     ActionRow(
                         title = link.title,
                         subtitle = link.detail,
                         icon = iconFor(group.title),
+                        service = link.service,
+                        modifier = if (touch) Modifier else Modifier.focusRequester(linkRows.getOrPut(link.url) { FocusRequester() }),
                         onClick = { open(link) },
                     )
                 }
@@ -202,37 +228,49 @@ fun AboutScreen(onBack: () -> Unit) {
     }
 
     if (touch) {
-        // Its name along the top beside the round Back, as on every other page of Settings.
-        val scroll = androidx.compose.material3.TopAppBarDefaults.enterAlwaysScrollBehavior()
+        // Its name in a fixed header beside Back, as on every other page of Settings.
+        val moved = aboutState.rememberMoved()
         Box(Modifier.fillMaxSize()) {
             Scaffold(
-                modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
-                topBar = { com.tmplayer.ui.components.FloatingPageTitle({ M3Text(s.aboutTitle) }, scroll) },
+                topBar = {
+                    com.tmplayer.ui.components.PageHeader(
+                        { M3Text(s.aboutTitle, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                        TmIcons.ArrowBack,
+                        s.aboutBackToSettings,
+                        onBack,
+                        scrolled = moved,
+                    )
+                },
             ) { padding ->
                 Box(Modifier.fillMaxSize().padding(padding)) { list() }
             }
-            com.tmplayer.ui.components.FloatingBackButton(
-                TmIcons.ArrowBack,
-                s.aboutBackToSettings,
-                onBack,
-                Modifier.align(androidx.compose.ui.Alignment.TopStart),
-            )
         }
     } else {
-        list()
+        // Settings' pinned header (WP-07), outside the list, so a focused row never scrolls under
+        // it and the screen reads as part of Settings.
+        androidx.compose.foundation.layout.Column(Modifier.fillMaxSize()) {
+            Box(Modifier.padding(start = Tv.SafeH, end = Tv.SafeH, top = Tv.SafeV)) {
+                SettingsHeader(title = s.settingsTitle, crumb = s.aboutTitle)
+            }
+            // The padding is outside the list, so its viewport and clip end at the safe line: the last row
+            // is never in the bottom overscan margin (contentPadding would let it draw there).
+            Box(Modifier.fillMaxWidth().weight(1f).padding(bottom = Tv.SafeV)) { list() }
+        }
         // A frame first: the row is a lazy item, composed only once the list has been measured.
         LaunchedEffect(Unit) {
             withFrameNanos { }
-            runCatching { first.requestFocus() }
+            val _ = runCatching { first.requestFocus() }
         }
     }
 
-    if (supporting) SupportDialog(from = "about", onClose = { supporting = false })
-    if (coffee) CoffeeDialog(supporter, asking = false, onLater = { coffee = false }, onNever = { coffee = false })
+    val scope = rememberCoroutineScope()
+    val coffeeDone = { coffee = false; if (!touch) scope.launch { coffeeRow.settle() } }
+    if (coffee) CoffeeDialog(supporter, asking = false, onLater = coffeeDone, onNever = coffeeDone)
 
     qr?.let { link ->
         LinkQrDialog(url = link.url, what = link.title.replaceFirstChar { it.lowercase() }.let { s.aboutLinkQrWhat(it) }) {
             qr = null
+            if (!touch) scope.launch { linkRows[link.url]?.settle() }
         }
     }
 }
@@ -260,11 +298,37 @@ private fun Masthead() {
                 size = if (touch) com.tmplayer.ui.components.BrandSize.Medium else com.tmplayer.ui.components.BrandSize.Large,
                 modifier = Modifier.padding(bottom = 8.dp),
             )
+            // The version is the copy target on a touch screen (WP-104); on a television the About
+            // page is read, and the account menu's footer is where OK copies it.
+            val info = com.tmplayer.ui.components.rememberVersionInfo()
+            val copier = com.tmplayer.ui.components.rememberVersionCopier(info)
             Text(
-                "${s.settingsVersion} ${Updates.installedVersion}",
+                if (copier.copied) s.aboutVersionCopied else "${s.settingsVersion} ${com.tmplayer.data.VersionLine.shown(info.version)}",
                 style = if (touch) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
                 color = Tone.text,
+                modifier = Modifier
+                    .then(
+                        if (touch) {
+                            Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable(role = androidx.compose.ui.semantics.Role.Button, onClickLabel = s.aboutVersionCopy, onClick = copier::copy)
+                                .wrapContentHeight(Alignment.CenterVertically)
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .liveMessage()
+                    .testTag(com.tmplayer.ui.components.VERSION_FOOTER_TAG),
             )
+            val state = com.tmplayer.ui.components.rememberVersionState()
+            com.tmplayer.ui.components.versionStateText(state)?.let { words ->
+                Text(
+                    words,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (state is com.tmplayer.data.VersionState.Available) Tone.caution else Tone.muted,
+                    modifier = Modifier.testTag(com.tmplayer.ui.components.VERSION_NOTE_TAG),
+                )
+            }
             Text(
                 s.aboutBuildLine(BuildConfig.VERSION_CODE.toString(), About.LICENCE),
                 style = MaterialTheme.typography.bodyMedium,
@@ -327,7 +391,7 @@ private fun NoticesScreen(onBack: () -> Unit) {
                                 true
                             }
                             .focusable(interactionSource = interactions)
-                            .focusRing(focused, RoundedCornerShape(Corner.Large))
+                            .focusRing(focused, RoundedCornerShape(Corner.Large), filled = false)
                     },
                 )
                 .padding(horizontal = if (touch) PhonePad.Side + 16.dp else Tv.SafeH),
@@ -357,7 +421,7 @@ private fun NoticesScreen(onBack: () -> Unit) {
                     title = { M3Text(s.aboutNotices) },
                     navigationIcon = {
                         com.tmplayer.ui.components.IconTip(s.aboutBackToAbout, side = com.tmplayer.ui.components.TipSide.Below) {
-                            IconButton(onClick = onBack) {
+                            PressIconButton(onClick = onBack) {
                                 M3Icon(TmIcons.ArrowBack, contentDescription = s.aboutBackToAbout)
                             }
                         }
@@ -371,7 +435,7 @@ private fun NoticesScreen(onBack: () -> Unit) {
         list()
         LaunchedEffect(Unit) {
             withFrameNanos { }
-            runCatching { page.requestFocus() }
+            val _ = runCatching { page.requestFocus() }
         }
     }
 }

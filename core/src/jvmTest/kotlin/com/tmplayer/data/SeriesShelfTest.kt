@@ -56,6 +56,14 @@ class SeriesShelfTest {
     }
 
     @Test
+    fun `episodes numbered in front of the title group into one show`() {
+        val names = (1..6).map { "Ep-0$it S2 Harbour Notes [Multi] [HDRip 1080p].mkv" }
+        val show = shows(SeriesShelf.arrange(names.reversed().map { video(it) })).single()
+        assertEquals(listOf(1, 2, 3, 4, 5, 6), show.episodes.map { it.episode })
+        assertTrue(files(SeriesShelf.arrange(names.map { video(it) })).isEmpty())
+    }
+
+    @Test
     fun `every way of writing one show lands on the same key`() {
         val key = SeriesShelf.keyOf("Harbour Notes")
         assertEquals("harbour notes", key)
@@ -219,15 +227,15 @@ class SeriesShelfTest {
     @Test
     fun `a bare E number without an established show stays a file, and one word never joins`() {
         val items = listOf(
-            video("Harbour E05.mkv"),
+            video("Harbour E05 Lighthouse.mkv"),
             video("Harbour Notes S01E01.mkv"),
             video("Harbour Notes S01E02.mkv"),
             video("Harbour Ep 3.mkv"),
-            video("Kitchen Journal E04.mkv"),
+            video("Kitchen Journal E04 Pasta Night.mkv"),
         )
         val entries = SeriesShelf.arrange(items)
         assertEquals(listOf(1, 2), shows(entries).single().episodes.map { it.episode })
-        assertEquals(listOf("Harbour E05.mkv", "Harbour Ep 3.mkv", "Kitchen Journal E04.mkv"), files(entries))
+        assertEquals(listOf("Harbour E05 Lighthouse.mkv", "Harbour Ep 3.mkv", "Kitchen Journal E04 Pasta Night.mkv"), files(entries))
     }
 
     @Test
@@ -379,7 +387,7 @@ class SeriesShelfTest {
         assertEquals(2, tiles.size)
         val film = tiles.first()
         assertEquals(listOf(large.id, small.id), film.versions.map { it.id })
-        assertEquals("Night Train (2019)", SeriesShelf.filmTitle(film))
+        assertEquals("Night Train", SeriesShelf.filmTitle(film))
         assertTrue(tiles[1].versions.isEmpty())
     }
 
@@ -388,5 +396,65 @@ class SeriesShelfTest {
         val entries = SeriesShelf.arrange(listOf(video("Lecture.mp4"), video("Lecture.mp4")))
         assertEquals(2, entries.size)
         assertTrue(entries.filterIsInstance<ShelfEntry.File>().all { it.item.versions.isEmpty() })
+    }
+
+    /** The Die Bergretter chat (2026-11-07): "S08 E06b" files were loose tiles beside the series card. */
+    @Test
+    fun `the halves of a split episode join the series as rows of their own`() {
+        val names = listOf(
+            "Die Bergretter - S08 E04a - Der Termin Teil 1.mp4",
+            "Die Bergretter - S08 E04b - Der Termin Teil 2.mp4",
+            "Die Bergretter - S08 E05.mp4",
+            "Die Bergretter - S08 E06b - Schneeblind Teil 2.mp4",
+            "Die Bergretter - S08 E06a - Schneeblind Teil 1.mp4",
+        ).map { video(it) }
+        val entries = SeriesShelf.arrange(names)
+        assertEquals(emptyList<String>(), files(entries))
+        val series = shows(entries).single()
+        val season = series.seasons.single()
+        assertEquals(listOf("S08E04a", "S08E04b", "S08E05", "S08E06a", "S08E06b"), season.episodes.map { it.code })
+        // The halves are not copies of one episode: each keeps its own file.
+        assertEquals(listOf(1, 1, 1, 1, 1), season.episodes.map { it.copies.size })
+        assertFalse(season.episodes[0].sameAs(season.episodes[1]))
+        // A letter that is no half stays out of the code: a codec after the number is not one.
+        assertNull(MediaName.parse("Show.S01E02x264.mkv").episodePart)
+        assertEquals(2, MediaName.parse("Show - S08 E06b.mp4").episodePart)
+        assertNull(MediaName.parse("Show - S08 E06.mp4").episodePart)
+    }
+
+    /** The same film written with and without its accent is one film (2026-11-07, "Am\u00e9lie" and "Amelie"). */
+    @Test
+    fun `a film's accent does not make two tiles`() {
+        val a = video("Am\u00e9lie 2001 1080p BluRay.mkv", size = 2L * 1024 * 1024 * 1024)
+        val b = video("Amelie 2001 720p BluRay.mkv", size = 1L * 1024 * 1024 * 1024)
+        assertEquals(SeriesShelf.sameVideoKey(a), SeriesShelf.sameVideoKey(b))
+        assertEquals(1, files(SeriesShelf.arrange(listOf(a, b))).size)
+        assertEquals("amelie", SeriesShelf.foldAccents("am\u00e9lie"))
+        // Another script is left alone.
+        assertEquals("\u0b87\u0b9f\u0bbf\u0baf\u0b9f\u0bcd", SeriesShelf.foldAccents("\u0b87\u0b9f\u0bbf\u0baf\u0b9f\u0bcd"))
+    }
+
+    @Test
+    fun `a group is asked by its standing title after its cover, capped at three more`() {
+        val standing = video("India's Got Latent S02E10 720p.mkv")
+        val cover = video("Indias Got Latent S02E09 720p.mkv")
+        val series = shows(SeriesShelf.arrange(listOf(cover, standing))).single()
+        assertEquals(cover.id, series.cover.id)
+        val asks = SeriesShelf.asks(series)
+        assertEquals(1, asks.size)
+        assertEquals("India's Got Latent", MediaName.parse(asks.single().name).title)
+        assertEquals(10, MediaName.parse(asks.single().name).episode)
+    }
+
+    @Test
+    fun `a group that spells its title one way, or is huge or empty, asks little`() {
+        val one = shows(SeriesShelf.arrange((1..6).map { video("Harbour.Notes.S01E0$it.720p.mkv") })).single()
+        assertTrue(SeriesShelf.asks(one).isEmpty())
+        val spellings = listOf("Harbour Notes", "Harbour-Notes", "Harbor Notes", "Harbour Note", "Harbours Notes", "Harbour Notess")
+        val many = (1..300).map { video("${spellings[it % spellings.size]}.S01E${it.toString().padStart(3, '0')}.720p.mkv") }
+        val series = shows(SeriesShelf.arrange(many)).firstOrNull()
+        if (series != null) assertTrue(SeriesShelf.asks(series).size <= SeriesShelf.MAX_MEMBER_ASKS + 1)
+        assertTrue(SeriesShelf.asks(Series("k", "", emptyList())).isEmpty())
+        assertTrue(SeriesShelf.asks(Series("k", "   ", listOf(SeriesSeason(1, emptyList())))).isEmpty())
     }
 }

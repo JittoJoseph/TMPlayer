@@ -1,0 +1,98 @@
+name: Linux natives for glibc 2.35
+description: >
+  Builds the TDLib and libmpv libraries that let the desktop AppImage and tarball run on glibc 2.35
+  (Ubuntu 22.04 and newer, issue #30), or restores them from the cache, checks every file against
+  natives/linux-2-35/PINS.txt and sets TMPLAYER_LINUX_NATIVES for the steps after it, which is what
+  desktop/build.gradle.kts reads. Call it before the desktop-linux action (desktop-check.yml and release.yml).
+  The build runs scripts/build-tdlib-linux.sh and scripts/build-mpv-linux-2-35.sh, which use podman
+  and an Ubuntu 22.04 image pinned by digest. TDLib and libmpv are cached apart, each keyed by its
+  own recipe (its natives/ folder and its script), so a cold build (about 20 minutes for TDLib on a
+  4 core runner) happens only when that recipe changes.
+
+inputs:
+  jobs:
+    description: Parallel compile jobs. Each TDLib job can take 2 to 3 GB of memory.
+    required: false
+    default: "4"
+
+outputs:
+  dir:
+    description: The folder that holds tdlib/ and mpv/
+    value: ${{ steps.where.outputs.dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Where the natives go
+      id: where
+      shell: bash
+      run: echo "dir=$HOME/.cache/tmplayer-natives" >> "$GITHUB_OUTPUT"
+
+    # Two caches, each keyed by its own recipe and saved as soon as its build passes: a run that
+    # builds TDLib (about 20 minutes) and then fails on libmpv's downloads keeps TDLib for the next
+    # run, which used to start from nothing (release run 48403540151, 2026-12-10). PINS.txt is left
+    # out of the keys on purpose: a hash edited without a recipe change must fail the check below,
+    # not rebuild.
+    - name: Restore TDLib
+      id: tdlib
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/tmplayer-natives/tdlib/libtdjsonjava.so
+        key: linux-natives-2-35-tdlib-${{ runner.os }}-${{ hashFiles('natives/tdlib-linux/**', 'scripts/build-tdlib-linux.sh') }}
+
+    - name: Restore libmpv
+      id: mpv
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/tmplayer-natives/mpv/lib*
+        key: linux-natives-2-35-mpv-${{ runner.os }}-${{ hashFiles('natives/mpv-linux/**', 'scripts/build-mpv-linux-2-35.sh') }}
+
+    - name: Make sure podman is there
+      if: steps.tdlib.outputs.cache-hit != 'true' || steps.mpv.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        # GitHub's Ubuntu images carry it; the install is for a runner image that does not.
+        command -v podman >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq podman; }
+        podman --version
+
+    - name: Build TDLib for glibc 2.35
+      if: steps.tdlib.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        JOBS: ${{ inputs.jobs }}
+      run: scripts/build-tdlib-linux.sh --no-smoke
+
+    - name: Save TDLib
+      if: steps.tdlib.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/tmplayer-natives/tdlib/libtdjsonjava.so
+        key: ${{ steps.tdlib.outputs.cache-primary-key }}
+
+    - name: Build libmpv and its libraries for glibc 2.35
+      if: steps.mpv.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        JOBS: ${{ inputs.jobs }}
+      run: scripts/build-mpv-linux-2-35.sh
+
+    - name: Save libmpv
+      if: steps.mpv.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/tmplayer-natives/mpv/lib*
+        key: ${{ steps.mpv.outputs.cache-primary-key }}
+
+    # The same check Gradle makes when it swaps the files into the jars, here first so a stale pin
+    # fails in a step that names it. After a rebuild it also proves the build is byte for byte the
+    # one the pins describe.
+    - name: Check the files against the pins
+      shell: bash
+      run: |
+        dir="${{ steps.where.outputs.dir }}"
+        awk '!/^#/ && NF { print $1 "  " $2 }' natives/linux-2-35/PINS.txt | sort -u > "$RUNNER_TEMP/linux-natives.sha256"
+        if ! (cd "$dir" && sha256sum -c "$RUNNER_TEMP/linux-natives.sha256"); then
+          echo "::error::The Linux natives do not match natives/linux-2-35/PINS.txt. If the recipe under natives/ or the build scripts changed on purpose, build them (scripts/build-tdlib-linux.sh, scripts/build-mpv-linux-2-35.sh) and copy the new hashes into the pins file."
+          exit 1
+        fi
+        echo "TMPLAYER_LINUX_NATIVES=$dir" >> "$GITHUB_ENV"

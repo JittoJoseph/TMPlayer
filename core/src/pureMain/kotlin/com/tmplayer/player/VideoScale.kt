@@ -35,7 +35,7 @@ enum class VideoScale(val resizeMode: Int, private val labelText: () -> String, 
 
     val label: String get() = labelText()
 
-    /** A fixed shape, kept for this player only; the first three are kept across videos. */
+    /** A fixed shape (a ratio) rather than one of the first three. See [SeriesShape] for how long a pick holds. */
     val fixed: Boolean get() = ratio != null
 
     /** The step a pinch moves along: the first three only, a pinch is about filling the screen. */
@@ -45,6 +45,15 @@ enum class VideoScale(val resizeMode: Int, private val labelText: () -> String, 
     }
 
     fun next(): VideoScale = entries[(ordinal + 1) % entries.size]
+
+    /**
+     * True where the picture no longer keeps its own shape: Stretch and every fixed ratio. A phone
+     * says so with a chip ("Stretched, tap to reset") while one is in force (T5).
+     */
+    val distorts: Boolean get() = this == Stretch || ratio != null
+
+    /** The shape after the screen turned: upright, a distorting shape goes back to Original, since it bent the picture most there. */
+    fun afterTurn(portrait: Boolean): VideoScale = if (portrait && distorts) Fit else this
 
     /**
      * The picture's size, in pixels, drawn this way in a [boxWidth] by [boxHeight] box, for a
@@ -83,8 +92,5 @@ enum class VideoScale(val resizeMode: Int, private val labelText: () -> String, 
         /** By name, so a stop added or reordered later cannot move everybody's saved choice. */
         fun from(stored: String?): VideoScale =
             entries.firstOrNull { it.name == stored } ?: Fit
-
-        /** The shape a new player starts on: a fixed shape is never carried to another video. */
-        fun remembered(stored: String?): VideoScale = from(stored).takeUnless { it.fixed } ?: Fit
     }
 }

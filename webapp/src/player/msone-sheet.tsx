@@ -9,7 +9,9 @@ import { createSignal, For, Match, onCleanup, onMount, Show, Switch } from 'soli
 import { t } from '../i18n'
 import { stateLine } from '../msoneFlag'
 import { PhoneSheet, variant } from './sheets'
+import { ServiceBadge } from '../ui/ServiceBadge'
 import { download, health, keptHits, knownHealth, search, type Ask, type Failure, type Health, type Hit } from './msone'
+import { dot } from '../ui/dot'
 
 /** What the search asks about the video: its cleaned title and year, and the episode it is. */
 export interface MsoneTarget extends Ask {
@@ -44,7 +46,7 @@ function failureLine(f: Failure): string | null {
  * The track's name, as the apps write it: "Malayalam · MSone" (online.track_label). A browser
  * without Intl.DisplayNames (the TV build's oldest engines) gets "Subtitles by MSone".
  */
-function trackLabel(): string {
+export function trackLabel(): string {
     try {
         const language = new Intl.DisplayNames(['en'], { type: 'language' }).of('ml')
         if (language && language !== 'ml') return t('online.track_label', { language, provider: 'MSone' })
@@ -55,13 +57,13 @@ function trackLabel(): string {
 /** "2020  ·  Season pack  ·  S1 E3": what a hit says of itself under its title. */
 function facts(hit: Hit): string {
     const ep = hit.season !== null && hit.episode !== null ? `S${hit.season} E${hit.episode}` : hit.season !== null ? `S${hit.season}` : hit.episode !== null ? `E${hit.episode}` : ''
-    return [hit.year !== null ? String(hit.year) : '', ep].filter((p) => p).join('  ·  ')
+    return [hit.year !== null ? String(hit.year) : '', ep].filter((p) => p).join(dot)
 }
 
 export function MsoneSheet(props: {
     target: MsoneTarget
     /** Lays the file over the video; throws when it cannot be read. */
-    onLoad: (file: File, as: { label: string; language: string }) => Promise<void>
+    onLoad: (file: File, as: { label: string; language: string }, hit: Hit) => Promise<void>
     onPickFile: () => void
     onClose: () => void
 }) {
@@ -138,7 +140,7 @@ export function MsoneSheet(props: {
                 return
             }
             try {
-                await props.onLoad(r.file, { label: trackLabel(), language: 'ml' })
+                await props.onLoad(r.file, { label: trackLabel(), language: 'ml' }, hit)
             } catch {
                 if (!closed) setHitFailure({ id: hit.id, failure: { kind: 'unreadable' } })
                 return
@@ -201,6 +203,7 @@ export function MsoneSheet(props: {
     return (
         <PhoneSheet title={t('msone.title')} note={status().state === 'on' ? t('msone.state_on') : undefined} onClose={props.onClose} class="pc-msone-sheet">
             <div ref={box} class="pc-msone">
+                <ServiceBadge service="msone" size={24} name />
                 <Switch>
                     <Match when={phase() === 'checking' || phase() === 'searching'}>
                         <p class="pc-msone-wait" role="status">

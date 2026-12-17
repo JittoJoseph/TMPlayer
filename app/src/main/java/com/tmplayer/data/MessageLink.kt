@@ -1,5 +1,6 @@
 package com.tmplayer.data
 
+import com.tmplayer.ui.components.ToastKind
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -26,11 +27,11 @@ object MessageLink {
     suspend fun copy(context: Context, chatId: Long, messageId: Long) {
         val link = of(chatId, messageId)
         if (link == null) {
-            com.tmplayer.ui.components.showMessage(context, L.shareNoMessageLinks)
+            com.tmplayer.ui.components.showMessage(context, L.shareNoMessageLinks, ToastKind.Warning, byPress = true)
             return
         }
         val clipboard = context.getSystemService(ClipboardManager::class.java)
-        runCatching { clipboard?.setPrimaryClip(ClipData.newPlainText("Telegram link", link)) }
-        com.tmplayer.ui.components.showMessage(context, L.shareLinkCopied)
+        val _ = runCatching { clipboard?.setPrimaryClip(ClipData.newPlainText("Telegram link", link)) }
+        com.tmplayer.ui.components.showMessage(context, L.shareLinkCopied, ToastKind.Success, byPress = true)
     }
 }

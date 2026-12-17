@@ -1,6 +1,7 @@
 package com.tmplayer.desktop
 
 import com.tmplayer.desktop.os.OsInfo
+import com.tmplayer.desktop.player.DesktopEngineChoice
 import com.tmplayer.platform.Logger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +20,8 @@ data class DesktopSettings(
     val wheelSeeks: Boolean = false,
     /** Decode in software even where the OS has a hardware decoder (mpv `hwdec=no`). */
     val softwareDecoding: Boolean = defaultSoftwareDecoding(),
+    /** The default player engine (Settings, Playback): Automatic, or libmpv by name. */
+    val engine: DesktopEngineChoice = DesktopEngineChoice.Automatic,
     /**
      * The folder the viewer chose to hold TMPlayer's files, or blank for the default folders.
      *
@@ -43,6 +46,26 @@ data class DesktopSettings(
     val layout: DesktopLayout = DesktopLayout.Desktop,
     /** Open filling the screen, for a media PC that starts TMPlayer with the television. */
     val startFullscreen: Boolean = false,
+    /**
+     * "Do not ask again" on the question a quit with downloads running asks (WP-46): quit without
+     * asking, downloads paused as the question's Quit and pause does. Per device, so it lives here.
+     */
+    val quitWithoutAsking: Boolean = false,
+    /**
+     * "Esc leaves the video" (WP-47): on, as it always was, Esc outside full screen goes back from
+     * the player; off, it does nothing there. Per device.
+     */
+    val escLeavesVideo: Boolean = true,
+    /**
+     * High contrast as the viewer chose it on this computer: null follows the system's setting
+     * (SystemAccessibility), true and false stay as chosen (WP-50). A shared store value already on,
+     * from an earlier choice or a backup, counts as chosen on.
+     */
+    val highContrast: Boolean? = null,
+    /** Reduce motion as [highContrast] is: null follows the system's Animation effects (WP-50). */
+    val reduceMotion: Boolean? = null,
+    /** The desktop-only Huge interface size, 1.5 (WP-50); the shared UiScale stays as stored. */
+    val hugeSize: Boolean = false,
 ) {
     companion object {
         /**
@@ -115,7 +138,7 @@ class DesktopPrefs(private val file: File) {
      */
     suspend fun migrateUpdatePrefs(into: suspend (LegacyUpdatePrefs) -> Unit) {
         val p = Properties()
-        runCatching { if (file.isFile) file.inputStream().use { p.load(it) } }
+        val _ = runCatching { if (file.isFile) file.inputStream().use { p.load(it) } }
         if (LEGACY_UPDATE_KEYS.none(p::containsKey)) return
         into(
             LegacyUpdatePrefs(
@@ -136,12 +159,18 @@ class DesktopPrefs(private val file: File) {
             setProperty("downmix", s.downmix.toString())
             setProperty("wheel_seeks", s.wheelSeeks.toString())
             setProperty("software_decoding", s.softwareDecoding.toString())
+            setProperty("engine", s.engine.key)
             setProperty("storage_root", s.storageRoot)
             setProperty("cache_limit_bytes", s.cacheLimitBytes.toString())
             setProperty("storage_root_pending", s.storageRootPending)
             setProperty("system_title_bar", s.systemTitleBar.toString())
             setProperty("layout", s.layout.name)
             setProperty("start_fullscreen", s.startFullscreen.toString())
+            setProperty("quit_without_asking", s.quitWithoutAsking.toString())
+            setProperty("esc_leaves_video", s.escLeavesVideo.toString())
+            s.highContrast?.let { setProperty("high_contrast", it.toString()) }
+            s.reduceMotion?.let { setProperty("reduce_motion", it.toString()) }
+            setProperty("huge_size", s.hugeSize.toString())
         }
         runCatching {
             file.parentFile?.mkdirs()
@@ -175,6 +204,7 @@ class DesktopPrefs(private val file: File) {
                 downmix = bool("downmix", d.downmix),
                 wheelSeeks = bool("wheel_seeks", d.wheelSeeks),
                 softwareDecoding = bool("software_decoding", d.softwareDecoding),
+                engine = DesktopEngineChoice.from(p.getProperty("engine")),
                 storageRoot = p.getProperty("storage_root")?.trim() ?: d.storageRoot,
                 cacheLimitBytes = p.getProperty("cache_limit_bytes")?.toLongOrNull()?.takeIf { it > 0 }
                     ?: d.cacheLimitBytes,
@@ -182,6 +212,11 @@ class DesktopPrefs(private val file: File) {
                 systemTitleBar = bool("system_title_bar", d.systemTitleBar),
                 layout = DesktopLayout.from(p.getProperty("layout")),
                 startFullscreen = bool("start_fullscreen", d.startFullscreen),
+                quitWithoutAsking = bool("quit_without_asking", d.quitWithoutAsking),
+                escLeavesVideo = bool("esc_leaves_video", d.escLeavesVideo),
+                highContrast = p.getProperty("high_contrast")?.toBooleanStrictOrNull(),
+                reduceMotion = p.getProperty("reduce_motion")?.toBooleanStrictOrNull(),
+                hugeSize = bool("huge_size", d.hugeSize),
             )
         }
     }

@@ -2,25 +2,45 @@ package com.tmplayer.ui.browse
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.tmplayer.data.AddedChat
+import com.tmplayer.data.AddedChatsSearch
 import com.tmplayer.data.AllChatsCursor
 import com.tmplayer.data.AllChatsPage
+import com.tmplayer.data.AllChatsSearch
 import com.tmplayer.data.ChatBrief
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import com.tmplayer.data.ChatGate
+import com.tmplayer.data.ChatSummary
+import com.tmplayer.data.TopicHit
+import com.tmplayer.data.TopicSearch
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import com.tmplayer.data.ChatRepository
 import com.tmplayer.data.Failures
 import com.tmplayer.data.GlobalSearch
 import com.tmplayer.data.HidingFilter
 import com.tmplayer.data.KidsLock
 import com.tmplayer.data.MediaItem
+import com.tmplayer.data.MessageLookup
 import com.tmplayer.data.PageQueries
+import com.tmplayer.data.PlayPolicy
 import com.tmplayer.data.QueryCache
 import com.tmplayer.data.QueryKey
 import com.tmplayer.data.ResultGroup
+import com.tmplayer.data.SearchChatType
 import com.tmplayer.data.SearchFilters
 import com.tmplayer.data.SearchIdentity
 import com.tmplayer.data.SearchQuery
 import com.tmplayer.data.SearchSort
+import com.tmplayer.data.SearchSuggestions
+import com.tmplayer.data.SeriesShelf
 import com.tmplayer.data.Td
+import com.tmplayer.data.TitleHit
+import com.tmplayer.online.PosterChoice
+import com.tmplayer.online.PosterChoices
+import com.tmplayer.online.WhereToWatch
 import com.tmplayer.online.KnownMedia
 import com.tmplayer.online.MetaQuery
 import com.tmplayer.online.MetaResult
@@ -46,15 +66,54 @@ fun interface VideoSearchSource {
     suspend fun page(query: String, cursor: AllChatsCursor, filters: SearchFilters): AllChatsPage
 
     /**
-     * Whether [item] is still there to open: its message not deleted, its chat not left since the
-     * search. Null when that cannot be told (offline, the fixture), which opens it as found.
+     * [page] over every chat of the account rather than the added chats alone: the one-off
+     * "Search my other chats" (HX62). The kids lock still applies. A source with no such
+     * difference (the promo fixture) answers as [page] does.
      */
-    suspend fun stillThere(item: MediaItem): Boolean? = null
+    suspend fun everyChatPage(query: String, cursor: AllChatsCursor, filters: SearchFilters): AllChatsPage =
+        page(query, cursor, filters)
+
+    /**
+     * Whether [chatPage] answers for one chosen chat on its own, so the search of chosen chats is
+     * streamed chat by chat ([AddedChatsSearch.stream]) instead of read a window at a time through
+     * [page]. False for a source that only pages (the promo fixture).
+     */
+    val readsChatsOneByOne: Boolean get() = false
+
+    /** Throws [Offline] when there is no connection to ask over; asked once before chats are streamed. */
+    suspend fun ready() {}
+
+    /**
+     * One chosen chat's videos for [query] (see [com.tmplayer.data.ChatRepository.searchAddedChat]),
+     * or null when the chat is gone or the filters leave it out. Throws when it was refused.
+     */
+    suspend fun chatPage(query: String, chatId: Long, filters: SearchFilters): AllChatsPage? = null
+
+    /**
+     * What Telegram says of [item]'s message now: found, gone for good (deleted, its chat left
+     * since the search) or [MessageLookup.Unreachable] (a flood wait, a server error, a post held
+     * back). Null when it cannot be asked (offline, the fixture).
+     */
+    suspend fun lookup(item: MediaItem): MessageLookup? = null
+
+    /**
+     * Whether [item] is still there to open. False only when its message is gone for good; null
+     * when that cannot be told (offline, the fixture, an answer that did not come), which opens it
+     * as found. An unreachable lookup is not a gone video: its card stays and the page opens.
+     */
+    suspend fun stillThere(item: MediaItem): Boolean? = when (lookup(item)) {
+        is MessageLookup.Found -> true
+        is MessageLookup.Gone -> false
+        MessageLookup.Unreachable, null -> null
+    }
 
     /** No connection to ask Telegram over. */
     class Offline : java.io.IOException()
 
     companion object {
+        /** How long a tap on a result waits to learn it is still there before the page opens anyway. */
+        const val CHECK_MS = 2_000L
+
         /**
          * The signed in account, through TDLib's `searchMessages`. Only once there is a
          * connection: TDLib holds a search until it can reach Telegram, and offline that left
@@ -75,13 +134,101 @@ fun interface VideoSearchSource {
                 }
             }
 
-            override suspend fun stillThere(item: MediaItem): Boolean? {
-                val session = Td.awaitConnectedSessionOrNull() ?: return null
-                return ChatRepository(session.client).mediaItem(item.chatId, item.messageId) != null
+            override suspend fun everyChatPage(query: String, cursor: AllChatsCursor, filters: SearchFilters): AllChatsPage {
+                val session = Td.awaitConnectedSessionOrNull() ?: throw Offline()
+                return ChatRepository(session.client).searchAllChats(query, cursor, filters = filters, everyChat = true)
             }
+
+            override val readsChatsOneByOne: Boolean get() = true
+
+            override suspend fun ready() {
+                Td.awaitConnectedSessionOrNull() ?: throw Offline()
+            }
+
+            // A flood wait is thrown, not sat out here: the search pauses every chat for it at once.
+            override suspend fun chatPage(query: String, chatId: Long, filters: SearchFilters): AllChatsPage? {
+                val session = Td.awaitConnectedSessionOrNull() ?: throw Offline()
+                return ChatRepository(session.client).searchAddedChat(query, chatId, filters = filters)
+            }
+
+            /**
+             * Asked of TDLib's own database first, within [VideoSearchSource.CHECK_MS]: a message
+             * the search just listed answers at once, and no wait for a connection.
+             */
+            override suspend fun lookup(item: MediaItem): MessageLookup =
+                Td.lookupMedia(item.chatId, item.messageId, CHECK_MS)
         }
     }
 }
+
+/**
+ * Where any film or show is looked up by its name (HX41): TMDB through [OnlineMetadata] in the
+ * app, a fake in the tests. A metadata question only: it names titles and services, and never
+ * fetches, requests or searches for a video anywhere the viewer has not added themselves.
+ */
+interface TitleSource {
+    /** The titles [query] could mean. Never throws: off, no key and offline are answers of their own. */
+    suspend fun titles(query: MetaQuery): PosterChoices
+
+    /** Where [title] can be streamed or rented in the viewer's region. Never throws. */
+    suspend fun whereToWatch(title: PosterChoice): WhereToWatch
+
+    companion object {
+        val Online: TitleSource = OnlineTitles { OnlineMetadata.current }
+    }
+}
+
+/** [TitleSource.Online]: TMDB through [metadata], and off in the Google Play build ([PlayPolicy]). */
+class OnlineTitles(private val metadata: () -> OnlineMetadata?) : TitleSource {
+    override suspend fun titles(query: MetaQuery): PosterChoices =
+        if (PlayPolicy.storeBuild) PosterChoices.Off else metadata()?.candidates(query) ?: PosterChoices.Off
+
+    override suspend fun whereToWatch(title: PosterChoice): WhereToWatch =
+        if (PlayPolicy.storeBuild) WhereToWatch.Off else metadata()?.whereToWatch(title) ?: WhereToWatch.Off
+}
+
+/** How the title lookup above the cards stands (HX41). */
+enum class TitleLookup {
+    /** Nothing to look up: no words, a quality alone, or no title source. */
+    Idle,
+
+    /** Waiting for the typing to settle, or for TMDB. */
+    Looking,
+
+    /** TMDB answered; [GlobalSearchState.titleHits] says what. */
+    Found,
+
+    /** Lookups are off or there is no key: the search reads the chats alone, and says nothing of it. */
+    Off,
+
+    /** Offline or throttled: a quiet line with Try again, the cards unaffected. */
+    Unavailable,
+}
+
+/** Distinct search failure causes so the screen can tell signed out, timeout and busy apart (T3.53). */
+enum class SearchErrorKind { SignedOut, Timeout, Busy, Other }
+
+/** Classifies a search exception into a user-facing cause without leaking raw server text. */
+fun classifySearchError(error: Throwable): SearchErrorKind {
+    if (error is kotlinx.coroutines.TimeoutCancellationException || error is java.net.SocketTimeoutException || error is java.io.InterruptedIOException) {
+        return SearchErrorKind.Timeout
+    }
+    val msg = error.message.orEmpty().lowercase()
+    val code = ERROR_CODE.find(msg)?.groupValues?.get(1)
+    return when {
+        "auth_key" in msg || "unauthorized" in msg || "session_revoked" in msg || "signed out" in msg || "logged out" in msg || code == "401" -> SearchErrorKind.SignedOut
+        "timeout" in msg || "timed out" in msg -> SearchErrorKind.Timeout
+        Failures.floodWaitSeconds(error.message) != null || "flood_wait" in msg || "too_many_requests" in msg || code == "429" || "busy" in msg -> SearchErrorKind.Busy
+        else -> SearchErrorKind.Other
+    }
+}
+
+/**
+ * An error's status code where a code stands: at the start ("401 UNAUTHORIZED", "429: ..."), in
+ * brackets, or after "code", "error" or "http". Never three digits elsewhere in the text, such as
+ * a file's size or name.
+ */
+private val ERROR_CODE = Regex("""(?:^|\[|\b(?:code|error|http)\W{0,3})(\d{3})(?!\d)(?![.,]\d)""")
 
 /** The search across every chat, as the screens draw it. */
 data class GlobalSearchState(
@@ -103,15 +250,141 @@ data class GlobalSearchState(
     /** The first answer is in but thin, and another page is on its way ("Still searching"). */
     val stillSearching: Boolean = false,
     val loadingMore: Boolean = false,
+    /**
+     * The next page failed: the list keeps what it has and ends in a Try again row
+     * ([GlobalSearchViewModel.retryMore]). Nothing asks again by itself while it is set.
+     */
+    val moreFailed: Boolean = false,
     /** Telegram has nothing more for this query. */
     val endReached: Boolean = false,
+    /**
+     * Some of the chosen chats could not be searched (a refusal, a flood wait too long to wait
+     * out): the others were, and what they found is listed. Said with a Try again, never as "Nothing found".
+     */
+    val partial: Boolean = false,
     /** No connection: what is listed is what this device already knew. Asked again on reconnect. */
     val offline: Boolean = false,
     /** Telegram asked to wait: the seconds left before the search asks again by itself. */
     val floodWait: Int = 0,
     /** The search failed, in words; null when it did not. */
     val error: String? = null,
+    /** Distinct cause of [error] (signed out, timeout, busy, other), or null when no error. */
+    val errorKind: SearchErrorKind? = null,
+    /** True when the viewer typed a single non-CJK character: show "Keep typing" rather than an empty state (T3.53). */
+    val tooShort: Boolean = false,
+    /**
+     * Topics of groups whose names answer the words (U14), best first ([TopicSearch.rank]): a
+     * group of its own over the videos, "Chat > Topic", the kids lock already applied.
+     */
+    val topics: List<TopicHit> = emptyList(),
+    /** Telegram is being asked for topics, or is about to be once the typing settles. */
+    val topicsSearching: Boolean = false,
+    /** Every group asked for topics refused, in words; null otherwise. With Try again and Send logs. */
+    val topicsError: String? = null,
+    /** More groups could have topics than one search asks ([TopicSearch.CHATS_PER_SEARCH]): the heading says so. */
+    val topicsPartial: Boolean = false,
+    /**
+     * The search reads the chats the viewer added (HX62), which is what makes "Search my other
+     * chats" worth offering. False when nothing was added yet: every chat is searched, and the
+     * screen says so ([GlobalSearchState.everyChatNote]).
+     */
+    val addedOnly: Boolean = false,
+    /**
+     * "All chats" is on: every chat counts, so there is nothing to add and no screen offers to
+     * (the "Add more chats" button and the note that points to it stay away).
+     */
+    val allChatsOn: Boolean = false,
+    /** The one-off "Search my other chats" is on for these words: the whole account, not the added chats. */
+    val everyChat: Boolean = false,
+    /** The films and shows TMDB named for the words (HX41), in its ranked order; empty with none. */
+    val titles: List<PosterChoice> = emptyList(),
+    val titleLookup: TitleLookup = TitleLookup.Idle,
+    /** The "Where to watch" sheet: the title it is for, and its answer (null while asking). Null when closed. */
+    val watching: Pair<PosterChoice, WhereToWatch?>? = null,
+    /**
+     * Chosen chats are searched one by one, streamed (2026-12-06): how many have answered so far,
+     * of [chatsTotal], for "Searching your chats: 12 of 40". 0 of 0 when the search is one call
+     * over the account.
+     */
+    val chatsRead: Int = 0,
+    val chatsTotal: Int = 0,
+    /**
+     * Chats that did not answer in time ([AddedChatsSearch.CHAT_TIMEOUT_MS]) and were let go: said
+     * with Try again, which asks those chats alone. Never "Nothing found" beside it.
+     */
+    val slowChats: Int = 0,
+    /**
+     * Chosen chats that refused the search (left, banned, private), counted so the line says how
+     * many are left after Try again rather than the same words for ever; 0 when not counted.
+     */
+    val failedChats: Int = 0,
+    /**
+     * Up to [SearchSuggestions.MAX] names the viewer already has that answer the
+     * words typed (SRCH): recent searches and the titles of videos the app has loaded. Local and
+     * instant, never asked of Telegram.
+     */
+    val suggestions: List<String> = emptyList(),
+    /**
+     * The cards found in what this device already knew (the local half: chat listings, Continue
+     * watching, downloads) that Telegram has not listed yet, by video id.
+     */
+    val fromRecent: Set<String> = emptySet(),
+    /**
+     * Opened from the Chats page (T2.4): the Chats group leads the results (over Best match) and
+     * the chat-type filter chip stands lit. Cleared when global search opens from elsewhere or
+     * Clear filters is pressed.
+     */
+    val chatsFirst: Boolean = false,
 ) {
+    /**
+     * "Nothing found" may be said: the list is empty and every chat was read. Never while a chat
+     * is still being asked, waited for, failed or let go as slow, nor offline: those say so instead.
+     */
+    val nothingFound: Boolean get() =
+        shown.isEmpty() && !busy && !loadingMore && error == null && !partial && slowChats == 0 && floodWait == 0
+
+    /** While Telegram is still being asked, every card listed came from what this device already knew. */
+    val recentOnly: Boolean get() = busy && fromRecent.isNotEmpty() && shown.isNotEmpty() && shown.all { g -> g.copies.all { it.id in fromRecent } }
+
+    /** "Searching your chats: [first] of [second]" while chosen chats are being streamed; null otherwise. */
+    val progress: Pair<Int, Int>? get() =
+        if (chatsTotal > 0 && (searching || stillSearching || loadingMore)) chatsRead.coerceIn(0, chatsTotal) to chatsTotal else null
+
+    /**
+     * The titles over the cards, each with the copies the viewer has (HX41): [GlobalSearch.titles]
+     * over every card found, not only the ones the filters let through, so a filter never makes a
+     * title "Not in your chats".
+     */
+    val titleHits: List<TitleHit> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (titles.isEmpty()) emptyList() else GlobalSearch.titles(titles, groups, query)
+    }
+
+    /**
+     * "Not in your chats": TMDB named the title and nothing found carries it. Only once the
+     * chats have answered, so it never shows while the search is still reading them.
+     */
+    val notInChats: Boolean get() = !searching && !settling && !stillSearching && GlobalSearch.notInChats(titleHits)
+
+    /** How many videos in how many chats the list holds, for the count line; null for an empty list. */
+    val tally: GlobalSearch.Tally? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (shown.isEmpty()) null else GlobalSearch.tally(shown)
+    }
+
+    /** "Search my other chats" is on offer: the search is of the added chats and has not yet gone further. */
+    val canSearchOthers: Boolean get() = addedOnly && !everyChat && !query.isEmpty && !offline
+
+    /**
+     * "Only the chats you added are searched ... or search your other chats this once": said under
+     * Nothing found only while that is true, never after the other chats were searched too.
+     */
+    val noneAddedNote: Boolean get() = addedOnly && !everyChat
+
+    /** The search covered every chat because none was added yet: said above the results, with the way to choose. */
+    val everyChatNote: Boolean get() = !addedOnly && !allChatsOn && !everyChat && !query.isEmpty && groups.isNotEmpty()
+
+    /** "Add more chats" is worth offering: not while every chat already counts. */
+    val canAddChats: Boolean get() = !allChatsOn
+
     /** What the list shows: [groups] through the filters, the kids lock already applied. */
     val shown: List<ResultGroup> by lazy(LazyThreadSafetyMode.PUBLICATION) { GlobalSearch.filter(groups, filters, query) }
 
@@ -149,6 +422,14 @@ class GlobalSearchViewModel(
     private val rememberMs: Long = REMEMBER_MS,
     /** What makes two results one card: see [SearchIdentity]. */
     private val identity: SearchIdentity = SearchIdentity.Default,
+    /** Where topics are found by their names (U14); none for a fixture that does not offer it. */
+    private val topicSource: TopicSource? = if (source === VideoSearchSource.Telegram) TopicSource.Telegram else null,
+    /** The chats search may list: the kids lock and the added chats ([ChatGate.browsing]); a test's own. */
+    private val gate: StateFlow<Set<Long>?> = ChatGate.browsing,
+    /** The kids lock alone, for the one-off search of the viewer's other chats ([searchOtherChats]). */
+    private val wholeGate: StateFlow<Set<Long>?> = ChatGate.allowed,
+    /** The viewer's answer to the picker: whether search reads the added chats alone. */
+    private val choice: StateFlow<com.tmplayer.data.AddedChoice> = com.tmplayer.data.AddedChats.choice,
     /**
      * Where Telegram's pages are kept by query ([PageQueries]), so searching the same words again
      * lists them at once and asks again only once they are [PageQueries.SEARCH_STALE_MS] old.
@@ -160,22 +441,62 @@ class GlobalSearchViewModel(
      * and on the main thread each letter typed on a phone waited for them (2026-10-23).
      */
     private val work: CoroutineDispatcher = Dispatchers.Default,
+    /** Where any film or show is looked up by name (HX41); none for a fixture that does not offer it. */
+    private val titleSource: TitleSource? = if (source === VideoSearchSource.Telegram) TitleSource.Online else null,
 ) : ViewModel(com.tmplayer.platform.JobFailures.viewModelScope("GlobalSearch")) {
 
     /** Telegram's pages for one query, as the [cache] keeps them: before the kids lock and hidden chats. */
-    private data class Answer(val serverQuery: String, val pages: List<AllChatsPage>, val cursor: AllChatsCursor)
+    private data class Answer(
+        val serverQuery: String,
+        val pages: List<AllChatsPage>,
+        val cursor: AllChatsCursor,
+        /** The chosen chats in the order they were streamed, which the cursor counts in; empty for the window search. */
+        val order: List<Long> = emptyList(),
+    )
 
     private fun keyOf(query: SearchQuery, filters: SearchFilters) =
-        QueryKey.Search(query.server, "${filters.serverSide.first}:${filters.serverSide.second}")
+        QueryKey.Search(query.server, "${filters.serverSide.first}:${filters.serverSide.second}${if (everyChat) ":every" else ""}${addedScope()}")
+
+    /** The chosen chats, as part of a kept answer's key: another set of chats is another answer. */
+    private fun addedScope(): String = choice.value.ids?.let { ":added=${it.sorted().hashCode()}" }.orEmpty()
 
     /** A first page, kept as the start of a fresh answer for [query]. */
     private fun keepFirst(query: SearchQuery, filters: SearchFilters, page: AllChatsPage) {
-        cache?.put(keyOf(query, filters), Answer(serverQuery, listOf(page), page.cursor))
+        // A page that missed chats is not kept: Try again must ask again, not list it back.
+        if (page.failedChats > 0) return
+        val cache = cache ?: return
+        cache.put(keyOf(query, filters), Answer(serverQuery, listOf(page), page.cursor, order))
+        // The last [KEPT_QUERIES] searches are kept, the least recently used going first.
+        val searches = cache.keys().filterIsInstance<QueryKey.Search>()
+        if (searches.size > KEPT_QUERIES) {
+            val drop = searches.dropLast(KEPT_QUERIES).toHashSet()
+            cache.remove { it in drop }
+        }
+    }
+
+    /**
+     * The cards of a kept answer for words the new ones start with ("res" for "resi", "harbour"
+     * for "harbour lights"), in the same chats with the same filters, to narrow on this device
+     * while Telegram answers the new words. Empty when nothing like it is kept.
+     */
+    private fun refinable(query: SearchQuery, filters: SearchFilters): List<MediaItem> {
+        val cache = cache ?: return emptyList()
+        val key = keyOf(query, filters)
+        val base = cache.keys().asSequence().filterIsInstance<QueryKey.Search>()
+            .filter { it.scope == key.scope && it.query.length in 2 until key.query.length && key.query.startsWith(it.query, ignoreCase = true) }
+            .maxByOrNull { it.query.length } ?: return emptyList()
+        return cache.data<Answer>(base)?.pages?.flatMap { it.items }.orEmpty()
     }
 
     /** A further page, appended to the answer kept for [query] while it is still there. */
     private fun keepNext(query: SearchQuery, filters: SearchFilters, page: AllChatsPage) {
+        if (page.failedChats > 0) return
         cache?.update<Answer>(keyOf(query, filters)) { it?.copy(pages = it.pages + page, cursor = page.cursor) }
+    }
+
+    /** A page of another spelling (HX98), kept with the answer for [query] while its cursor stays the words' own. */
+    private fun keepBeside(query: SearchQuery, filters: SearchFilters, page: AllChatsPage) {
+        cache?.update<Answer>(keyOf(query, filters)) { it?.copy(pages = it.pages + page) }
     }
 
     private val _state = MutableStateFlow(GlobalSearchState())
@@ -187,6 +508,320 @@ class GlobalSearchViewModel(
      */
     @Volatile
     var alsoKnown: List<MediaItem> = emptyList()
+
+    /**
+     * The chat list as the screen holds it, in its order: which groups the topic search may ask
+     * ([TopicSearch.candidates]). Set by the screen as the list changes; only loaded chats are
+     * ever asked, so a very large account searches the topics of the chats it has loaded.
+     */
+    @Volatile
+    var chatList: List<ChatSummary> = emptyList()
+
+    /** The viewer's recent searches, for the suggestions as they type; empty under the kids lock. Set by the screen. */
+    @Volatile
+    var recentSearches: List<String> = emptyList()
+
+    /**
+     * Told the filters each time the viewer changes them ([setFilters]), so the screen keeps them
+     * in this device's settings; not told when [restoreFilters] puts kept ones back or when
+     * [setChatsFirst] applies a temporary Chats-page scope.
+     */
+    var onFiltersChanged: ((SearchFilters) -> Unit)? = null
+
+    /**
+     * The viewer's own [SearchFilters.chatType] before [setChatsFirst] temporarily scoped search
+     * to a Chats-page chip; restored when leaving that scope unless the viewer explicitly changed
+     * [SearchFilters.chatType] or cleared filters inside search.
+     */
+    private var priorChatType: SearchChatType? = null
+
+    /** The viewer's persisted filters, without any temporary [setChatsFirst] chat-type override. */
+    val persistedFilters: SearchFilters
+        get() = priorChatType?.let { _state.value.filters.copy(chatType = it) } ?: _state.value.filters
+
+    private var suggestJob: Job? = null
+
+    /** What [knownTitles] were worked out from: the list (by size and ends) and the kids lock then. */
+    private data class TitlesKey(val size: Int, val first: String?, val last: String?, val gate: Set<Long>?)
+
+    /** The titles of [known] and [alsoKnown] for the suggestions, worked out once per list and lock ([TitlesKey]). */
+    @Volatile
+    private var titleCache: Pair<TitlesKey, List<String>>? = null
+
+    /**
+     * The names the suggestions are drawn from, through the kids lock as it is now (the same check
+     * the cards take): a locked chat's titles are never suggested, and a lock coming on or off
+     * works them out again rather than serving the ones from before.
+     */
+    private fun knownTitles(): List<String> {
+        val allowed = activeGate()
+        val items = known() + alsoKnown
+        val key = TitlesKey(items.size, items.firstOrNull()?.id, items.lastOrNull()?.id, allowed)
+        titleCache?.let { (k, titles) -> if (k == key) return titles }
+        val titles = items.asSequence()
+            .filter { KidsLock.allows(allowed, it.chatId) }
+            .map { item -> GlobalSearch.showOf(item) ?: SeriesShelf.tileTitle(item) }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(SearchSuggestions.MAX_CANDIDATES)
+            .toList()
+        titleCache = key to titles
+        return titles
+    }
+
+    /** The suggestions for [text], off the main thread; a newer letter cancels the older ask. */
+    private fun suggest(text: String) {
+        suggestJob?.cancel()
+        if (!GlobalSearch.searchable(GlobalSearch.clean(text))) {
+            if (_state.value.suggestions.isNotEmpty()) _state.update { it.copy(suggestions = emptyList()) }
+            return
+        }
+        val recent = recentSearches
+        suggestJob = viewModelScope.launch {
+            val found = try {
+                withContext(work) { SearchSuggestions.suggest(text, knownTitles(), recent) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
+            _state.update { it.copy(suggestions = found) }
+        }
+    }
+
+    private var topicJob: Job? = null
+
+    /** The words the topics on screen answer (or are being found for); blank for none. */
+    private var topicWords = ""
+
+    /** Whether each chat has topics, as [TopicSource.isForum] said this run, so a chat is looked at once. */
+    private val forums = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+
+    /**
+     * The viewer's preferred audio language as a two letter code, which leads the copies of a
+     * video whose names carry it (EG-F5). Set by the screen from the track preferences.
+     */
+    @Volatile
+    var audioLanguage: String? = null
+
+    /** The cards' copy order: [identity], led by [audioLanguage] where there is one. */
+    private val identityNow: SearchIdentity get() = SearchIdentity.preferring(identity, audioLanguage)
+
+    /** "Search my other chats" is on, for the words in [everyChatWords] only (HX62: never the default). */
+    @Volatile
+    private var everyChat = false
+    private var everyChatWords = ""
+
+    /** The chats the cards may come from: the added chats under the kids lock, the lock alone for the one-off. */
+    private fun activeGate(): Set<Long>? = if (everyChat) wholeGate.value else gate.value
+
+    private suspend fun fetch(query: String, cursor: AllChatsCursor, filters: SearchFilters): AllChatsPage =
+        if (everyChat) source.everyChatPage(query, cursor, filters) else source.page(query, cursor, filters)
+
+    /** Search reads chosen chats one window of them at a time ([ChatRepository.searchAddedChats]): a page is some chats, not the account. */
+    private fun windowed(): Boolean = !everyChat && addedOnlyNow()
+
+    /**
+     * One page of a window of chosen chats for [query]. A window that found nothing is asked the
+     * other spellings too (the longest word alone, and for the first window the words joined by
+     * dots and underscores): Telegram matches whole words, so "harbour notes" misses
+     * "Harbour.Notes.S02E01" in whichever chat it is. What a spelling found is held to the whole
+     * query, so the page never lists what the typed words do not name.
+     */
+    private suspend fun fetchWindow(query: SearchQuery, from: AllChatsCursor, filters: SearchFilters): AllChatsPage {
+        val page = fetch(query.server, from, filters)
+        if (page.items.isNotEmpty()) return page
+        val spellings = (if (from.chatsSearched == 0) GlobalSearch.variants(query.server) else emptyList()) +
+            listOfNotNull(com.tmplayer.data.AllChatsSearch.fallbackQuery(query.server))
+        var failed = page.failedChats
+        for (spelling in spellings) {
+            val retry = fetch(spelling, from, filters)
+            failed = maxOf(failed, retry.failedChats)
+            val kept = withContext(work) { retry.items.filter { GlobalSearch.matchesLocally(it, query, onlineNames(it)) } }
+            if (kept.isNotEmpty()) return retry.copy(items = kept, failedChats = failed)
+        }
+        return page.copy(failedChats = failed)
+    }
+
+    /** Notes that [page] missed chats, for the line that says so. */
+    private fun noteFailed(page: AllChatsPage) {
+        if (page.failedChats > 0) _state.update { it.copy(partial = true, failedChats = it.failedChats + page.failedChats) }
+    }
+
+    // ---- chosen chats, streamed (2026-12-06: "it does not appear, and after a few seconds it shows") ----
+    //
+    // The window search read eight chats three at a time, each three waiting for its slowest,
+    // and listed nothing until all eight had answered; a window that found nothing asked every
+    // other spelling one after another before the next window. With 400 ms a chat a video in the
+    // 30th chat showed after 5 s, and one found by its longest word after 12 s (SearchSpeedTest).
+    // Now [AddedChatsSearch.AT_ONCE] chats are asked at a time, a free place takes the next chat,
+    // each chat's cards are listed the moment it answers, a chat's other spellings are asked side
+    // by side, and a chat that does not answer in [AddedChatsSearch.CHAT_TIMEOUT_MS] is let go.
+
+    /** Chosen chats are streamed one by one: the viewer picked chats and the source can read one alone. */
+    private fun streaming(): Boolean = windowed() && source.readsChatsOneByOne
+
+    /** The chosen chats of the search on screen, in the order they are read, which the cursor counts in. */
+    private var order: List<Long> = emptyList()
+
+    /** Chats of the search on screen that failed or were slow: what Try again asks ([retry]). */
+    private var missedFailed: List<Long> = emptyList()
+    private var missedSlow: List<Long> = emptyList()
+
+    /**
+     * The chosen chats in the order they are read: the most recently active first (the chat
+     * list's order, when the screen has it), then by name, under the kids lock.
+     */
+    private fun chosenOrder(): List<Long> {
+        val allowed = activeGate()
+        val rank = HashMap<Long, Int>()
+        chatList.forEachIndexed { index, chat -> val _ = rank.putIfAbsent(chat.id, index) }
+        return choice.value.chats.asSequence()
+            .filter { KidsLock.allows(allowed, it.id) }
+            .distinctBy { it.id }
+            .sortedWith(compareBy<AddedChat>({ rank[it.id] ?: Int.MAX_VALUE }, { it.title.lowercase() }))
+            .map { it.id }
+            .toList()
+    }
+
+    /**
+     * One chosen chat's answer for [query]. Words Telegram may not match as typed (several words:
+     * it matches whole words, and "Harbour.Notes.S02E01" is one) are asked in their other
+     * spellings beside the typed ones, not after them: the longest word alone, and for the first
+     * chats read the words joined by dots and underscores, held to the whole query. The typed
+     * words' answer wins when it has anything; a chat that found nothing costs no extra round trip.
+     * The same calls as asking the spellings only after an empty answer, which is most chats.
+     */
+    private suspend fun askChat(query: SearchQuery, chatId: Long, filters: SearchFilters, allSpellings: Boolean): AllChatsPage? {
+        val spellings = (if (allSpellings) GlobalSearch.variants(query.server) else emptyList()) +
+            listOfNotNull(AllChatsSearch.fallbackQuery(query.server))
+        if (spellings.isEmpty()) return source.chatPage(query.server, chatId, filters)
+        return coroutineScope {
+            val others = spellings.map { spelling -> async { quietly { source.chatPage(spelling, chatId, filters) } } }
+            val page = source.chatPage(query.server, chatId, filters)
+            if (page == null || page.items.isNotEmpty()) {
+                others.forEach { it.cancel() }
+                return@coroutineScope page
+            }
+            for (answer in others.awaitAll()) {
+                if (answer == null) continue
+                val kept = withContext(work) { answer.items.filter { GlobalSearch.matchesLocally(it, query, onlineNames(it)) } }
+                if (kept.isNotEmpty()) return@coroutineScope answer.copy(items = kept)
+            }
+            page
+        }
+    }
+
+    /** [block], or null for anything it throws but a cancellation. */
+    private suspend fun <T> quietly(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /** What one streamed round found, as one page for the kept answer, and how it ended. */
+    private class Round(val page: AllChatsPage, val read: AddedChatsSearch.Streamed)
+
+    /**
+     * [chats] streamed into the cards for [query]: each chat's cards merged in as it answers
+     * (appended after what is listed, never reordering it), [GlobalSearchState.chatsRead] counted
+     * up. With [untilEnough] no new chat is taken once the round has [GlobalSearch.FIRST_GROUPS]
+     * new cards, or has read [ROUND_CHATS] chats with something listed; scrolling on reads the
+     * next ones ([loadMore]). Every chat failing (none slow, nothing listed) throws the first
+     * refusal, so the screen says the search failed rather than "Nothing found".
+     */
+    private suspend fun streamRound(query: SearchQuery, filters: SearchFilters, chats: List<Long>, untilEnough: Boolean, first: Boolean = false): Round {
+        val spellAll = order.take(AllChatsSearch.CHATS_PER_PAGE).toHashSet()
+        val cardsBefore = _state.value.shown.size
+        val readNow = java.util.concurrent.atomic.AtomicInteger()
+        val found = java.util.Collections.synchronizedList(ArrayList<MediaItem>())
+        val briefs = java.util.concurrent.ConcurrentHashMap<Long, ChatBrief>()
+        val read = AddedChatsSearch.stream(
+            chats,
+            fatal = { it is VideoSearchSource.Offline },
+            enough = {
+                val cards = _state.value.shown.size
+                untilEnough && (cards - cardsBefore >= GlobalSearch.FIRST_GROUPS || (cards > 0 && readNow.get() >= ROUND_CHATS))
+            },
+            onWait = { seconds -> _state.update { it.copy(floodWait = seconds) } },
+            ask = { chatId -> askChat(query, chatId, filters, chatId in spellAll) },
+            onDone = { _, page ->
+                readNow.incrementAndGet()
+                // The kids lock again, as it is now: a chat locked while the search ran lists nothing.
+                val allowedNow = activeGate()
+                val items = page?.items?.filter { KidsLock.allows(allowedNow, it.chatId) }.orEmpty()
+                if (page != null && items.isNotEmpty()) {
+                    found += items
+                    page.chats.forEach { briefs[it.id] = it }
+                    absorb(page.copy(items = items), keepTo = query)
+                }
+                _state.update { s ->
+                    val listed = s.shown.isNotEmpty()
+                    // The first round turns "searching" (skeletons) into "still searching" (a thin
+                    // bar over the cards) once anything is listed; a later round keeps its own flag.
+                    if (first) {
+                        s.copy(chatsRead = s.chatsRead + 1, searching = s.searching && !listed, stillSearching = s.stillSearching || listed)
+                    } else {
+                        s.copy(chatsRead = s.chatsRead + 1)
+                    }
+                }
+            },
+        )
+        missedFailed = missedFailed + read.failed
+        missedSlow = missedSlow + read.slow
+        _state.update { it.copy(slowChats = missedSlow.distinct().size, partial = missedFailed.isNotEmpty(), failedChats = missedFailed.distinct().size, floodWait = 0) }
+        val first = read.firstError
+        if (read.answered == 0 && first != null && read.slow.isEmpty() && _state.value.shown.isEmpty()) throw first
+        val page = AllChatsPage(
+            items = found.toList(),
+            cursor = AllChatsCursor(),
+            chats = briefs.values.toList(),
+            failedChats = read.failed.size + read.slow.size,
+        )
+        return Round(page, read)
+    }
+
+    /** The cursor after [read] took chats from [from] on in [order]. */
+    private fun cursorAfter(from: Int, read: AddedChatsSearch.Streamed): AllChatsCursor {
+        val reached = (from + read.next).coerceAtMost(order.size)
+        val done = reached >= order.size
+        return AllChatsCursor(chatsSearched = reached, videoDone = done, documentDone = done)
+    }
+
+    /** Try again after some chats failed or were slow: those chats alone, appended to what is listed. */
+    private fun retryMissed() {
+        val chats = (missedFailed + missedSlow).distinct()
+        val now = _state.value
+        missedFailed = emptyList()
+        missedSlow = emptyList()
+        job?.cancel()
+        // A page being read when Try again was pressed is let go with the job: its spinner goes
+        // too, or "Searching your chats" stood over the list for good (2026-12-06).
+        _state.update {
+            it.copy(
+                stillSearching = true, loadingMore = false, partial = false, slowChats = 0, failedChats = 0,
+                chatsRead = (it.chatsRead - chats.size).coerceAtLeast(0),
+            )
+        }
+        job = viewModelScope.launch {
+            try {
+                source.ready()
+                val round = streamRound(now.query, now.filters, chats, untilEnough = false)
+                keepNext(now.query, now.filters, round.page)
+                _state.update { it.copy(stillSearching = false) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: VideoSearchSource.Offline) {
+                missedFailed = chats
+                _state.update { it.copy(stillSearching = false, offline = true) }
+            } catch (_: Exception) {
+                missedFailed = chats
+                _state.update { it.copy(stillSearching = false, partial = true, failedChats = chats.size) }
+            }
+        }
+    }
 
     private var job: Job? = null
     private var localJob: Job? = null
@@ -206,18 +841,47 @@ class GlobalSearchViewModel(
     /** What the app already knew that answers the query on screen: the local half of [start]. */
     private var localNow: List<MediaItem> = emptyList()
 
+    /**
+     * The chats and filters Telegram was last asked over ([keyOf]'s scope); null before the first
+     * search. Cards are carried from one set of words to the next only within the same scope: a
+     * new chat type or another set of chats starts from the local half.
+     */
+    private var lastScope: String? = null
+
     init {
+        // A chat added or removed while words are searched: the chats read so far, the pages kept
+        // and the cursor (a count of chats) are of the old set, so the words are searched again.
+        viewModelScope.launch {
+            var seen = choice.value.ids
+            choice.collect { now ->
+                if (now.ids == seen) return@collect
+                seen = now.ids
+                val text = _state.value.query.text
+                if (!_state.value.query.isEmpty) startVideos(text, settle = 0, force = true)
+            }
+        }
         // The kids lock coming on, or a chat removed in the picker, while results are listed
         // takes its chats out of them at once.
         viewModelScope.launch {
-            ChatGate.browsing.collect { allowed ->
-                if (allowed != null) _state.update { s -> s.copy(groups = s.groups.filter { g -> g.copies.all { KidsLock.allows(allowed, it.chatId) } }) }
+            gate.collect { browsing ->
+                val allowed = if (everyChat) wholeGate.value else browsing
+                if (allowed != null) _state.update { s ->
+                    s.copy(
+                        groups = s.groups.filter { g -> g.copies.all { KidsLock.allows(allowed, it.chatId) } },
+                        topics = s.topics.filter { KidsLock.allows(allowed, it.chatId) },
+                        // Worked out before the lock: dropped, the next letter asks again through it.
+                        suggestions = emptyList(),
+                    )
+                }
             }
         }
     }
 
     /** The text changed: local matches now, Telegram after the settle. Blank clears it all. */
-    fun type(text: String) = start(text, settle = settleMs)
+    fun type(text: String) {
+        start(text, settle = settleMs)
+        suggest(text)
+    }
 
     /**
      * The keyboard's search key, or a recent search picked: Telegram at once, and remembered.
@@ -236,17 +900,80 @@ class GlobalSearchViewModel(
     fun remember(text: String = _state.value.query.text) {
         val clean = GlobalSearch.clean(text)
         if (!GlobalSearch.searchable(clean)) return
-        viewModelScope.launch { runCatching { onSearched?.invoke(clean) } }
+        viewModelScope.launch { val _ = runCatching { onSearched?.invoke(clean) } }
     }
 
     fun setFilters(filters: SearchFilters) {
-        val before = _state.value.filters
-        _state.update { it.copy(filters = filters) }
-        if (filters.serverSide != before.serverSide && !_state.value.query.isEmpty) start(_state.value.query.text, settle = 0, force = true)
+        val beforePersisted = persistedFilters
+        val before = _state.value
+        if (filters.isDefault || filters.chatType != before.filters.chatType) {
+            priorChatType = null
+        }
+        applyFilters(filters)
+        val afterPersisted = persistedFilters
+        if (afterPersisted != beforePersisted) {
+            onFiltersChanged?.let { tell -> val _ = runCatching { tell(afterPersisted) } }
+        }
+    }
+
+    /** The filters this device kept ([onFiltersChanged]), put back as the page opens; nothing is told back. */
+    fun restoreFilters(filters: SearchFilters) {
+        val now = _state.value
+        if (now.chatsFirst && priorChatType != null) {
+            priorChatType = filters.chatType
+            applyFilters(filters.copy(chatType = now.filters.chatType))
+        } else {
+            applyFilters(filters)
+        }
+    }
+
+    private fun applyFilters(filters: SearchFilters) {
+        val before = _state.value
+        val nextChatsFirst = if (filters.isDefault) false else before.chatsFirst
+        if (filters == before.filters && nextChatsFirst == before.chatsFirst) return
+        _state.update { it.copy(filters = filters, chatsFirst = nextChatsFirst) }
+        if (filters.serverSide != before.filters.serverSide && !_state.value.query.isEmpty) start(_state.value.query.text, settle = 0, force = true)
+    }
+
+    /**
+     * Scopes the search to chats ([chatsFirst] = true, with [chatType] when the Chats page was
+     * already narrowed to Channels, Groups or People), or clears that scope ([chatsFirst] = false)
+     * and restores the viewer's prior [SearchFilters.chatType] without writing the temporary scope
+     * to disk.
+     */
+    fun setChatsFirst(chatsFirst: Boolean, chatType: SearchChatType? = null) {
+        val before = _state.value
+        val nextFilters = if (chatsFirst) {
+            if (priorChatType == null) priorChatType = before.filters.chatType
+            if (chatType != null) before.filters.copy(chatType = chatType) else before.filters
+        } else {
+            val restored = priorChatType
+            priorChatType = null
+            if (restored != null) before.filters.copy(chatType = restored) else before.filters
+        }
+        if (before.chatsFirst == chatsFirst && nextFilters == before.filters) return
+        _state.update { it.copy(chatsFirst = chatsFirst, filters = nextFilters) }
+        if (nextFilters.serverSide != before.filters.serverSide && !_state.value.query.isEmpty) {
+            start(_state.value.query.text, settle = 0, force = true)
+        }
     }
 
     fun setSort(sort: SearchSort) {
         _state.update { it.copy(sort = sort, groups = GlobalSearch.order(it.groups, it.query, sort)) }
+    }
+
+    /**
+     * "Search my other chats" (HX62): the same words once more over every chat of the account,
+     * not only the added ones, listed with what was found already. A one-off: the next words go
+     * back to the added chats. Nothing to do when nothing was added (every chat is searched
+     * already) or the search has no words.
+     */
+    fun searchOtherChats() {
+        val now = _state.value
+        if (!now.canSearchOthers) return
+        everyChat = true
+        everyChatWords = now.query.server
+        startVideos(now.query.text, settle = 0, force = true)
     }
 
     /** Clears every filter, from the empty state's one tap. */
@@ -256,30 +983,73 @@ class GlobalSearchViewModel(
     fun loadMore() {
         val now = _state.value
         if (now.query.isEmpty || now.busy || now.loadingMore || now.endReached || now.error != null || now.offline) return
+        if (now.moreFailed) return
         if (job?.isActive == true) return
         if (now.groups.size >= GlobalSearch.MAX_GROUPS) return
         _state.update { it.copy(loadingMore = true) }
+        if (streaming() && order.isNotEmpty()) {
+            // The next chosen chats, streamed as the first ones were.
+            job = viewModelScope.launch {
+                val from = cursor.chatsSearched
+                try {
+                    source.ready()
+                    val round = streamRound(now.query, now.filters, order.drop(from), untilEnough = true)
+                    cursor = cursorAfter(from, round.read)
+                    keepNext(now.query, now.filters, round.page.copy(cursor = cursor))
+                    _state.update { it.copy(loadingMore = false, moreFailed = false, endReached = cursor.done) }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    _state.update { s -> s.copy(loadingMore = false, moreFailed = true) }
+                }
+            }
+            return
+        }
         job = viewModelScope.launch {
-            runCatching { source.page(serverQuery, cursor, now.filters) }
+            runCatching { if (windowed()) fetchWindow(now.query, cursor, now.filters) else fetch(serverQuery, cursor, now.filters) }
                 .onSuccess { page ->
                     cursor = page.cursor
                     keepNext(now.query, now.filters, page)
                     absorb(page)
-                    _state.update { it.copy(loadingMore = false, endReached = page.cursor.done) }
+                    noteFailed(page)
+                    _state.update { it.copy(loadingMore = false, moreFailed = false, endReached = page.cursor.done) }
                 }
                 .onFailure {
                     if (it is CancellationException) throw it
-                    // A page that failed half way down keeps what is on screen; the next scroll
-                    // to the end asks again.
-                    _state.update { s -> s.copy(loadingMore = false) }
+                    // A page that failed half way down keeps what is on screen and ends in a Try
+                    // again row; scrolling alone does not ask again (it would loop on a dead line).
+                    _state.update { s -> s.copy(loadingMore = false, moreFailed = true) }
                 }
         }
     }
 
-    /** After a failure: the same query again, without the wait. */
+    /** The Try again row after a page failed: asks for that page once more. */
+    fun retryMore() {
+        if (!_state.value.moreFailed) return
+        _state.update { it.copy(moreFailed = false) }
+        loadMore()
+    }
+
+    /**
+     * After a failure: the same query again, without the wait. When only some chosen chats failed
+     * or were slow, and the rest answered, those chats alone are asked again and what they find
+     * is added to the list.
+     */
     fun retry() {
+        val now = _state.value
+        val text = now.query.text
+        if (text.isBlank()) return
+        if (streaming() && (missedFailed.isNotEmpty() || missedSlow.isNotEmpty()) && now.error == null && !now.offline && !now.busy) {
+            retryMissed()
+            return
+        }
+        start(text, settle = 0, force = true)
+    }
+
+    /** The topics' own Try again: only the topics are asked again, the videos stay. */
+    fun retryTopics() {
         val text = _state.value.query.text
-        if (text.isNotBlank()) start(text, settle = 0, force = true)
+        if (text.isNotBlank()) findTopics(GlobalSearch.clean(text), settle = 0, force = true)
     }
 
     /** The connection came back: a search that could only list this device's videos asks Telegram. */
@@ -289,10 +1059,19 @@ class GlobalSearchViewModel(
 
     /**
      * Whether [item] can still be opened: false when its message was deleted or its chat left
-     * since the search, and then its card goes. Null and true both open it.
+     * since the search, and then its card goes. Unreachable, no answer within
+     * [VideoSearchSource.CHECK_MS], a copy on this device and a search that is offline all open
+     * it: the page handles a video that turns out to be gone.
      */
     suspend fun check(item: MediaItem): Boolean {
-        val there = runCatching { source.stillThere(item) }.getOrNull()
+        if (item.onDevice || _state.value.offline) return true
+        val there = try {
+            kotlinx.coroutines.withTimeoutOrNull(VideoSearchSource.CHECK_MS) { source.stillThere(item) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
         if (there == false) {
             _state.update { s ->
                 s.copy(groups = s.groups.mapNotNull { g ->
@@ -305,11 +1084,117 @@ class GlobalSearchViewModel(
     }
 
     private fun start(text: String, settle: Long, force: Boolean = false) {
+        startVideos(text, settle, force)
+        findTopics(GlobalSearch.clean(text), settle, force)
+        findTitles(settle, force)
+    }
+
+    private var titleJob: Job? = null
+
+    /**
+     * "Search only my chats" (issue 44, [com.tmplayer.online.MetaSettings.searchOnlyMine]): no online
+     * titles above the cards and no "Where to watch", and nothing is asked of TMDB. Set by the screen
+     * from the setting as it changes; the videos found in the viewer's chats are the same either way.
+     */
+    @Volatile
+    private var onlyMyChats: Boolean = false
+
+    /** Applies the setting now: turning it on clears the titles on screen, turning it off asks for them again. */
+    fun setOnlyMyChats(on: Boolean) {
+        if (onlyMyChats == on) return
+        onlyMyChats = on
+        if (on) _state.update { it.copy(watching = null) }
+        findTitles(settle = 0, force = true)
+    }
+
+    /** The TMDB question the titles on screen answer (or are being found for); null for none. */
+    private var titleAsked: MetaQuery? = null
+
+    /**
+     * Any film or show the words name (HX41), into [GlobalSearchState.titles]: TMDB once the typing
+     * has settled for [settle], one question per settled set of words (the question itself is at
+     * most four calls through [OnlineMetadata]'s own limiter, and kept in memory for the run). A
+     * quality or a space changing asks nothing new. With lookups off or no key nothing is asked
+     * and the cards are the whole answer; offline or throttled leaves a quiet Try again
+     * ([retryTitles]). A new letter cancels what was asked.
+     */
+    private fun findTitles(settle: Long, force: Boolean) {
+        val source = titleSource ?: return
+        val query = _state.value.query
+        val asking = if (onlyMyChats) null else GlobalSearch.titleQuery(query)
+        if (asking == null) {
+            titleJob?.cancel()
+            titleAsked = null
+            _state.update { it.copy(titles = emptyList(), titleLookup = TitleLookup.Idle, watching = null) }
+            return
+        }
+        val same = asking.title.equals(titleAsked?.title, ignoreCase = true) && asking.year == titleAsked?.year
+        if (same && !force && (titleJob?.isActive == true || _state.value.titleLookup == TitleLookup.Found)) return
+        titleJob?.cancel()
+        titleAsked = asking
+        _state.update { it.copy(titleLookup = TitleLookup.Looking) }
+        titleJob = viewModelScope.launch {
+            if (settle > 0) delay(settle)
+            val answer = try {
+                source.titles(asking)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                PosterChoices.Unavailable
+            }
+            _state.update { s ->
+                when (answer) {
+                    is PosterChoices.Found -> s.copy(titles = answer.choices, titleLookup = TitleLookup.Found)
+                    PosterChoices.Off, PosterChoices.NoKey -> s.copy(titles = emptyList(), titleLookup = TitleLookup.Off)
+                    PosterChoices.Unavailable -> s.copy(titles = emptyList(), titleLookup = TitleLookup.Unavailable)
+                }
+            }
+        }
+    }
+
+    /** The titles' own Try again, after TMDB could not be reached: only the titles are asked again. */
+    fun retryTitles() {
+        if (_state.value.titleLookup != TitleLookup.Unavailable) return
+        findTitles(settle = 0, force = true)
+    }
+
+    /**
+     * Opens "Where to watch" for [title] (HX41): TMDB's legal streaming and rental list for the
+     * viewer's region, one call, kept for the run. A second press while it is asking does nothing.
+     */
+    fun openWhereToWatch(title: PosterChoice) {
+        val source = titleSource ?: return
+        if (onlyMyChats) return
+        val open = _state.value.watching
+        if (open != null && open.first == title && open.second != WhereToWatch.Unavailable) return
+        _state.update { it.copy(watching = title to null) }
+        viewModelScope.launch {
+            val answer = try {
+                source.whereToWatch(title)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                WhereToWatch.Unavailable
+            }
+            // Closed, or another title opened meanwhile: the answer is not shown over it.
+            _state.update { s -> if (s.watching?.first == title) s.copy(watching = title to answer) else s }
+        }
+    }
+
+    fun closeWhereToWatch() = _state.update { it.copy(watching = null) }
+
+    private fun startVideos(text: String, settle: Long, force: Boolean) {
         val query = GlobalSearch.parse(text)
+        val tooShort = GlobalSearch.isTooShort(text)
         val now = _state.value
-        if (!force && query == now.query) return
+        if (!force && query == now.query) {
+            if (now.tooShort != tooShort) _state.update { it.copy(tooShort = tooShort) }
+            return
+        }
+        // The one-off search of every chat lasts for its own words only.
+        if (everyChat && (query.isEmpty || query.server != everyChatWords)) everyChat = false
         // The kids lock and the added chats (HX27): search lists videos from the added chats alone.
-        val allowed = ChatGate.browsing.value
+        val allowed = activeGate()
         // Only the words around Telegram's part changed (a quality marker, a space): the answer
         // asked for, or about to be, stands, and the new words only screen and rank it.
         if (!force && !query.isEmpty && query.server == now.query.server && (asked == query.server || now.settling) &&
@@ -320,7 +1205,7 @@ class GlobalSearchViewModel(
             localJob = viewModelScope.launch {
                 val local = withContext(work) { GlobalSearch.localVideos(known() + alsoKnown, query, allowed, ::onlineNames) }
                 localNow = local
-                regroup { s -> GlobalSearch.merge(GlobalSearch.order(s.groups, query, s.sort), local, query, s.sort, identity) }
+                regroup { s -> GlobalSearch.merge(GlobalSearch.order(s.groups, query, s.sort), local, query, s.sort, identityNow) }
             }
             return
         }
@@ -333,7 +1218,14 @@ class GlobalSearchViewModel(
             // Cleared, or down to one letter: whatever was waiting to be asked is dropped, and the
             // screen goes back to its recent searches.
             localNow = emptyList()
-            _state.value = GlobalSearchState(query = query, filters = now.filters, sort = now.sort)
+            _state.value = GlobalSearchState(
+                query = query, filters = now.filters, sort = now.sort,
+                topics = now.topics, topicsSearching = now.topicsSearching, topicsError = now.topicsError, topicsPartial = now.topicsPartial,
+                addedOnly = addedOnlyNow(),
+                allChatsOn = allChatsNow(),
+                chatsFirst = now.chatsFirst,
+                tooShort = tooShort,
+            )
             return
         }
         localNow = emptyList()
@@ -347,27 +1239,62 @@ class GlobalSearchViewModel(
             chats = now.chats,
             searching = settle <= 0,
             settling = settle > 0,
+            topics = now.topics,
+            topicsSearching = now.topicsSearching,
+            topicsError = now.topicsError,
+            topicsPartial = now.topicsPartial,
+            addedOnly = addedOnlyNow(),
+                allChatsOn = allChatsNow(),
+            everyChat = everyChat,
+            // The titles stay up until the new words' own answer replaces them ([findTitles]).
+            titles = now.titles,
+            titleLookup = now.titleLookup,
+            // Kept until the new words' own suggestions replace them, so the row never blinks out between letters.
+            suggestions = now.suggestions,
+            watching = now.watching,
+            chatsFirst = now.chatsFirst,
         )
-        val kept = cache?.peek<Answer>(keyOf(query, now.filters), PageQueries.SEARCH_STALE_MS)
+        val key = keyOf(query, now.filters)
+        val kept = cache?.peek<Answer>(key, PageQueries.SEARCH_STALE_MS)
         if (kept != null) {
             serverQuery = kept.data.serverQuery
             cursor = kept.data.cursor
             asked = query.server
+            order = kept.data.order
+            missedFailed = emptyList()
+            missedSlow = emptyList()
         }
+        // Narrower words than a kept search ("res" then "resi"): its cards, narrowed here, at once.
+        val refined = if (kept == null) refinable(query, now.filters) else emptyList()
+        // "Search my other chats" asks the same words again: what the added chats gave stays listed.
+        val widening = everyChat && now.groups.isNotEmpty() && !now.query.isEmpty && now.query.server == query.server
+        // Another chat type, the archive, or another set of chats: nothing listed for the old scope is carried.
+        val sameScope = lastScope == null || lastScope == key.scope
         job = viewModelScope.launch {
             // The local half, off the main thread: no connection needed and no wait. What was
             // listed and still answers the new words stays up until Telegram's answer takes its
             // place.
             val local = withContext(work) { GlobalSearch.localVideos(known() + alsoKnown, query, allowed, ::onlineNames) }
+            val narrowed = if (refined.isEmpty()) emptyList() else withContext(work) {
+                refined.filter { KidsLock.allows(allowed, it.chatId) && GlobalSearch.matchesLocally(it, query, onlineNames(it)) }
+            }
             localNow = local
             regroup { s ->
                 val carried = GlobalSearch.order(
-                    s.groups.filter { g -> g.copies.any { GlobalSearch.matchesLocally(it, query, onlineNames(it)) } },
+                    when {
+                        widening -> s.groups
+                        !sameScope -> emptyList()
+                        else -> s.groups.filter { g -> g.copies.any { GlobalSearch.matchesLocally(it, query, onlineNames(it)) } }
+                    },
                     query,
                     s.sort,
                 )
-                GlobalSearch.merge(carried, local, query, s.sort, identity)
+                GlobalSearch.merge(GlobalSearch.merge(carried, narrowed, query, s.sort, identityNow), local, query, s.sort, identityNow)
             }
+            // Marked "From your recent chats" until Telegram lists them too.
+            val telegrams = narrowed.mapTo(HashSet()) { it.id }
+            if (sameScope) now.groups.forEach { g -> g.copies.forEach { if (it.id !in now.fromRecent) telegrams += it.id } }
+            _state.update { s -> s.copy(fromRecent = local.mapNotNullTo(HashSet()) { item -> item.id.takeIf { it !in telegrams } }) }
             // The same words searched before: Telegram's pages from then, listed at once through
             // the kids lock and the added chats as they are now, and asked again only once stale.
             if (kept != null) {
@@ -382,7 +1309,97 @@ class GlobalSearchViewModel(
                 // Asked only now, so only now does the screen say it is searching.
                 _state.update { it.copy(settling = false, searching = kept == null) }
             }
-            firstAnswer(query, fresh = kept == null)
+            firstAnswer(query, fresh = kept == null && !widening)
+        }
+    }
+
+    /**
+     * Topics whose names answer [words] (U14), into [GlobalSearchState.topics].
+     *
+     * What this device already holds first and at once: the topics of the groups whose tabs were
+     * opened. Then, once the typing has settled for [settle], Telegram, within [TopicSearch]'s
+     * budget: the chat list's groups in order, looked up in TDLib's memory until
+     * [TopicSearch.CHATS_PER_SEARCH] with topics are found (at most
+     * [TopicSearch.FORUM_CHECKS_PER_SEARCH] looked at), [TopicSearch.AT_ONCE] asked at a time.
+     * A new letter cancels it all; a FLOOD_WAIT is waited out by the call that got it while the
+     * others go on ([ChatRepository.searchForumTopics]). Only when every group asked refused, and
+     * nothing was found, does the group say it failed.
+     */
+    private fun findTopics(words: String, settle: Long, force: Boolean) {
+        val source = topicSource ?: return
+        if (!force && words == topicWords) return
+        topicJob?.cancel()
+        topicWords = words
+        val chats = chatList
+        if (!GlobalSearch.searchable(words) || chats.isEmpty()) {
+            _state.update { it.copy(topics = emptyList(), topicsSearching = false, topicsError = null, topicsPartial = false) }
+            return
+        }
+        val allowed = gate.value
+        val includeArchived = _state.value.filters.includeArchived
+        topicJob = viewModelScope.launch {
+            val order = withContext(work) { chats.withIndex().associate { it.value.id to it.index } }
+            val candidates = withContext(work) {
+                TopicSearch.candidates(chats, words, { KidsLock.allows(allowed, it) }, forums::get, includeArchived)
+            }
+            // The groups whose topics are kept from an earlier visit are matched from them, for free.
+            val kept = candidates.mapNotNull { chat -> source.known(chat.id)?.let { chat to it } }
+            val local = withContext(work) {
+                kept.flatMap { (chat, topics) -> TopicSearch.hits(chat.id, chat.title, topics, words, fromTelegram = false) }
+            }
+            val keptIds = kept.mapTo(HashSet()) { it.first.id }
+            _state.update { it.copy(topics = TopicSearch.rank(local, order), topicsSearching = true, topicsError = null, topicsPartial = false) }
+            if (settle > 0) delay(settle)
+
+            // The groups with topics, from TDLib's memory, within the budget.
+            val asking = mutableListOf<ChatSummary>()
+            var looked = 0
+            var partial = false
+            for (chat in candidates) {
+                if (chat.id in keptIds) continue
+                if (asking.size >= TopicSearch.CHATS_PER_SEARCH || looked >= TopicSearch.FORUM_CHECKS_PER_SEARCH) {
+                    partial = true
+                    break
+                }
+                val forum = forums[chat.id] ?: run {
+                    looked++
+                    runCatching { source.isForum(chat.id) }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+                        ?.also { forums[chat.id] = it }
+                }
+                if (forum == true) asking += chat
+            }
+
+            val found = java.util.Collections.synchronizedList(ArrayList(local))
+            val failures = java.util.concurrent.atomic.AtomicInteger()
+            var failure: Throwable? = null
+            val permits = Semaphore(TopicSearch.AT_ONCE)
+            coroutineScope {
+                asking.forEach { chat ->
+                    launch {
+                        permits.withPermit {
+                            try {
+                                val topics = source.search(chat.id, words, TopicSearch.TOPICS_PER_CHAT)
+                                found += TopicSearch.hits(chat.id, chat.title, topics, words, fromTelegram = true)
+                                val ranked = withContext(work) { TopicSearch.rank(found.toList(), order) }
+                                _state.update { it.copy(topics = ranked) }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                failures.incrementAndGet()
+                                failure = e
+                            }
+                        }
+                    }
+                }
+            }
+            val failed = failure?.takeIf { asking.isNotEmpty() && failures.get() == asking.size && found.isEmpty() }
+            _state.update {
+                it.copy(
+                    topicsSearching = false,
+                    topicsError = failed?.let { e -> Failures.humanise(e) },
+                    topicsPartial = partial,
+                )
+            }
         }
     }
 
@@ -390,39 +1407,96 @@ class GlobalSearchViewModel(
      * Telegram's first answer for [query]. A [fresh] one takes the place of whatever was carried
      * over from the words before ([start]); a revalidation of kept pages merges into them.
      */
+    /**
+     * The first page of each release spelling of [query] ([GlobalSearch.variants]), matched here
+     * against the words (a spelling is looser than they are) and merged, kept beside the answer
+     * without taking its cursor: Load more pages the words as typed. A spelling that fails is not
+     * the search failing; the answer to the words stands.
+     */
+    private suspend fun alsoSpelled(query: SearchQuery, filters: SearchFilters) {
+        for (spelling in GlobalSearch.variants(query.server)) {
+            val spelled = try {
+                fetch(spelling, AllChatsCursor(), filters)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                continue
+            }
+            val answering = spelled.copy(items = withContext(work) { spelled.items.filter { GlobalSearch.matchesLocally(it, query, onlineNames(it)) } })
+            if (answering.items.isEmpty()) continue
+            keepBeside(query, filters, answering)
+            absorb(answering, keepTo = query)
+        }
+    }
+
     private suspend fun firstAnswer(query: SearchQuery, fresh: Boolean = true, floodRetries: Int = 0) {
         val filters = _state.value.filters
         asked = query.server
+        lastScope = keyOf(query, filters).scope
         try {
             var pages = 0
             serverQuery = query.server
-            var page = source.page(serverQuery, AllChatsCursor(), filters)
-            pages++
-            if (page.items.isEmpty()) {
-                // Telegram matches whole words, and to it "Harbour_Notes" is one: try the query
-                // spelled as release names spell it, then its longest word alone.
-                val tries = GlobalSearch.variants(query.server) + listOfNotNull(com.tmplayer.data.AllChatsSearch.fallbackQuery(query.server))
-                for (spelling in tries) {
-                    val retry = source.page(spelling, AllChatsCursor(), filters)
-                    pages++
-                    if (retry.items.isNotEmpty()) {
-                        serverQuery = spelling
-                        page = retry
-                        break
+            if (streaming()) {
+                source.ready()
+                order = chosenOrder()
+                missedFailed = emptyList()
+                missedSlow = emptyList()
+                _state.update { it.copy(chatsRead = 0, chatsTotal = order.size, slowChats = 0, failedChats = 0, partial = false) }
+                val round = streamRound(query, filters, order, untilEnough = true, first = true)
+                cursor = cursorAfter(0, round.read)
+                val page = round.page.copy(cursor = cursor)
+                keepFirst(query, filters, page)
+                _state.update { it.copy(searching = false, stillSearching = false, endReached = cursor.done) }
+                if (_state.value.groups.isNotEmpty()) {
+                    rememberJob = viewModelScope.launch {
+                        delay(rememberMs)
+                        remember(query.text)
                     }
+                }
+                return
+            }
+            val windows = windowed()
+            var page = if (windows) fetchWindow(query, AllChatsCursor(), filters) else fetch(serverQuery, AllChatsCursor(), filters)
+            pages++
+            val typedFound = page.items.isNotEmpty()
+            if (!windows && page.items.isEmpty()) {
+                // Telegram matches whole words, and to it "Harbour_Notes" is one: try the query
+                // spelled as release names spell it, then its longest word alone, all at once
+                // (one round trip more, not one per spelling), the first in that order that found something.
+                val tries = GlobalSearch.variants(query.server) + listOfNotNull(com.tmplayer.data.AllChatsSearch.fallbackQuery(query.server))
+                val answers = coroutineScope { tries.map { spelling -> async { quietly { fetch(spelling, AllChatsCursor(), filters) } } }.awaitAll() }
+                pages += tries.size
+                val hit = answers.indexOfFirst { it != null && it.items.isNotEmpty() }
+                if (hit >= 0) {
+                    serverQuery = tries[hit]
+                    page = answers[hit] ?: page
                 }
             }
             cursor = page.cursor
             keepFirst(query, filters, page)
             absorb(page, keepTo = query, fresh = fresh)
-            _state.update { it.copy(searching = false, endReached = page.cursor.done) }
+            noteFailed(page)
+            // One update: no frame between "asked" and "still asking" that says "Nothing found".
+            _state.update { s ->
+                val n = s.copy(searching = false, endReached = page.cursor.done)
+                n.copy(stillSearching = GlobalSearch.wantsMore(n.shown.size, pages, cursor.done))
+            }
+            // The release spellings' first pages, asked even when the words as typed found
+            // something (HX98), once that answer is on screen: a caption that names the title in
+            // plain words finds the small copies posted as videos, while the large files (a 4K
+            // release, the pieces of a split one) are named "Harbour.Notes.2160p.mkv", one word to
+            // Telegram, and were never seen.
+            if (typedFound) alsoSpelled(query, filters)
+            // An empty page is not the end: chosen chats are read a window at a time, so the
+            // next chats may hold what these did not. Asks on until something is listed or the chats run out.
             while (GlobalSearch.wantsMore(_state.value.shown.size, pages, cursor.done)) {
                 _state.update { it.copy(stillSearching = true) }
-                val next = source.page(serverQuery, cursor, filters)
+                val next = if (windows) fetchWindow(query, cursor, filters) else fetch(serverQuery, cursor, filters)
                 pages++
                 cursor = next.cursor
                 keepNext(query, filters, next)
                 absorb(next, keepTo = query)
+                noteFailed(next)
                 _state.update { it.copy(endReached = next.cursor.done) }
             }
             _state.update { it.copy(stillSearching = false) }
@@ -452,7 +1526,7 @@ class GlobalSearchViewModel(
             }
             asked = ""
             _state.update {
-                it.copy(searching = false, stillSearching = false, error = Failures.humanise(e))
+                it.copy(searching = false, stillSearching = false, error = Failures.humanise(e), errorKind = classifySearchError(e))
             }
         }
     }
@@ -467,8 +1541,13 @@ class GlobalSearchViewModel(
         val kept = if (!fallback) page.items else withContext(work) { page.items.filter { GlobalSearch.matchesLocally(it, keepTo, onlineNames(it)) } }
         val local = localNow
         regroup(chats = page.chats.associateBy { it.id }) { s ->
-            val base = if (fresh) GlobalSearch.merge(emptyList(), local, s.query, s.sort, identity) else s.groups
-            GlobalSearch.merge(base, kept, s.query, s.sort, identity)
+            val base = if (fresh) GlobalSearch.merge(emptyList(), local, s.query, s.sort, identityNow) else s.groups
+            GlobalSearch.merge(base, kept, s.query, s.sort, identityNow)
+        }
+        // Telegram listed them too: no longer only "From your recent chats".
+        if (_state.value.fromRecent.isNotEmpty() && kept.isNotEmpty()) {
+            val listed = kept.mapTo(HashSet()) { it.id }
+            _state.update { s -> s.copy(fromRecent = s.fromRecent - listed) }
         }
     }
 
@@ -485,10 +1564,15 @@ class GlobalSearchViewModel(
         }
     }
 
+    /** Whether search reads the added chats alone: the viewer picked chats (HX27), however few. */
+    private fun addedOnlyNow(): Boolean = choice.value.mode == com.tmplayer.data.AddedMode.Picked
+
+    private fun allChatsNow(): Boolean = choice.value.mode == com.tmplayer.data.AddedMode.All
+
     /** The online title of [item], when the providers have already been asked about it. */
     private fun onlineNames(item: MediaItem): List<String> {
         val online = OnlineMetadata.current ?: return emptyList()
-        val query = item.metaQuery ?: return emptyList()
+        val query = com.tmplayer.data.VideoCorrections.queryOf(item) ?: return emptyList()
         val found = runCatching { online.peek(query) }.getOrNull() as? MetaResult.Found ?: return emptyList()
         return listOf(found.info.title)
     }
@@ -505,5 +1589,11 @@ class GlobalSearchViewModel(
 
         /** Flood waits a search waits out by itself before it says it failed. */
         const val MAX_FLOOD_RETRIES = 2
+
+        /** Searches kept in memory for the run, each with what it found: the last twenty. */
+        const val KEPT_QUERIES = 20
+
+        /** Chosen chats one streamed round reads at least, while it lists anything, before it waits for a scroll. */
+        const val ROUND_CHATS = AllChatsSearch.CHATS_PER_PAGE * GlobalSearch.FIRST_PAGES
     }
 }

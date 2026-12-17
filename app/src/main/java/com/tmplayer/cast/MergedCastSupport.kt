@@ -43,6 +43,7 @@ class MergedCastSupport(
     override val remote: StateFlow<RemoteStatus> = _remote.asStateFlow()
 
     override val offLan: StateFlow<Boolean> get() = dlna.offLan
+    override val manualTvs: ManualTvs? get() = dlna.manualTvs
 
     init {
         for (side in listOf(google, dlna)) {
@@ -73,6 +74,7 @@ class MergedCastSupport(
     }
 
     override val caps: ReceiverCaps? get() = current.caps
+    override val receiverContainers: Set<Container>? get() = current.receiverContainers
     override val serverAccess: ServerAccess? get() = current.serverAccess
     override val refusal: String? get() = current.refusal
     override fun adapt(plan: CastPlan): CastPlan = current.adapt(plan)

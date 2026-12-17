@@ -1,9 +1,9 @@
 package com.tmplayer.desktop.ui
 
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -21,16 +21,12 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.data.HistoryEdits
 import com.tmplayer.data.HistoryUndo
@@ -40,6 +36,7 @@ import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import com.tmplayer.ui.components.PressButton
 
 /**
  * History's removals on the desktop (Remove from history, Clear history, Remove from Watch later),
@@ -116,7 +113,7 @@ internal fun HistorySelectionBar(
                 Text(if (all) s.browseSelectNone else s.browseSelectAll)
             }
             TextButton(onClick = { selection.clear() }) { Text(s.commonDone) }
-            Button(onClick = onRemove, enabled = count > 0) { Text(s.browseRemoveCount(count)) }
+            PressButton(onClick = onRemove, enabled = count > 0) { Text(s.browseRemoveCount(count)) }
         }
     }
 }
@@ -131,8 +128,7 @@ internal fun TickBox(ticked: Boolean, modifier: Modifier = Modifier, onToggle: (
             .clip(CircleShape)
             .background(if (ticked) Tone.accent else Color.Black.copy(alpha = 0.55f))
             .border(2.dp, Color.White, CircleShape)
-            .semantics { role = Role.Checkbox; stateDescription = if (ticked) s.browseBadgeSelected else "" }
-            .clickable(onClick = onToggle),
+            .toggleable(value = ticked, role = Role.Checkbox, onValueChange = { onToggle() }),
         contentAlignment = Alignment.Center,
     ) {
         if (ticked) Icon(TmIcons.Check, contentDescription = s.browseBadgeSelected, tint = Tone.onAccent, modifier = Modifier.size(16.dp))

@@ -44,6 +44,7 @@ class HomeRowsTest {
     private fun ids(row: HomeRow): List<Long> = when (row) {
         is HomeRow.Continue -> row.records.map { it.messageId }
         is HomeRow.WatchLater -> row.records.map { it.messageId }
+        is HomeRow.Listed -> row.records.map { it.messageId }
         is HomeRow.Chat -> row.entries.flatMap(::idsOf)
         is HomeRow.NewEpisodes -> row.episodes.map { it.item.messageId }
         is HomeRow.Recent -> row.entries.flatMap(::idsOf)
@@ -113,6 +114,7 @@ class HomeRowsTest {
             val size = when (row) {
                 is HomeRow.Continue -> row.records.size
                 is HomeRow.WatchLater -> row.records.size
+                is HomeRow.Listed -> row.records.size
                 is HomeRow.Chat -> row.entries.size
                 is HomeRow.NewEpisodes -> row.episodes.size
                 is HomeRow.Recent -> row.entries.size
@@ -172,6 +174,37 @@ class HomeRowsTest {
         // Nothing from an unstarred chat, nothing that is in Continue, and the search and the
         // chats' own fetches merged without a repeat.
         assertEquals(listOf(newer.messageId, fromSearch.messageId, older.messageId), ids(recent))
+    }
+
+    @Test
+    fun `recent is the newest tiles across the chats with no cap per chat`() {
+        val flood = (1..12).map { video(1, date = 1000 + it) }
+        val other = (1..4).map { video(2, date = 100 + it) }
+        val rows = HomeRows.build(
+            continueWatching = emptyList(),
+            favourites = listOf(chat(1), chat(2)),
+            loaded = mapOf(1L to flood, 2L to other),
+            recent = flood + other,
+        )
+        val recent = rows.filterIsInstance<HomeRow.Recent>().single()
+        val items = recent.entries.filterIsInstance<ShelfEntry.File>().map { it.item }
+        assertEquals(HomeRows.LIMIT, items.size)
+        // Owner 2026-12-08: no per-chat cap, so a busy chat fills the row and matches what it shows.
+        assertEquals(0, items.count { it.chatId == 2L })
+        assertEquals(10, items.count { it.chatId == 1L })
+        assertEquals(items.sortedWith(compareByDescending<MediaItem> { it.date }.thenByDescending { it.messageId }), items)
+            }
+
+    @Test
+    fun `recent is still full when one chat is all there is`() {
+        val flood = (1..12).map { video(1, date = 1000 + it) }
+        val rows = HomeRows.build(
+            continueWatching = emptyList(),
+            favourites = listOf(chat(1), chat(2)),
+            loaded = mapOf(1L to flood, 2L to emptyList()),
+            recent = flood,
+        )
+        assertEquals(HomeRows.LIMIT, rows.filterIsInstance<HomeRow.Recent>().single().entries.size)
     }
 
     @Test
@@ -366,5 +399,61 @@ class HomeRowsTest {
         }.filterIsInstance<ShelfEntry.Show>().first()
         assertEquals(2, show.series.episodeCount)
         assertTrue(rows.drop(1).none { row -> row is HomeRow.Recent && row.entries.any { it is ShelfEntry.File && it.item.messageId == e1.messageId } })
+    }
+
+    @Test
+    fun `unmatched videos without real art stay in Home rows while the hero hides (T2_9)`() {
+        val unmatchedFilm = MediaItem(
+            chatId = 1,
+            messageId = nextId++,
+            fileId = 101,
+            title = "Unmatched.Home.Recording.2024.1080p.mkv",
+            sizeBytes = 1_200_000_000L,
+            durationSec = 5_400,
+            mimeType = "video/x-matroska",
+            thumbnailFileId = 1,
+            miniThumbnail = null,
+            date = 500,
+            fileName = "Unmatched.Home.Recording.2024.1080p.mkv",
+        )
+        val unmatchedResume = MediaItem(
+            chatId = 1,
+            messageId = nextId++,
+            fileId = 102,
+            title = "Local.Play.2023.1080p.mkv",
+            sizeBytes = 950_000_000L,
+            durationSec = 4_800,
+            mimeType = "video/x-matroska",
+            thumbnailFileId = 0,
+            miniThumbnail = null,
+            date = 490,
+            fileName = "Local.Play.2023.1080p.mkv",
+        )
+        val rows = HomeRows.build(
+            continueWatching = listOf(resume(unmatchedResume, updatedAt = 30)),
+            favourites = listOf(chat(1), chat(2)),
+            loaded = mapOf(1L to listOf(unmatchedFilm, unmatchedResume), 2L to emptyList()),
+            recent = listOf(unmatchedFilm, unmatchedResume),
+        )
+        val recentRow = rows.filterIsInstance<HomeRow.Recent>().single()
+        val candidates = HomeFeatured.pick(recentRow.entries)
+        val heroPicks = HomeFeatured.mix(
+            recent = candidates,
+            resume = listOf(unmatchedResume),
+            resumeFirst = true,
+            complete = { HomeFeatured.isComplete(info = null, ownPoster = false) },
+        )
+        assertTrue("hero hides when no video has real art", heroPicks.isEmpty())
+        assertEquals(listOf(unmatchedResume.messageId), rows.filterIsInstance<HomeRow.Continue>().single().records.map { it.messageId })
+        assertTrue(unmatchedFilm.messageId in ids(recentRow))
+
+        // Giving one video an own poster admits only that video to the hero while the other stays in rows.
+        val withOwnPoster = HomeFeatured.mix(
+            recent = candidates,
+            resume = listOf(unmatchedResume),
+            resumeFirst = true,
+            complete = { pick -> HomeFeatured.isComplete(info = null, ownPoster = pick.item.id == unmatchedFilm.id) },
+        )
+        assertEquals(listOf(unmatchedFilm.id), withOwnPoster.map { it.item.id })
     }
 }

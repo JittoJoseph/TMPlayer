@@ -1,26 +1,44 @@
-import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from 'solid-js'
+import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, onMount, Show, Switch } from 'solid-js'
 import { A, useLocation, useNavigate, useParams } from '@solidjs/router'
-import { ArrowLeft02Icon, Cancel01Icon, ClapperboardIcon, Clock01Icon, ListVideoIcon, PlayIcon, RepeatIcon, Tick02Icon } from '@hugeicons/core-free-icons'
+import { ArrowLeft02Icon, ClapperboardIcon, Clock01Icon, Download04Icon, Edit02Icon, InformationCircleIcon, LeftToRightListBulletIcon, ListVideoIcon, PlayIcon, RepeatIcon, Search01Icon, Share08Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { api, errorText } from '../tg/rpc'
 import { back } from '../session'
 import { t } from '../i18n'
-import { dropResume, getResume, laterIds, progress as readProgress, setLater, setShowLater, setWatched, setWatchedMany, settings, showLaterId, watchedList, watchedTick } from '../store'
+import { hasOwnPoster, ownPosterUrl } from '../store/ownPoster'
+import { dropResume, getResume, laterIds, namedLists, progress as readProgress, setLater, setSetting, setWatched, settings, watchedList, watchedTick } from '../store'
+import { openListPicker } from './Lists'
 import { chatGone, forgetGone } from '../goneVideos'
-import { showChoices, type MarkChoice } from './showMarks'
-import { Icon, type IconData } from '../ui/Icon'
+import './series.css'
+import { scrollBehavior } from '../ui/motion'
+import { Icon } from '../ui/Icon'
+import { blurredNow } from '../ui/sensitive'
+import { SensitiveVeil } from '../ui/SensitiveVeil'
 import { TmdbMark } from '../ui/TmdbMark'
 import { TitleLogo } from '../ui/TitleLogo'
-import { initialOf } from '../ui/initial'
+import { openTrailer } from '../ui/TrailerSheet'
+import { inApp, isValidKey, watchUrl } from '../ui/trailer'
+import { openFix } from '../ui/fixTarget'
 import { StarButton } from './Chats'
 import { loadThumb } from './thumbs'
-import { answer, loadBackdropLightFirst, loadExtras, loadFile, loadPoster, type Answer, type Extras } from './posters'
+import { answer, askOf, followAnimeGuide, loadBackdropLightFirst, loadExtras, loadPoster, withAnimeGuide, type Answer, type AnimeGuide, type Extras } from './posters'
 import { coverBackground } from './cover'
-import { Card, clock, detailPath, shortLength, size, tileCard, useProgress, watchPath } from './VideoList'
+import { clock, shortLength, size, watchPath } from './VideoList'
 import { warmFile } from '../stream/reader'
-import { form } from '../form'
-import type { ChatView, CopyRef, VideoItem, WatchInfo } from '../tg/types'
+import { copiesTick, renamedTitle } from '../copies'
+import './versions.css'
+import { siblingsOf } from '../tg/episodeVersions'
+import type { ChatView, VideoItem, WatchInfo } from '../tg/types'
+import { Cast } from './detail/Cast'
+import { CopyRepair, Versions } from './detail/Versions'
+import { Episodes } from './detail/Episodes'
+import { More } from './detail/More'
+import { Round } from './detail/Round'
+import { dot } from '../ui/dot'
+import { isTgLink, linkOf, linkOffered } from '../ui/tgLinks'
+import { canShare, shareVideo } from '../ui/shareVideo'
+import { canSaveToDevice, saveToDevice } from '../ui/saveRuntime'
+import { setPageName } from '../ui/pageTitle'
 
-const dot = '  ·  '
 
 /**
  * A video's detail, as the phone's MediaDetailScreen and the desktop's WideDetail draw it: the
@@ -61,8 +79,9 @@ export function Detail() {
         started: seen()?.started ?? [],
         query: '',
     })
+    // Asked again when a file is kept apart or a copy chosen (HX38), once the worker has it.
     const [info] = createResource(
-        () => (seen.state === 'ready' ? { ...ids(), view: view() } : null),
+        () => (seen.state === 'ready' ? { ...ids(), view: view(), tick: copiesTick() } : null),
         ({ chatId, messageId, view }) => api.watch(chatId, messageId, view).catch((e) => (console.warn('[detail]', e), null)),
     )
     const close = () => back(navigate)
@@ -71,7 +90,7 @@ export function Detail() {
         <Switch fallback={<div class="detail"><div class="detail-hero" /></div>}>
             <Match when={video.error}>
                 <div class="boot">
-                    <p class="error">{errorText(video.error)}</p>
+                    <p class="error" role="alert">{errorText(video.error)}</p>
                     <button class="primary" onClick={close}>{t('common.back')}</button>
                 </div>
             </Match>
@@ -99,10 +118,19 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
     const navigate = useNavigate()
     const [art, setArt] = createSignal<string | null>(null)
     const [poster, setPoster] = createSignal<string | null>(null)
+    // The picture the viewer chose for this video (kept in this browser): stands over TMDB's poster and the wide picture.
+    const [own, setOwn] = createSignal<string | null>(null)
+    createEffect(() => {
+        if (!hasOwnPoster(item.chatId, item.messageId)) return void setOwn(null)
+        let live = true
+        void ownPosterUrl(item.chatId, item.messageId).then((url) => live && setOwn(url))
+        onCleanup(() => (live = false))
+    })
     const [backdrop, setBackdrop] = createSignal<string | null>(null)
     const [left] = createResource(() => getResume(item.chatId, item.messageId))
     const [watched] = createResource(watchedTick, async () => (await watchedList()).some((w) => w.chatId === item.chatId && w.messageId === item.messageId))
     const later = () => laterIds().has(`${item.chatId}:${item.messageId}`)
+    const inAList = () => namedLists().some((l) => l.lines.some((x) => !x.show && x.item.chatId === item.chatId && x.item.messageId === item.messageId))
     const [more, setMore] = createSignal(false)
     // "More" is offered only for an overview that is cut short (the app's SynopsisSlot).
     let synopsis: HTMLParagraphElement | undefined
@@ -117,7 +145,7 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
     })
     // TMDB's picture of the title and its words, once the page knows which episode it is (a show's own words are the episode's).
     const [meta] = createResource(
-        () => (settings().posters && item.poster && props.infoSettled ? { ask: item.poster, code: props.info?.episode?.code ?? null } : null),
+        () => (settings().posters && askOf(item) && props.infoSettled ? { ask: askOf(item)!, code: props.info?.episode?.code ?? null } : null),
         async ({ ask, code }): Promise<Meta | null> => {
             // A failed lookup (no key, TMDB down) is "nothing known": thrown here it would reach the page's
             // error boundary, which mounts the page again and asks again, over and over.
@@ -129,29 +157,84 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
         },
     )
     const found = () => meta.latest?.found ?? null
-    const extras = () => meta.latest?.extras ?? null
+    // An anime AniList matched lists no seasons or episodes: the worker's guide (the apps' AnimeEpisodes: TMDB, Kitsu, Jikan,
+    // AniList) supplies the run, the next episode to air and this episode's own title and words. Asked again while it is cut short.
+    const [animeGuide, setAnimeGuide] = createSignal<AnimeGuide | null>(null)
+    createEffect(() => {
+        const f = found()
+        setAnimeGuide(null)
+        if (f?.source !== 'anilist' || f.kind !== 'show' || !f.id) return
+        onCleanup(followAnimeGuide(f.id, setAnimeGuide))
+    })
+    // The TMDB show the series page asks its episodes of: not AniList's (its guide is the anime one above), not a film.
+    const tmdbShow = () => {
+        const f = found()
+        return f?.match && f.kind === 'show' && f.source !== 'anilist' && f.id && /^\d{1,9}$/.test(f.id) ? f.id : null
+    }
+    const episodeAt = () => {
+        const m = props.info?.episode?.code ? /^S(\d+)E(\d+)/i.exec(props.info.episode.code) : null
+        return m ? { season: Number(m[1]), episode: Number(m[2]) } : null
+    }
+    const extras = createMemo(() => withAnimeGuide(meta.latest?.extras ?? null, animeGuide(), episodeAt()))
     // The poster stands behind a show's page, the title's wide picture behind a film's, as the apps
     // draw them. Which one is known from the poster answer alone, asked at once and past the cards'
     // queue: until it is in, the page shows the video's own frame, never a poster that a film's wide
     // picture then replaces. The wide picture comes light first (w300), then whole (w780).
     const [kind, setKind] = createSignal<'film' | 'show' | null | undefined>(undefined)
+    // The answer could not be had (no key, offline): not "nothing found", so no line says so.
+    const [failed, setFailed] = createSignal(false)
     const film = () => kind() === 'film'
-    onMount(() => {
-        const ask = item.poster
-        if (!ask || !settings().posters) return void setKind(null)
+    // An effect, not a mount: choosing another title ('Choose the right poster') asks again at once.
+    let asked = false
+    createEffect(() => {
+        const ask = askOf(item)
+        let live = true
         let stop = () => {}
+        onCleanup(() => {
+            live = false
+            stop()
+        })
+        setFailed(false)
+        if (asked) {
+            setKind(undefined)
+            setPoster(null)
+            setBackdrop(null)
+        }
+        asked = true
+        if (!ask || !settings().posters) return void setKind(null)
         answer(ask).then(
             (f) => {
+                if (!live) return
                 const k = f.match ? (f.kind ?? null) : null
                 setKind(k)
-                if (k === 'film' && f.backdrop) stop = loadBackdropLightFirst(ask, setBackdrop)
-                else if (f.poster) loadPoster(ask, 'w342', { priority: true }).then((u) => u && setPoster(u), () => {})
+                if (k === 'film' && f.backdrop) stop = loadBackdropLightFirst(ask, (u) => live && setBackdrop(u))
+                else if (f.poster) loadPoster(ask, 'w342', { priority: true }).then((u) => live && u && setPoster(u), () => {})
             },
-            () => setKind(null),
+            () => live && (setFailed(true), setKind(null)),
         )
-        onCleanup(() => stop())
     })
-    const title = () => found()?.title || props.info?.title || item.title
+    // Why there is no poster, in one line with the one action that fixes it ("Why no poster?"): never for a match, while the answer is coming, or when it could not be had.
+    const why = (): 'off' | 'unread' | 'nothing' | null => {
+        if (!settings().posters) return 'off'
+        if (kind() === undefined || kind() !== null || failed()) return null
+        return askOf(item) ? 'nothing' : 'unread'
+    }
+    // Share (WP-59): the video's Telegram link to the share sheet, only where the browser has one and the chat lets a link be given.
+    const [shareable] = createResource(
+        () => (canShare() && linkOffered(item) ? item : null),
+        async (it) => {
+            const a = await linkOf(it, api.messageLink)
+            return 'link' in a && isTgLink(a.link) ? a.link : null
+        },
+    )
+    // The viewer's own title (Rename) leads; TMDB's, then the name the worker reads, follow.
+    const title = () => renamedTitle(item) || found()?.title || props.info?.title || item.title
+    // The tab's title names the video while its page is open (ui/pageTitle.ts).
+    createEffect(() => setPageName(title()))
+    onCleanup(() => setPageName(null))
+    // Every copy of this video: a rename is written to all of them, so it holds whichever one a card shows.
+    const copyItems = () => props.info?.group.length ? props.info.group : (props.info?.copies.map((c) => c.item) ?? [])
+    const fix = () => openFix(item, props.info?.title || item.title, copyItems(), props.info?.seasons.flatMap((s) => s.episodes.map((e) => e.item)) ?? [])
     const ep = () => props.info?.episode ?? null
     const episodeName = () => extras()?.episode?.name || ep()?.name || ''
     const resolution = () => props.info?.quality ?? (props.info?.height ? `${props.info.height}p` : '')
@@ -178,19 +261,13 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
     const year = () => found()?.year ?? null
     // TMDB's words first; else the caption, its file facts (File name, Size, Quality...) and lines
     // repeating the name taken off (MediaText.overviewOf), as the apps' detail falls back to it.
+    // The anime provider (AniList, anilist.ts) answers for a fansub name; its credit and score say so.
+    const provider = () => (found()?.source === 'anilist' ? 'AniList' : 'TMDB')
     const tmdbOverview = () => extras()?.episode?.overview || found()?.overview || ''
     const overview = () => tmdbOverview() || props.info?.overview || ''
-    // A wide desktop window sets About beside the overview, at the overview's reading measure, as
-    // WideDetail's ROOMY layout does, rather than far down the page under the episodes.
-    const roomyQuery = matchMedia('(min-width: 880px)')
-    const [roomy, setRoomy] = createSignal(roomyQuery.matches)
-    const onRoomy = () => setRoomy(roomyQuery.matches)
-    roomyQuery.addEventListener('change', onRoomy)
-    onCleanup(() => roomyQuery.removeEventListener('change', onRoomy))
-    const side = () => form() === 'desktop' && roomy()
     // What stands behind the words: a film's wide picture, else a show's poster (whole, over a soft
     // copy of itself, never Telegram's thumbnail blown up behind it), else the video's own frame.
-    const shown = () => (film() && backdrop() ? 'backdrop' : poster() ? 'poster' : art() ? 'frame' : null)
+    const shown = () => (own() ? 'own' : film() && backdrop() ? 'backdrop' : poster() ? 'poster' : art() ? 'frame' : null)
     createEffect(() => (overview(), more(), queueMicrotask(() => !more() && measure())))
     const genres = () => [(extras()?.genres ?? []).join(', '), extras()?.certification ?? ''].filter(Boolean).join(dot)
     // The facts line: year, length, quality, size and the chat, with a dot between (the apps' FactLine).
@@ -242,10 +319,14 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
     return (
         <article class="detail">
             <div class="detail-hero" classList={{ blank: !shown() }} style={!shown() ? { background: coverBackground(title()) } : undefined}>
-                <div class="detail-pic">
+                <div class="detail-pic" classList={{ blurred: blurredNow(item) }}>
                     <Switch>
                         <Match when={shown() === 'backdrop'}>
                             <img class="detail-backdrop" src={backdrop()!} alt="" />
+                        </Match>
+                        <Match when={shown() === 'own'}>
+                            <img class="detail-poster-soft" src={own()!} alt="" />
+                            <img class="detail-poster" src={own()!} alt="" />
                         </Match>
                         <Match when={shown() === 'poster'}>
                             <img class="detail-poster-soft" src={poster()!} alt="" />
@@ -258,12 +339,16 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
                     </Switch>
                 </div>
                 <div class="detail-fade" />
+                {/* An 18+ video shows its picture only once the viewer asks (a press on the picture). */}
+                <SensitiveVeil item={item} button />
                 {/* Back at the top start, as every other page leaves (the apps' detail since 2026-10-27). */}
                 <button type="button" class="detail-close" aria-label={t('common.back')} title={t('common.back')} onClick={props.onClose}>
                     <Icon icon={ArrowLeft02Icon} size={24} />
                 </button>
             </div>
             <div class="detail-body">
+                {/* Two columns on a wide window (the main words, About beside them); one column otherwise, each wrapper a plain pass-through there. */}
+                <div class="detail-cols">
                 <header class="detail-head">
                     <Show when={ep()}>
                         {(e) => <p class="detail-code">{episodeName() ? `${e().code}${dot}${episodeName()}` : e().code}</p>}
@@ -273,8 +358,8 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
                         level={1}
                         class="detail-title"
                         name={title()}
-                        extras={extras()}
-                        pending={!!(settings().posters && item.poster) && (!props.infoSettled || meta.loading)}
+                        extras={renamedTitle(item) ? null : extras()}
+                        pending={!renamedTitle(item) && !!(settings().posters && askOf(item)) && (!props.infoSettled || meta.loading)}
                     />
                     <p class="detail-facts">
                         <For each={facts()}>
@@ -295,8 +380,9 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
                             <Show when={extras()?.rating}>
                                 {/* TMDB's score (MetaScore): its mark and the number out of ten. */}
                                 <p class="detail-scores">
-                                    <span class="detail-score" role="img" aria-label={t('metadata.score_out_of_ten', { site: 'TMDB', score: extras()!.rating! })}>
-                                        <TmdbMark height={14} />
+                                    <span class="detail-score" role="img" aria-label={t('metadata.score_out_of_ten', { site: provider(), score: extras()!.rating! })}>
+                                        <Show when={provider() === 'TMDB'}><TmdbMark height={14} /></Show>
+                                        <Show when={provider() !== 'TMDB'}><span>{provider()}</span></Show>
                                         <span>{extras()!.rating!.toFixed(1)}</span>
                                     </span>
                                 </p>
@@ -313,6 +399,7 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
                         </div>
                     </Show>
                 </header>
+                <div class="detail-main">
                 <div class="detail-actions">
                     <button type="button" class="detail-play" data-tv-first onClick={() => play()}>
                         <Icon icon={PlayIcon} size={22} />
@@ -320,288 +407,82 @@ function Page(props: { item: VideoItem; info: WatchInfo | null; infoSettled: boo
                     </button>
                     <div class="detail-rounds">
                         <Show when={props.info?.seasons.length}>
-                            <Round icon={ListVideoIcon} label={t('detail.episodes')} onClick={() => document.getElementById('detail-episodes')?.scrollIntoView({ behavior: 'smooth' })} />
+                            <Round icon={ListVideoIcon} label={t('detail.episodes')} onClick={() => document.getElementById('detail-episodes')?.scrollIntoView({ behavior: scrollBehavior() })} />
                         </Show>
                         <Show when={resumeAt() > 0}>
                             <Round icon={RepeatIcon} label={t('detail.start_over')} onClick={() => play('start')} />
                         </Show>
-                        <Round icon={Tick02Icon} label={t('detail.round_watched')} on={!!watched()} onClick={() => setWatched(item.chatId, item.messageId, !watched())} />
+                        <Round icon={Tick02Icon} label={t('detail.round_watched')} on={!!watched()} onClick={() => setWatched(item.chatId, item.messageId, !watched(), settings().groupVersions ? siblingsOf(props.info, item) : [])} />
+                        <Show when={canSaveToDevice(item)}>
+                            <Round icon={Download04Icon} label={t('web.save_to_device')} onClick={() => void saveToDevice(item)} />
+                        </Show>
+                        <Show when={shareable()}>
+                            {(link) => <Round icon={Share08Icon} label={t('common.share')} onClick={() => void shareVideo(link(), title())} />}
+                        </Show>
                         <Round icon={Clock01Icon} label={t('detail.round_watch_later')} on={later()} onClick={() => setLater(item, !later())} />
-                        {/* The trailer plays on YouTube, in another tab: the page keeps no key and embeds nothing. */}
-                        <Show when={extras()?.trailer}>
-                            <Round icon={ClapperboardIcon} label={t('detail.round_trailer')} href={`https://www.youtube.com/watch?v=${extras()!.trailer}`} />
+                        {/* One of the viewer's named lists (HX43): kept by name, so a restricted chat's video goes in one too. */}
+                        <Round icon={LeftToRightListBulletIcon} label={t('detail.round_list')} on={inAList()} onClick={() => openListPicker(item)} />
+                        {/* Fix this video (the apps' one sheet): the name, the poster match (automatic, a TMDB title the viewer picks, none) and the title report once its inbox exists, kept for every copy and carried by the sync file. */}
+                        <Round icon={Edit02Icon} label={t('fix.round')} popup onClick={fix} />
+                        {/* A trailer plays in YouTube's own player in a sheet, which loads only after this press (ui/TrailerSheet.tsx); with Play trailers in TMPlayer off it is a link to YouTube in another tab. A key that is not a YouTube id is never offered. */}
+                        <Show when={isValidKey(extras()?.trailer) ? extras()!.trailer! : undefined} keyed>
+                            {(key) => (
+                                <Show
+                                    when={inApp(settings().trailersInApp, key)}
+                                    fallback={<Round icon={ClapperboardIcon} label={t('detail.round_trailer')} href={watchUrl(key)!} />}
+                                >
+                                    <Round icon={ClapperboardIcon} label={t('detail.round_trailer')} popup onClick={(e) => openTrailer(key, e.currentTarget)} />
+                                </Show>
+                            )}
                         </Show>
                     </div>
+                    <Show when={why()}>
+                        {(w) => (
+                            <p class="poster-why muted small">
+                                <span>{t(w() === 'off' ? 'poster.why_off' : w() === 'unread' ? 'poster.why_name_none' : 'poster.why_nothing')}</span>
+                                <Show
+                                    when={w() === 'off'}
+                                    fallback={<button type="button" class="link" onClick={fix}>{t('poster.why_fix')}</button>}
+                                >
+                                    <button type="button" class="link" onClick={() => setSetting('posters', true)}>{t('poster.why_off_action')}</button>
+                                </Show>
+                            </p>
+                        )}
+                    </Show>
                 </div>
                 <Show when={(props.info?.copies.length ?? 0) > 1}>
                     <Versions item={item} info={props.info!} />
                 </Show>
+                <Show when={props.info}>
+                    <CopyRepair item={item} grouped={(props.info?.copies.length ?? 0) > 1} />
+                </Show>
                 <Show when={props.info?.protected || !item.canBeSaved}>
                     <p class="notice muted small">{t('detail.protected')}</p>
                 </Show>
-                <div class="detail-story" classList={{ side: side() }}>
-                    <Show when={overview()}>
-                        <section class="detail-overview">
-                            <p class="detail-synopsis" classList={{ open: more() }} ref={synopsis}>{overview()}</p>
-                            <Show when={cut() || more()}>
-                                <button type="button" class="link detail-more" onClick={() => setMore(!more())}>{more() ? t('common.less') : t('common.more')}</button>
-                            </Show>
-                            <Show when={tmdbOverview()}>
-                                <p class="muted small">{t('metadata.credit', { provider: 'TMDB' })}</p>
-                            </Show>
-                        </section>
-                    </Show>
-                    <Show when={side()}>{aboutSection()}</Show>
-                </div>
-                <Show when={props.info?.seasons.length}>
-                    <Episodes info={props.info!} current={item} />
+                <Show when={overview()}>
+                    <section class="detail-overview">
+                        <p class="detail-synopsis" classList={{ open: more() }} ref={synopsis}>{overview()}</p>
+                        <Show when={cut() || more()}>
+                            <button type="button" class="link detail-more" onClick={() => setMore(!more())}>{more() ? t('common.less') : t('common.more')}</button>
+                        </Show>
+                        <Show when={tmdbOverview()}>
+                            <p class="muted small">{t('metadata.credit', { provider: provider() })}</p>
+                        </Show>
+                    </section>
                 </Show>
-                <Show when={!side()}>{aboutSection()}</Show>
                 <Show when={extras()?.cast?.length}>
                     <Cast people={extras()!.cast!} />
+                </Show>
+                </div>
+                <div class="detail-side">{aboutSection()}</div>
+                </div>
+                <Show when={props.info?.seasons.length}>
+                    <Episodes info={props.info!} current={item} extras={extras()} tmdbId={tmdbShow()} />
                 </Show>
                 <Show when={!props.info?.seasons.length && props.info?.more.length}>
                     <More info={props.info!} />
                 </Show>
             </div>
         </article>
-    )
-}
-
-/** One of the everyday actions: a round outlined button with its name under it; a switch fills when on. A link opens elsewhere. */
-function Round(props: { icon: IconData; label: string; on?: boolean; onClick?: () => void; href?: string }): JSX.Element {
-    const inner = () => (
-        <>
-            <span class="detail-round-disc">
-                <Icon icon={props.icon} size={22} />
-            </span>
-            <span class="detail-round-label">{props.label}</span>
-        </>
-    )
-    return (
-        <Show
-            when={props.href}
-            fallback={
-                <button type="button" class="detail-round" aria-pressed={props.on === undefined ? undefined : props.on} onClick={props.onClick}>
-                    {inner()}
-                </button>
-            }
-        >
-            <a class="detail-round" href={props.href} target="_blank" rel="noopener noreferrer">
-                {inner()}
-            </a>
-        </Show>
-    )
-}
-
-/**
- * The copies of this video the chat holds (the apps' Versions): one quiet line naming the copy this
- * page is about ("1080p · H.264 · Blu-ray · 885 MB · from Film Club") with Change at its end, and
- * under it, once Change is pressed, every copy as a row of its own to choose from. Choosing one turns
- * the page to that copy, so Play and the facts speak of it.
- */
-function Versions(props: { item: VideoItem; info: WatchInfo }) {
-    const navigate = useNavigate()
-    const [open, setOpen] = createSignal(false)
-    const here = () => props.info.copies.find((c) => c.item.messageId === props.item.messageId && c.item.chatId === props.item.chatId)
-    const heading = (c: CopyRef) => (c.facts.length ? c.facts.join(dot) : size(c.item.size))
-    const summary = () => {
-        const c = here()
-        return c ? [heading(c), c.facts.length ? size(c.item.size) : '', t('detail.copy_from', { chat: c.chat })].filter(Boolean).join(dot) : ''
-    }
-    const pick = (c: CopyRef) => {
-        setOpen(false)
-        if (c === here()) return
-        navigate(detailPath(c.item), { replace: true, state: { video: c.item } })
-    }
-    const datesDiffer = () => new Set(props.info.copies.map((c) => Math.floor(c.date / 86_400_000))).size > 1
-    return (
-        <section class="detail-versions" aria-label={t('detail.copies_title')}>
-            <button type="button" class="detail-copy-summary" aria-expanded={open()} onClick={() => setOpen(!open())}>
-                <span class="detail-copy-text">
-                    <span class="detail-copy-line">{summary()}</span>
-                    <span class="muted small">{t('detail.versions', { count: props.info.copies.length })}</span>
-                </span>
-                <span class="detail-copy-change">{open() ? t('detail.copy_done') : t('detail.copy_change')}</span>
-            </button>
-            <Show when={open()}>
-                <ul class="detail-copy-list" role="listbox" aria-label={t('detail.copies_title')}>
-                    <For each={props.info.copies}>
-                        {(c) => (
-                            <li>
-                                <button type="button" role="option" class="detail-copy" aria-selected={c === here()} onClick={() => pick(c)}>
-                                    <span class="detail-copy-text">
-                                        <span class="detail-copy-line">{heading(c)}</span>
-                                        <span class="muted small">
-                                            {[c.facts.length ? size(c.item.size) : '', shortLength(c.item.duration), datesDiffer() ? new Date(c.item.date).toLocaleDateString('en', { day: 'numeric', month: 'short', year: 'numeric' }) : ''].filter(Boolean).join(dot)}
-                                        </span>
-                                        <span class="muted small detail-copy-file">{c.fileName}</span>
-                                    </span>
-                                    <Show when={c === here()}>
-                                        <Icon icon={Tick02Icon} size={22} />
-                                    </Show>
-                                </button>
-                            </li>
-                        )}
-                    </For>
-                </ul>
-            </Show>
-        </section>
-    )
-}
-
-/** The cast: a face (or its first letter), the name and who they play, in a row that scrolls sideways. */
-function Cast(props: { people: { name: string; role: string; photo: string | null }[] }) {
-    return (
-        <section class="detail-cast">
-            <h2 class="detail-section">{t('metadata.cast')}</h2>
-            <ul class="cast-row">
-                <For each={props.people}>{(p) => <Person person={p} />}</For>
-            </ul>
-        </section>
-    )
-}
-
-function Person(props: { person: { name: string; role: string; photo: string | null } }) {
-    const [src, setSrc] = createSignal<string | null>(null)
-    onMount(() => {
-        if (props.person.photo) loadFile(props.person.photo, 'w185').then(setSrc, () => {})
-    })
-    return (
-        <li class="cast-person">
-            <span class="cast-face" aria-hidden="true">
-                <Show when={src()} fallback={<span class="initial">{initialOf(props.person.name)}</span>}>
-                    <img src={src()!} alt="" decoding="async" />
-                </Show>
-            </span>
-            <span class="cast-name">{props.person.name}</span>
-            <Show when={props.person.role}>
-                <span class="cast-role">{props.person.role}</span>
-            </Show>
-        </li>
-    )
-}
-
-/**
- * The show's episodes, a season at a time, the one this page is about marked, the watched ones
- * ticked. Over them the show's own actions, as the apps' show page has them (HX20): Watch later for
- * the whole show, and Mark episodes, whose card lists the season's and the show's lines with how
- * many episodes each changes, so picking one is the confirmation.
- */
-function Episodes(props: { info: WatchInfo; current: VideoItem }) {
-    const progress = useProgress()
-    const seasonOf = () => props.info.seasons.find((s) => s.episodes.some((e) => e.item.messageId === props.current.messageId))?.number ?? props.info.seasons[0]?.number
-    const [picked, setPicked] = createSignal<number | null>(null)
-    const season = createMemo(() => props.info.seasons.find((s) => s.number === (picked() ?? seasonOf())) ?? props.info.seasons[0])
-    const [seen] = createResource(watchedTick, async () => new Set((await watchedList()).map((w) => `${w.chatId}:${w.messageId}`)))
-    const watchedSet = () => seen.latest ?? new Set<string>()
-    const seasons = () => props.info.seasons.map((s) => ({ number: s.number, episodes: s.episodes.map((e) => e.item) }))
-    const choices = createMemo(() => {
-        const all = seasons()
-        return showChoices(all, all.find((s) => s.number === season()?.number), watchedSet())
-    })
-    const showLater = () => laterIds().has(showLaterId(props.current.chatId, props.info.title))
-    const [said, setSaid] = createSignal('')
-    let marks!: HTMLDialogElement
-    const pick = (choice: MarkChoice<VideoItem>) => {
-        marks.close()
-        setWatchedMany(choice.episodes, choice.watched)
-        // Watched whole, the show leaves Watch later, as a finished video does in the apps.
-        if (choice.watched && choice.episodes.length >= props.info.seasons.reduce((n, s) => n + s.episodes.filter((e) => !watchedSet().has(`${e.item.chatId}:${e.item.messageId}`)).length, 0)) {
-            setShowLater(props.current, props.info.title, false)
-        }
-        setSaid(choice.watched ? t('series.marked_watched', { count: choice.episodes.length }) : t('series.marked_unwatched', { count: choice.episodes.length }))
-    }
-    const label = (c: MarkChoice<VideoItem>) =>
-        c.scope === 'season'
-            ? t(c.watched ? 'series.mark_season_watched' : 'series.mark_season_unwatched', { number: c.season ?? 1 })
-            : t(c.watched ? 'series.mark_show_watched' : 'series.mark_show_unwatched')
-    return (
-        <section class="detail-episodes" id="detail-episodes">
-            <h2 class="detail-section with-icon">
-                <Icon icon={ListVideoIcon} size={20} />
-                {t('detail.episodes')}
-            </h2>
-            <div class="detail-rounds show-actions">
-                <Round icon={Tick02Icon} label={t('series.mark_title')} on={choices().length > 0 && choices().every((c) => !c.watched)} onClick={() => marks.showModal()} />
-                <Round
-                    icon={Clock01Icon}
-                    label={showLater() ? t('detail.watch_later_remove') : t('detail.watch_later_add')}
-                    on={showLater()}
-                    onClick={() => {
-                        const on = !showLater()
-                        setShowLater(props.current, props.info.title, on)
-                        setSaid(on ? t('detail.watch_later_added', { title: props.info.title }) : t('detail.watch_later_removed', { title: props.info.title }))
-                    }}
-                />
-            </div>
-            <p class="muted small" role="status" aria-live="polite">{said()}</p>
-            <dialog class="confirm card-menu" ref={marks} aria-labelledby="marks-title" onClick={(e) => e.target === marks && marks.close()}>
-                <h2 id="marks-title">{t('series.mark_title')}</h2>
-                <p class="muted">{props.info.title}</p>
-                <Show when={choices().length} fallback={<p class="muted">{t('series.all_watched')}</p>}>
-                    <For each={choices()}>
-                        {(c) => (
-                            <button class="menu-row" type="button" onClick={() => pick(c)}>
-                                <Icon icon={c.watched ? Tick02Icon : Cancel01Icon} size={22} />
-                                <span>
-                                    {label(c)}
-                                    <small>{t('series.episodes_count', { count: c.episodes.length })}</small>
-                                </span>
-                            </button>
-                        )}
-                    </For>
-                </Show>
-                <div class="confirm-buttons">
-                    <button class="link" type="button" onClick={() => marks.close()}>{t('common.cancel')}</button>
-                </div>
-            </dialog>
-            <div class="season-tabs" role="tablist">
-                <For each={props.info.seasons}>
-                    {(s) => (
-                        <button role="tab" class="season-chip" classList={{ on: s.number === season()?.number }} aria-selected={s.number === season()?.number} onClick={() => setPicked(s.number)}>
-                            <span>{t('series.season', { number: s.number })}</span>
-                            <small>{t('series.episodes_count', { count: s.episodes.length })}</small>
-                        </button>
-                    )}
-                </For>
-            </div>
-            <ol class="episode-list">
-                <For each={season()?.episodes ?? []}>
-                    {(e) => {
-                        const here = () => e.item.messageId === props.current.messageId && e.item.chatId === props.current.chatId
-                        return (
-                            <li>
-                                <A class="episode" classList={{ playing: here() }} href={watchPath(e.item)} state={{ video: e.item }} aria-current={here() ? 'true' : undefined}>
-                                    <span class="episode-code">{e.code}</span>
-                                    <span class="episode-name">{e.name ?? shortLength(e.item.duration)}</span>
-                                    <Show when={watchedSet().has(`${e.item.chatId}:${e.item.messageId}`)}>
-                                        <span class="episode-watched" role="img" aria-label={t('detail.watched_line')}>
-                                            <Icon icon={Tick02Icon} size={16} />
-                                        </span>
-                                    </Show>
-                                    <Show when={progress(e.item)}>
-                                        {(p) => <span class="episode-progress"><span style={{ width: `${Math.min(100, p() * 100)}%` }} /></span>}
-                                    </Show>
-                                </A>
-                            </li>
-                        )
-                    }}
-                </For>
-            </ol>
-        </section>
-    )
-}
-
-/** Other videos of the chat, newest first, as cards. */
-function More(props: { info: WatchInfo }) {
-    const progress = useProgress()
-    return (
-        <section class="more-from">
-            <h2 class="detail-section">{t('web.more_from_chat', { chat: props.info.chatTitle })}</h2>
-            <div class="cards more-cards">
-                <For each={props.info.more}>{(tile) => <Card card={tileCard(tile)} progress={progress(tile.item)} replace />}</For>
-            </div>
-        </section>
     )
 }

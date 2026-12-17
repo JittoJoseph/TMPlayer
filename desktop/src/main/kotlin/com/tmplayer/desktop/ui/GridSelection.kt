@@ -1,9 +1,10 @@
 package com.tmplayer.desktop.ui
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -13,11 +14,22 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
 import com.tmplayer.data.CacheShelf
 import com.tmplayer.data.DownloadRunner
@@ -29,12 +41,13 @@ import com.tmplayer.data.Td
 import com.tmplayer.desktop.DesktopPaths
 import com.tmplayer.i18n.L
 import com.tmplayer.ui.components.rememberToast
+import com.tmplayer.ui.components.PressButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.launch
 
 /**
- * The posters picked in a chat's grid for "Download selected": Ctrl+click (Cmd+click on macOS)
+ * The selection every list on the desktop shares (a chat's grid, History, Downloads): Ctrl+click (Cmd+click on macOS)
  * adds or takes away one, Shift+click takes in everything from the last one picked.
  *
  * Indices are the grid's, ids are [MediaItem.id]; the ids are what is kept, so a page loading
@@ -74,10 +87,24 @@ class GridSelection(
 
     /** Shift+click: everything between the last poster picked and this one, added. */
     fun extend(index: Int) {
+        if (index < 0) return
         val from = anchor ?: return toggle(index)
         val range = if (from <= index) from..index else index..from
         ids = ids + range.mapNotNull(idAt)
         anchor = index
+    }
+
+    /** This row in or out, by its index (the page's own checkbox, a menu's Select). */
+    fun pick(index: Int, on: Boolean) {
+        if (index < 0) return
+        val id = idAt(index) ?: return
+        ids = if (on) ids + id else ids - id
+        anchor = index
+    }
+
+    /** Takes [gone] out of the selection: rows deleted or moved while work ran. */
+    fun remove(gone: Set<String>) {
+        if (ids.any { it in gone }) ids = ids - gone
     }
 
     fun selectAll(all: List<String>) {
@@ -95,6 +122,36 @@ class GridSelection(
         if (ids.any { it !in present }) ids = ids.filterTo(HashSet()) { it in present }
     }
 }
+
+/** Ctrl+A, or Cmd+A on a Mac: the chord every list answers with "pick everything". */
+internal fun isSelectAllChord(event: KeyEvent): Boolean =
+    event.type == KeyEventType.KeyDown && event.key == Key.A && !event.isAltPressed && !event.isShiftPressed &&
+        (event.isCtrlPressed || event.isMetaPressed)
+
+/** Delete, or Cmd+Backspace on a Mac (where the key marked Delete is Backspace): remove what is picked. */
+internal fun isDeleteKey(event: KeyEvent): Boolean =
+    event.type == KeyEventType.KeyDown && !event.isAltPressed && !event.isShiftPressed && !event.isCtrlPressed &&
+        (event.key == Key.Delete && !event.isMetaPressed || event.key == Key.Backspace && event.isMetaPressed)
+
+/**
+ * Ctrl+Space (Cmd+Space is the system's, so Ctrl there too): one row in or out, the keyboard's way
+ * of the Ctrl+click, as a list box does it (WAI-ARIA).
+ */
+internal fun isToggleChord(event: KeyEvent): Boolean =
+    event.type == KeyEventType.KeyDown && event.key == Key.Spacebar && event.isCtrlPressed && !event.isAltPressed &&
+        !event.isShiftPressed && !event.isMetaPressed
+
+/**
+ * Ctrl+A over a grid or list: [onSelectAll] is told, and the key is taken only when [hasRows] says
+ * there is something to pick, so on an empty page it is left to whatever has focus. Read on the
+ * way down, before a text field inside could take it.
+ */
+internal fun Modifier.selectAllKey(hasRows: () -> Boolean, onSelectAll: () -> Unit): Modifier =
+    onPreviewKeyEvent { event ->
+        if (!isSelectAllChord(event) || !hasRows()) return@onPreviewKeyEvent false
+        onSelectAll()
+        true
+    }
 
 /** The grid's selection, for the posters inside it; null where nothing can be picked. */
 internal val LocalGridSelection = compositionLocalOf<GridSelection?> { null }
@@ -114,11 +171,15 @@ internal fun SelectionBar(
     chatTitle: String,
     index: Map<String, ResumeRecord>,
     modifier: Modifier = Modifier,
+    /** The chat's archives, which cannot be picked: said with the cut videos that are picked whole. */
+    archives: List<com.tmplayer.data.ArchiveFile> = emptyList(),
 ) {
     val s = LocalStrings.current
     val scope = rememberCoroutineScope()
     val toast = rememberToast()
+    val mixNote = remember(items, archives) { com.tmplayer.data.SelectionMix.of(items, archives).note }
     Surface(shape = MaterialTheme.shapes.large, color = Tone.surfaceHigh, tonalElevation = 6.dp, modifier = modifier) {
+      Column(Modifier.widthIn(max = 640.dp)) {
         Row(
             Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -128,7 +189,7 @@ internal fun SelectionBar(
             Text(s.browseSelectedCount(count), style = MaterialTheme.typography.titleSmall)
             TextButton(onClick = { selection.selectAll(items.filter { it.canBeSaved }.map { it.id }) }) { Text(s.browseSelectAll) }
             TextButton(onClick = { selection.clear() }) { Text(s.commonClear) }
-            Button(onClick = {
+            PressButton(onClick = {
                 val chosen = items.filter { selection.isSelected(it.id) }
                 selection.clear()
                 scope.launch {
@@ -137,6 +198,14 @@ internal fun SelectionBar(
                 }
             }) { Text(s.browseDownloadSelected) }
         }
+        if (mixNote != null) {
+            com.tmplayer.ui.components.DismissibleNote(
+                com.tmplayer.data.CardIds.NOTE_SELECTION_MIX,
+                mixNote,
+                Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+            )
+        }
+      }
     }
 }
 
@@ -194,8 +263,8 @@ internal suspend fun downloadSelected(
     val held = records.map { CacheShelf.Held(it.fileId, runCatching { Td.localDownloadedBytes(it.fileId) }.getOrDefault(0L), it.updatedAt) }
     val batch = CacheShelf.planBatch(candidates, held, DesktopPaths.disk().freeBytes)
     for (id in batch.reclaimFileIds) {
-        runCatching { Td.deleteFile(id) }
-        records.firstOrNull { it.fileId == id }?.let { runCatching { settings.forgetCachedVideo(it.chatId, it.messageId) } }
+        val _ = runCatching { Td.deleteFile(id) }
+        val _ = records.firstOrNull { it.fileId == id }?.let { runCatching { settings.forgetCachedVideo(it.chatId, it.messageId) } }
     }
     val starting = (batch.alreadyHere + batch.fits).sorted().map { wanted[it] }
     starting.forEach { OfflineDownloads.start(runner, it, chatTitle) }

@@ -1,5 +1,6 @@
 package com.tmplayer.ui.browse
 
+import com.tmplayer.ui.components.ToastKind
 import com.tmplayer.ui.components.TopMessageHost
 import android.widget.Toast
 import com.tmplayer.App
@@ -112,6 +113,9 @@ internal fun MediaDetailOpened(
     val scope = rememberCoroutineScope()
     val touch = isTouch()
     val downloads by OfflineDownloads.active.collectAsStateWithLifecycle()
+    // The demo's own downloader (CP35): its clips are not on the app's queue or in its index.
+    val demoDownloads = LocalDemoDownloads.current
+    val demoState = demoDownloads?.state?.invoke(item)
     // Another copy of the same film on the queue counts too: the film is coming down, and a second
     // size of it is not what anybody asked for. Its Cancel then acts on that copy.
     val downloading = downloads[item.fileId]
@@ -143,9 +147,21 @@ internal fun MediaDetailOpened(
             Kept(own, if (own) null else item.versions.firstOrNull { it.id != item.id && present(it) })
         }
     }
-    val inDownloads = kept.here
+    val inDownloads = kept.here || demoState is DemoDetailDownloads.State.Saved
     val cachedHere by produceState(initialValue = false, item.fileId, downloading) {
         value = runCatching { Td.isFileCached(item.fileId) }.getOrDefault(false)
+    }
+    // Offline (R4): a video that is neither downloaded nor whole in the watch cache cannot start,
+    // so its Play says why in place of a press that would fail.
+    val offlineHome = LocalOfflineHome.current
+    val offlineNoPlay by produceState(
+        initialValue = offlineHome.offline && !inDownloads && item.locality == MediaItem.Locality.Remote && !offlineHome.plays(item.chatId, item.messageId),
+        offlineHome.offline, item.fileId, inDownloads,
+    ) {
+        value = offlineHome.offline && !inDownloads && item.locality == MediaItem.Locality.Remote &&
+            !offlineHome.plays(item.chatId, item.messageId) &&
+            com.tmplayer.data.runCatchingCancellable { Td.localFileAvailability(item.fileId) }
+                .getOrDefault(com.tmplayer.data.LocalFileAvailability.Missing) != com.tmplayer.data.LocalFileAvailability.Complete
     }
     // Room on the volume downloads go to, measured off the UI thread (a statvfs), for the
     // "x GB free" on the download line.
@@ -162,6 +178,11 @@ internal fun MediaDetailOpened(
         val pick = runCatching { settings.copyToPlay(item) }.getOrNull() ?: return@LaunchedEffect
         if (pick.id != item.id) onTurnTo(pick)
     }
+    // Cancel on a download that is coming down asks first (the hold menu stays up until it is answered).
+    val stopDownload = com.tmplayer.ui.components.rememberStopDownload(onKeep = { if (asMenu) onDismiss() }) { row ->
+        OfflineDownloads.cancel(context, row.fileId)
+        if (asMenu) onDismiss()
+    }
     var confirmingRemove by remember { mutableStateOf(false) }
     // The prompt stays up until the file has gone, and a second press on Remove meanwhile deleted
     // nothing more but said "could not be removed" after "Removed".
@@ -169,7 +190,7 @@ internal fun MediaDetailOpened(
     if (confirmingRemove) {
         TvConfirm(
             title = s.gridRemoveDownloadTitle,
-            message = s.gridRemoveDownloadMessage(item.title),
+            message = com.tmplayer.ui.browse.removeDownloadMessage(item, s),
             confirmLabel = s.commonRemove,
             onConfirm = {
                 if (removing) return@TvConfirm
@@ -177,7 +198,7 @@ internal fun MediaDetailOpened(
                 scope.launch {
                     val record = settings.downloadRecord(item.chatId, item.messageId)
                     val removed = record != null && LocalDownloads.delete(settings, record)
-                    com.tmplayer.ui.components.showMessage(context, if (removed) s.gridRemovedDownload else s.gridRemoveDownloadFailed)
+                    com.tmplayer.ui.components.showMessage(context, if (removed) s.gridRemovedDownload else s.gridRemoveDownloadFailed, if (removed) ToastKind.Success else ToastKind.Error, byPress = true)
                     onRemoved()
                     // The hold menu is gone already; the page goes, back to the one under it.
                     if (asMenu) onDismiss() else leave()
@@ -216,28 +237,44 @@ internal fun MediaDetailOpened(
     // The viewer's corrections to this file, and whether a provider's match is showing for it.
     val corrections by com.tmplayer.data.VideoCorrections.state.collectAsStateWithLifecycle()
     val correction = corrections[item.id]
-    val matched = com.tmplayer.ui.online.rememberMatched(item) != null
-    var renaming by remember { mutableStateOf(false) }
-    if (renaming) {
-        com.tmplayer.player.BookmarkNoteSheet(
-            title = s.gridRenameTitle,
-            initial = correction?.title ?: com.tmplayer.data.SeriesShelf.filmTitle(item),
-            saveLabel = s.gridRenameSave,
-            onSave = { text ->
-                // Every copy of the tile, so the title holds whichever one it shows. Empty goes
-                // back to the file name.
-                App.backgroundScope.launch {
-                    runCatching { settings.correct(com.tmplayer.data.VideoCorrections.filesOf(item)) { it.copy(title = text.trim().ifEmpty { null }) } }
-                }
-                leave()
-            },
-            // Backing out of the name leaves the page as it was, rather than closing it too.
-            onDismiss = { if (asMenu) onDismiss() else renaming = false },
-            onClose = { if (asMenu) onDismiss() else renaming = false },
-            hint = s.gridRenameHint,
-            maxLength = com.tmplayer.data.VideoCorrections.TITLE_MAX,
+    val shownMatch = com.tmplayer.ui.online.rememberMatched(item)?.info
+    val matched = shownMatch != null
+    // "Fix this video" is a window over the page (or the hold menu), so the focus the row had is
+    // where the remote is back to when it closes, and the page stays where it was under it.
+    var fixing by remember { mutableStateOf(false) }
+    if (fixing) {
+        val fixState = com.tmplayer.ui.browse.rememberFixVideoState(
+            item, correction, shownMatch, canReportTitle = com.tmplayer.data.TitleReports.canReport(item),
         )
-        return
+        val closeFix: () -> Unit = { fixing = false; if (asMenu) onDismiss() }
+        FixVideoSheet(
+            state = fixState,
+            onSave = {
+                // On the app's scope: the sheet (and a hold menu) closes at once and takes its own with it.
+                // The review the viewer ticked outlives this page, as the rename's question did.
+                val app = context.applicationContext
+                App.backgroundScope.launch {
+                    val fault = runCatching { com.tmplayer.ui.browse.saveFix(settings, fixState, chatTitle.ifBlank { null }) }.getOrNull()
+                    // Everything else was saved; only the picture could not be kept: say why, in a toast that outlives the sheet.
+                    if (fault != null) {
+                        withContext(Dispatchers.Main) {
+                            com.tmplayer.ui.components.showMessage(app, s.fixOwnSavedNot(com.tmplayer.ui.browse.ownPosterMessage(fault, s)))
+                        }
+                    }
+                }
+                closeFix()
+            },
+            onDismiss = closeFix,
+        )
+    }
+
+    // Report to Telegram (CP35 DM14): a window over the page or the hold menu, as Fix this video is.
+    var reporting by remember { mutableStateOf<ReportTarget?>(null) }
+    reporting?.let { target ->
+        ReportFlow(target) {
+            reporting = null
+            if (asMenu) onDismiss()
+        }
     }
 
     // The comments under a channel post (CP81).
@@ -260,22 +297,30 @@ internal fun MediaDetailOpened(
         return
     }
 
+    val defaultPlayer by settings.defaultPlayer.collectAsStateWithLifecycle(initialValue = com.tmplayer.player.PlayerChoice.TmPlayer)
+    // The named lists' picker (HX43), held by the browse screen so it outlives this window.
+    val pickList = LocalListPicker.current
     val actions = DetailActions.of(
         DetailContext(
             canBeSaved = item.canBeSaved,
             resumeMs = watched?.positionMs ?: 0L,
             finished = finished,
             watchLater = later,
+            lists = pickList != null,
             inDownloads = inDownloads,
             copyInDownloads = kept.copy != null,
             cached = cachedHere,
-            downloading = downloading != null,
+            downloading = downloading != null || demoState is DemoDetailDownloads.State.Coming,
             canSelect = onSelectVideos != null,
             // A television has no other app to hand a file to and no clipboard worth a link.
             canHandOff = touch,
             hasClipboard = touch,
             outsideChat = onOpenChat != null,
             canCorrect = true,
+            canReportTitle = com.tmplayer.data.TitleReports.canReport(item),
+            canReport = item.chatId != 0L && item.messageId > 0,
+            // The demo's ids are made up: nothing that needs a Telegram message is offered (CP35).
+            demo = com.tmplayer.data.DataSandbox.active,
             grouped = item.versions.size > 1,
             separated = correction?.separate == true,
             matched = matched,
@@ -285,6 +330,8 @@ internal fun MediaDetailOpened(
             // television has no gallery anyone looks at.
             canExport = touch && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q,
             canRemoveFromHistory = true,
+            externalDefault = defaultPlayer != com.tmplayer.player.PlayerChoice.TmPlayer,
+            canStreamElsewhere = touch,
         ),
     )
     val free = DiskInfo.freeLabel(freeBytes)
@@ -301,8 +348,9 @@ internal fun MediaDetailOpened(
             // The saved position goes first, so the player opening a moment later finds nothing
             // to resume from.
             DetailAction.StartOver -> { {
+                demoDownloads?.startOver?.invoke(item)
                 scope.launch {
-                    runCatching { settings.clearResumePosition(item.chatId, item.messageId, item) }
+                    val _ = runCatching { settings.clearResumePosition(item.chatId, item.messageId, item) }
                     if (asMenu) onDismiss()
                     onPlay()
                 }
@@ -324,7 +372,7 @@ internal fun MediaDetailOpened(
                 val add = action == DetailAction.AddWatchLater
                 // On the app's scope: the hold menu closes at once and takes its own scope with it.
                 App.backgroundScope.launch {
-                    runCatching {
+                    val _ = runCatching {
                         if (add) {
                             laterStore.add(WatchLaterRecord.of(item, chatTitle, System.currentTimeMillis()))
                         } else {
@@ -334,6 +382,10 @@ internal fun MediaDetailOpened(
                 }
                 com.tmplayer.ui.components.showMessage(context, if (add) s.detailWatchLaterAdded(item.title) else s.detailWatchLaterRemoved(item.title))
                 if (asMenu) onDismiss()
+            } }
+            DetailAction.AddToList -> { {
+                if (asMenu) onDismiss()
+                pickList?.invoke(WatchLaterRecord.of(item, chatTitle, System.currentTimeMillis()))
             } }
             // The page stays where it is: the button turns into the download's state (the ring,
             // then Downloaded), the message says what happened, and a remote keeps its focus on
@@ -348,34 +400,39 @@ internal fun MediaDetailOpened(
                 asMenu -> onDismiss
                 kept.copy != null && onTurnTo != null -> { {
                     val copy = kept.copy
-                    if (copy != null) scope.launch { runCatching { settings.setCopyPick(copy) }; onTurnTo(copy) }
+                    if (copy != null) scope.launch { val _ = runCatching { settings.setCopyPick(copy) }; onTurnTo(copy) }
                 } }
                 else -> { {} }
             }
             DetailAction.RemoveDownload -> { { confirmingRemove = true } }
             // The file on the queue, which is another copy's when that is the one coming down.
             DetailAction.CancelDownload -> { {
-                OfflineDownloads.cancel(context, downloading?.fileId ?: item.fileId)
-                if (asMenu) onDismiss()
+                val coming = downloading
+                if (coming != null) {
+                    stopDownload(coming)
+                } else {
+                    if (demoDownloads != null) demoDownloads.cancel(item) else OfflineDownloads.cancel(context, item.fileId)
+                    if (asMenu) onDismiss()
+                }
             } }
             DetailAction.SelectVideos -> { { onDismiss(); onSelectVideos?.invoke() } }
             // Back from the other app, or after the copy, the page is still there.
             DetailAction.Share -> { { scope.launch { shareVideo(context, item, send = true); if (asMenu) onDismiss() } } }
-            DetailAction.OpenElsewhere -> { { scope.launch { shareVideo(context, item, send = false); if (asMenu) onDismiss() } } }
+            // Our own chooser (PR4): the apps found on the device, Always or Just once, a video still
+            // coming down streamed to the app. The window opens over this page.
+            DetailAction.OpenElsewhere -> { { scope.launch { com.tmplayer.player.ExternalPlayRouter.take(context, settings, item, "", forceAsk = true); if (asMenu) onDismiss() } } }
+            // The way back from a default player (PR4): this once, TMPlayer's own player.
+            DetailAction.PlayInTmPlayer -> { { if (asMenu) onDismiss(); com.tmplayer.player.ExternalPlayRouter.bypassNext(item); onPlay() } }
             DetailAction.CopyLink -> { { scope.launch { MessageLink.copy(context, item.chatId, item.messageId); if (asMenu) onDismiss() } } }
             DetailAction.OpenChat -> { { onDismiss(); onOpenChat?.invoke() } }
             DetailAction.SplitCopy, DetailAction.JoinCopies -> { {
                 val apart = action == DetailAction.SplitCopy
-                App.backgroundScope.launch { runCatching { settings.correct(listOf(item)) { it.copy(separate = apart) } } }
+                App.backgroundScope.launch { val _ = runCatching { settings.correct(listOf(item)) { it.copy(separate = apart) } } }
                 leave()
             } }
-            DetailAction.WrongMatch, DetailAction.UseMatch -> { {
-                val wrong = action == DetailAction.WrongMatch
-                App.backgroundScope.launch { runCatching { settings.correct(com.tmplayer.data.VideoCorrections.filesOf(item)) { it.copy(wrongMatch = wrong) } } }
-                leave()
-            } }
-            DetailAction.Rename -> { { renaming = true } }
+            DetailAction.FixVideo -> { { fixing = true } }
             DetailAction.CommentVideos -> { { commentsOpen = true } }
+            DetailAction.Report -> { { reporting = ReportTarget(item.chatId, longArrayOf(item.messageId)) } }
             DetailAction.ExportCopy -> { {
                 // A second press while this video is copying is the same press again.
                 if (exportKey !in exporting.keys) {
@@ -404,6 +461,22 @@ internal fun MediaDetailOpened(
             } }
         }
         when {
+            // Offline and not on this phone: no Play, the one line that says what to do (R4).
+            (action == DetailAction.Resume || action == DetailAction.Play) && offlineNoPlay ->
+                detailRow(action, s, watched, chatTitle, run).copy(
+                    label = s.detailConnectOrDownload,
+                    icon = com.tmplayer.ui.icons.TmIcons.WifiOff,
+                    enabled = false,
+                    // The page's big button ignores `enabled`: a press must not start what cannot start.
+                    onSelect = {},
+                )
+            // The demo's clip coming down: the ring and its share, Stop to cancel.
+            action == DetailAction.CancelDownload && demoState is DemoDetailDownloads.State.Coming ->
+                detailRow(action, s, null, "", run).copy(
+                    label = s.gridCancelRunning,
+                    detail = s.gridProgressKept(s.formatter.percent(demoState.fraction.toDouble())),
+                    progress = demoState.fraction,
+                )
             action == DetailAction.CancelDownload && downloading != null -> cancelRow(s, downloading, run)
             // Being copied to the gallery: the button's ring fills as it goes.
             action == DetailAction.ExportCopy && exportKey in exporting.keys && exporting.progress != null ->
@@ -429,7 +502,7 @@ internal fun MediaDetailOpened(
         val progress by remember(settings) { settings.watchProgress }.collectAsStateWithLifecycle(initialValue = emptyMap())
         // Remembered for the video before the page turns, or the turn would pick the old copy again.
         val onPickCopy: ((MediaItem) -> Unit)? = onTurnTo?.let { open ->
-            { copy: MediaItem -> scope.launch { runCatching { settings.setCopyPick(copy) }; open(copy) }; Unit }
+            { copy: MediaItem -> scope.launch { val _ = runCatching { settings.setCopyPick(copy) }; open(copy) }; Unit }
         }
         val started: (MediaItem) -> Boolean = { SettingsStore.progressKey(it.chatId, it.messageId) in progress }
         DetailScreen(item, chatTitle, watched, finished, rows, onDismiss, onBack, returnTo, onOpenItem, bookmarks, onPickCopy, started) { mark ->
@@ -464,7 +537,7 @@ private fun HoldMenu(
         chatTitle.ifBlank { null },
     ).joinToString("  ·  ").ifBlank { null }
     val details = onOpenDetails?.let { open ->
-        MenuAction(s.detailOpenDetails, TmIcons.Info, s.detailOpenDetailsDetail) { onDismiss(); open() }
+        MenuAction(s.detailOpenDetails, TmIcons.Info, s.detailOpenDetailsDetail) { open(); onDismiss() }
     }
     val actions = rows.map { MenuAction(it.label, it.icon, it.detail, it.destructive, it.onSelect) }
     TvMenu(
@@ -481,8 +554,9 @@ private fun HoldMenu(
 private fun cancelRow(s: Messages, entry: OfflineDownloads.Progress, run: () -> Unit): DetailRow {
     val base = detailRow(DetailAction.CancelDownload, s, null, "", run)
     return base.copy(
+        status = downloadStatusLine(entry, s),
         label = when (entry.stage) {
-            OfflineDownloads.Stage.Queued -> s.gridCancelQueued
+            OfflineDownloads.Stage.Queued, OfflineDownloads.Stage.Yielding -> s.gridCancelQueued
             OfflineDownloads.Stage.Paused -> s.gridCancelPaused
             OfflineDownloads.Stage.Failed -> s.gridCancelFailed
             OfflineDownloads.Stage.Offline -> s.gridCancelOffline
@@ -494,6 +568,7 @@ private fun cancelRow(s: Messages, entry: OfflineDownloads.Progress, run: () -> 
             OfflineDownloads.Stage.Queued -> s.gridQueuedDetail
             OfflineDownloads.Stage.Offline -> s.gridOfflineDetail
             OfflineDownloads.Stage.NoWifi -> s.gridNoWifiDetail
+            OfflineDownloads.Stage.Yielding -> s.gridYieldingDetail
             else -> entry.fraction?.let { s.gridProgressKept(s.formatter.percent(it.toDouble())) }
         },
         // The ring round the button, for the download that is actually moving.
@@ -526,16 +601,27 @@ private fun DetailScreen(
 ) {
     val touch = isTouch()
     val first = remember { FocusRequester() }
-    // On a phone the page grows out of the tile that was tapped, and folds back towards it.
+    // On a touch screen the page rises from the bottom on the tap frame and drags down to close.
     val motion = com.tmplayer.ui.components.rememberPageMotion(onDismiss)
-    // With a page under this one, Back turns straight to it, in the same window: the fold back
-    // towards the tile is for leaving the last page.
-    val back = onBack ?: motion.close
+    var poppedThisItem by remember(item.id) { mutableStateOf(false) }
+    val stackedBack: (() -> Unit)? = onBack?.let { goBack ->
+        {
+            if (!poppedThisItem) {
+                poppedThisItem = true
+                goBack()
+            }
+        }
+    }
+    // With a page under this one, Back turns straight to it in the same window; leaving the root
+    // page slides the sheet down and closes the window.
+    val back = stackedBack ?: motion.close
     Dialog(
         onDismissRequest = back,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
-        motion.Frame {
+        // Only the screenshot fixture sets this (ScreenshotBarsOverride); the app never does.
+        if (ScreenshotBarsOverride.hidden) HideDialogBars()
+        motion.Frame(onBack = stackedBack) {
         androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
         // Keyed by the video, so one opened from "More like this" starts at its top, and the one
         // Back comes down to starts afresh, its focus on the tile it was left by.

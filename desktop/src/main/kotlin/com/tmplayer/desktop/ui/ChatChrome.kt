@@ -1,5 +1,8 @@
 package com.tmplayer.desktop.ui
 
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -53,7 +56,10 @@ import androidx.compose.ui.unit.dp
 import com.tmplayer.data.ChatSummary
 import com.tmplayer.desktop.os.OsInfo
 import com.tmplayer.ui.components.FloatingBarIcon
+import com.tmplayer.ui.components.toastFloor
+import com.tmplayer.ui.components.EqualWidthRow
 import com.tmplayer.ui.components.FloatingChrome
+import com.tmplayer.ui.components.LocalWindowControlsInset
 import com.tmplayer.ui.components.FloatingRoundButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
@@ -71,17 +77,23 @@ import com.tmplayer.ui.theme.floatingBorder
  */
 
 /** How far the grid's first row sits from the top, clear of Back and the chat's pill. */
-internal val ChatTopClearance: Dp = 16.dp + FloatingChrome.Button + 12.dp
+internal val ChatTopClearance: Dp = FloatingChrome.DesktopMargin + FloatingChrome.Button + 12.dp
 
 /** How much of the foot of the page the chat's bar keeps, its margin and a gap included. */
-internal val ChatBarClearance: Dp = 16.dp + FloatingChrome.LabelledBar + 8.dp
+internal val ChatBarClearance: Dp = FloatingChrome.DesktopMargin + FloatingChrome.LabelledBar + 8.dp
 
 /** Back and the chat's picture and name, floating at the top start of the page. */
 @Composable
 internal fun BoxScope.ChatTopChrome(state: ShellState, chat: ChatSummary) {
     val s = LocalStrings.current
     Row(
-        Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = 16.dp, end = 160.dp),
+        // Start, end and top are one margin; the end also keeps clear of the window's own buttons
+        // where this window draws them (none with the system's frame), not a fixed 160 dp.
+        Modifier.align(Alignment.TopStart).padding(
+            start = FloatingChrome.DesktopMargin,
+            top = FloatingChrome.DesktopMargin,
+            end = FloatingChrome.DesktopMargin + LocalWindowControlsInset.current,
+        ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -134,22 +146,21 @@ internal fun ChatBar(
     onSearchDown: () -> Unit,
     recent: List<String>,
     onClearRecent: () -> Unit,
+    /** One recent search taken off the list (rule 6), the cross at the end of its entry. */
+    onRemoveRecent: (String) -> Unit = {},
     favourite: Boolean,
     onToggleFavourite: () -> Unit,
     onSort: () -> Unit,
     sortAnchor: com.tmplayer.ui.components.PopoverAnchor,
     /** A filter is on in this chat: the Sort button is drawn in the accent. */
     filtered: Boolean = false,
-    /** Videos the size limits keep out of this chat, for the "n hidden" button; 0 leaves it out. */
-    sizeHidden: Int = 0,
-    onSizeHidden: () -> Unit = {},
-    sizeAnchor: com.tmplayer.ui.components.PopoverAnchor? = null,
 ) {
     val s = LocalStrings.current
     val command = if (OsInfo.isMac) "⌘" else "Ctrl+"
     BackHandler(enabled = searching) { onCloseSearch() }
     Column(
-        Modifier.padding(start = 24.dp, end = 24.dp, bottom = 16.dp),
+        // Toasts stand above this bar (and its recent searches): it reports its top edge.
+        Modifier.toastFloor().padding(start = 24.dp, end = 24.dp, bottom = FloatingChrome.DesktopMargin),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -158,7 +169,7 @@ internal fun ChatBar(
             enter = fadeIn() + slideInVertically { it / 3 },
             exit = fadeOut() + slideOutVertically { it / 3 },
         ) {
-            RecentPanel(recent, onPick = { onQuery(it); onSubmit(it) }, onClear = onClearRecent)
+            RecentPanel(recent, onPick = { onQuery(it); onSubmit(it) }, onClear = onClearRecent, onRemove = onRemoveRecent)
         }
         if (searching) {
             BarPill(Modifier.widthIn(min = 360.dp, max = SEARCH_WIDTH).fillMaxWidth()) {
@@ -210,40 +221,32 @@ internal fun ChatBar(
                         modifier = Modifier.padding(horizontal = 6.dp).size(16.dp),
                     )
                 }
-                if (query.isNotEmpty()) BarIcon(TmIcons.Close, s.browseClearSearch, null, { onQuery("") })
+                if (query.isNotEmpty()) BarTooltip(s.browseClearSearch, null, below = true) { com.tmplayer.ui.components.ClearButton(s.browseClearSearch, onClick = { onQuery("") }, target = 36.dp, disc = 24.dp) }
             }
         } else {
             BarPill {
-                // Each with its name under it, as the phone's bar has them.
-                BarIcon(TmIcons.Search, s.gridSearchThisChat, "${command}F", onOpenSearch, caption = s.commonSearch)
-                BarTooltip(if (favourite) s.browseRemoveFavourite else s.browseAddFavourite, null) {
-                    FloatingBarIcon(
-                        icon = if (favourite) TmIcons.Star else TmIcons.StarOutline,
-                        label = if (favourite) s.browseRemoveFavourite else s.browseAddFavourite,
-                        onClick = onToggleFavourite,
-                        // Only the filled star is coloured, so the outline sits with the others.
-                        tint = if (favourite) Tone.accent else Tone.text,
-                        checked = favourite,
-                        caption = s.browseFavourite,
-                        // The star pops as it fills: the answer to the press, with no message.
-                        glyph = {
-                            com.tmplayer.ui.components.StarIcon(favourite, TmIcons.Star, TmIcons.StarOutline, on = Tone.accent, off = Tone.text)
-                        },
-                    )
+                // One width for all three whatever their captions, one gap between them.
+                EqualWidthRow(FloatingChrome.DesktopBarGap) {
+                    // Each with its name under it, as the phone's bar has them.
+                    BarIcon(TmIcons.Search, s.gridSearchThisChat, "${command}F", onOpenSearch, caption = s.commonSearch)
+                    BarTooltip(if (favourite) s.browseRemoveFavourite else s.browseAddFavourite, null) {
+                        FloatingBarIcon(
+                            icon = if (favourite) TmIcons.Star else TmIcons.StarOutline,
+                            label = if (favourite) s.browseRemoveFavourite else s.browseAddFavourite,
+                            onClick = onToggleFavourite,
+                            // Only the filled star is coloured, so the outline sits with the others.
+                            tint = if (favourite) Tone.accent else Tone.text,
+                            checked = favourite,
+                            caption = s.browseFavourite,
+                            slotWidth = FloatingChrome.DesktopSlot,
+                            // The star pops as it fills: the answer to the press, with no message.
+                            glyph = {
+                                com.tmplayer.ui.components.StarIcon(favourite, TmIcons.Star, TmIcons.StarOutline, on = Tone.accent, off = Tone.text)
+                            },
+                        )
+                    }
+                    BarIcon(TmIcons.Sort, if (filtered) s.gridFilterOn else s.gridSort, null, onSort, caption = s.gridSort, modifier = sortAnchor.modifier, tint = if (filtered) Tone.accent else Tone.text)
                 }
-                // Says that the size limits hide some, and changes the smallest size from here.
-                if (sizeHidden > 0) {
-                    BarIcon(
-                        TmIcons.FilterHorizontal,
-                        s.gridSizeHiddenLabel(sizeHidden),
-                        null,
-                        onSizeHidden,
-                        caption = s.gridSizeHidden(sizeHidden),
-                        modifier = sizeAnchor?.modifier ?: Modifier,
-                        tint = Tone.accent,
-                    )
-                }
-                BarIcon(TmIcons.Sort, if (filtered) s.gridFilterOn else s.gridSort, null, onSort, caption = s.gridSort, modifier = sortAnchor.modifier, tint = if (filtered) Tone.accent else Tone.text)
             }
         }
     }
@@ -254,6 +257,7 @@ internal fun ChatBar(
 private fun BarPill(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) {
     Row(
         modifier
+            .testTag("chat-bar")
             .height(FloatingChrome.LabelledBar)
             .shadow(FloatingChrome.Shadow, CircleShape)
             .clip(CircleShape)
@@ -262,7 +266,7 @@ private fun BarPill(modifier: Modifier = Modifier, content: @Composable RowScope
             // As far from the round ends as from the top and bottom of a captioned button.
             .padding(horizontal = (FloatingChrome.LabelledBar - FloatingChrome.LabelledIcon) / 2),
         // The window's bar's gap, so a hovered button and a focused one beside it stay apart.
-        horizontalArrangement = Arrangement.spacedBy(BarGap),
+        horizontalArrangement = Arrangement.spacedBy(FloatingChrome.DesktopBarGap),
         verticalAlignment = Alignment.CenterVertically,
         content = content,
     )
@@ -281,15 +285,15 @@ private fun BarIcon(
 ) {
     // A glyph alone carries its own tooltip; one with its caption has the bar's here, as before.
     if (caption != null && shortcut == null) {
-        BarTooltip(label, null) { FloatingBarIcon(icon, label, onClick, modifier = modifier, tint = tint, enabled = enabled, caption = caption) }
+        BarTooltip(label, null) { FloatingBarIcon(icon, label, onClick, modifier = modifier, tint = tint, enabled = enabled, caption = caption, slotWidth = FloatingChrome.DesktopSlot) }
     } else {
-        FloatingBarIcon(icon, label, onClick, modifier = modifier, tint = tint, enabled = enabled, caption = caption, shortcut = shortcut)
+        FloatingBarIcon(icon, label, onClick, modifier = modifier, tint = tint, enabled = enabled, caption = caption, shortcut = shortcut, slotWidth = FloatingChrome.DesktopSlot)
     }
 }
 
 /** The recent searches, plain words with a history mark on one panel, Clear at its end. */
 @Composable
-private fun RecentPanel(searches: List<String>, onPick: (String) -> Unit, onClear: () -> Unit) {
+internal fun RecentPanel(searches: List<String>, onPick: (String) -> Unit, onClear: () -> Unit, onRemove: (String) -> Unit = {}) {
     val s = LocalStrings.current
     Row(
         Modifier
@@ -305,17 +309,32 @@ private fun RecentPanel(searches: List<String>, onPick: (String) -> Unit, onClea
         verticalAlignment = Alignment.CenterVertically,
     ) {
         for (recent in searches) {
-            // No box round each: the panel already says these go together.
-            Row(
-                Modifier
-                    .clip(CircleShape)
-                    .clickable(role = Role.Button) { onPick(recent) }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(TmIcons.History, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(18.dp))
-                Text(recent, style = MaterialTheme.typography.bodyMedium, color = Tone.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // No box round each: the panel already says these go together. The cross takes the one
+            // search off the list; Clear takes them all.
+            Row(Modifier.clip(CircleShape), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button) { onPick(recent) }
+                        .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(TmIcons.History, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(18.dp))
+                    Text(recent, style = MaterialTheme.typography.bodyMedium, color = Tone.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                val removeLabel = "${s.commonRemove}: $recent"
+                Box(
+                    Modifier
+                        .size(RECENT_REMOVE)
+                        .clip(CircleShape)
+                        .testTag("recent-remove")
+                        .clickable(role = Role.Button, onClickLabel = removeLabel) { onRemove(recent) }
+                        .semantics { contentDescription = removeLabel },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(TmIcons.Close, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(14.dp))
+                }
             }
         }
         Spacer(Modifier.width(4.dp))
@@ -324,3 +343,6 @@ private fun RecentPanel(searches: List<String>, onPick: (String) -> Unit, onClea
 }
 
 private val SEARCH_WIDTH = 600.dp
+
+/** The cross that takes one recent search off the list: a pointer target, as the panel's pills are. */
+private val RECENT_REMOVE = 32.dp

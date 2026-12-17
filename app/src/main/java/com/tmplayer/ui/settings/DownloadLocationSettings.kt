@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -36,6 +37,7 @@ import com.tmplayer.ui.components.isTouch
 import com.tmplayer.ui.components.rememberToast
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
+import com.tmplayer.ui.theme.TileHue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -62,7 +64,7 @@ import java.io.File
  * internal storage.
  */
 @Composable
-internal fun DownloadLocationRow(onMoved: () -> Unit) {
+internal fun DownloadLocationRow(onMoved: () -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val settings = remember { SettingsStore(context) }
     val s = LocalStrings.current
@@ -105,7 +107,7 @@ internal fun DownloadLocationRow(onMoved: () -> Unit) {
     }
     // A card put back finishes a move that was waiting for it; one still out is shown on the row.
     LaunchedEffect(volumesTick) {
-        runCatching {
+        val _ = runCatching {
             DownloadRelocation.resumePending(context, settings)
             waiting = DownloadRelocation.waitingFor(context, settings)
         }
@@ -116,6 +118,7 @@ internal fun DownloadLocationRow(onMoved: () -> Unit) {
     val reachable = if (onTree) treeState?.usable ?: true else downloadRoot.isBlank() || AndroidStorage.chosenIsReachable()
 
     ActionRow(
+        modifier = modifier,
         title = s.storageLocation,
         subtitle = when {
             moving != null -> s.storageMovingProgress(
@@ -137,6 +140,7 @@ internal fun DownloadLocationRow(onMoved: () -> Unit) {
             title = s.storageAndroidForget,
             subtitle = s.storageAndroidForgetTitle(waiting.orEmpty()),
             icon = TmIcons.Folder,
+            hue = TileHue.Red,
             onClick = { forgetting = true },
         )
     }
@@ -268,7 +272,7 @@ internal fun DownloadLocationRow(onMoved: () -> Unit) {
                         onCancelled = { toast(s.storageAndroidCancelled) },
                     )
                     if (started) {
-                        runCatching { context.startForegroundServiceCompat(Intent(context, DownloadRelocationService::class.java)) }
+                        val _ = runCatching { context.startForegroundServiceCompat(Intent(context, DownloadRelocationService::class.java)) }
                     }
                 } else {
                     scope.launch {
@@ -312,7 +316,7 @@ private fun VolumeChanges(onChange: () -> Unit) {
             addDataScheme("file")
         }
         val registered = runCatching { androidx.core.content.ContextCompat.registerReceiver(context, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED) }.isSuccess
-        onDispose { if (registered) runCatching { context.unregisterReceiver(receiver) } }
+        onDispose { if (registered) { val _ = runCatching { context.unregisterReceiver(receiver) } } }
     }
 }
 
@@ -390,7 +394,7 @@ private suspend fun planLocationChange(context: Context, settings: SettingsStore
         }
         val candidate = AndroidStorage.inspect(context, root)
         val currentRoot = DownloadRelocation.currentRoot()
-        val currentDownloadsDir = AndroidStorage.downloadsDir(context)
+        val currentDownloadsDir = AndroidStorage.profileDownloadsDir(context)
         when (
             val verdict = StorageRelocationPlan.validate(
                 candidate = candidate,

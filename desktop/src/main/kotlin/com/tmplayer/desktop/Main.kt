@@ -57,10 +57,15 @@ import com.tmplayer.ui.components.AppLogo
 import com.tmplayer.ui.theme.TmMaterialTheme
 import com.tmplayer.desktop.ui.ProvideFocusVisibility
 import com.tmplayer.desktop.ui.idleCursor
+import com.tmplayer.desktop.ui.WindowDropKind
 import com.tmplayer.desktop.ui.trackFocusVisibility
+import com.tmplayer.desktop.ui.windowDropTarget
 import com.tmplayer.ui.theme.rememberUiScale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+
 import java.util.Locale
 import kotlin.system.exitProcess
 
@@ -70,16 +75,29 @@ private const val QUIT_GRACE_MS = 3_000L
 private const val FULLSCREEN_SETTLE_MS = 250L
 
 fun main(args: Array<String>) {
+    // First of all, before anything can create AWT's toolkit: a screen reader bridge named in the
+    // user's Java settings that this runtime lacks would end the app there (Sentry 4M).
+    com.tmplayer.desktop.os.AssistiveTechnologyGuard.apply()
     // Loads every native library, reports, exits: no window, no second instance check.
     args.firstOrNull(SelfTest::matches)?.let { exitProcess(SelfTest.run(it)) }
+    // The trailer player's start, tried in a child process first (trailer/CefProbe): no window.
+    if (args.firstOrNull() == com.tmplayer.desktop.trailer.CefProbe.ARG) exitProcess(com.tmplayer.desktop.trailer.CefProbe.child(args))
     com.tmplayer.data.PerfLog.processStart
+    // -PtmSupport=off (BuildInfo.SUPPORT_ENABLED) turns every support surface off, as in the app.
+    com.tmplayer.data.SupportReminder.asking = BuildInfo.SUPPORT_ENABLED
+    com.tmplayer.data.SupportReminder.links = BuildInfo.SUPPORT_ENABLED
+    com.tmplayer.data.SupportReminder.notify = BuildInfo.SUPPORT_ENABLED
     // Before the first window: sway and its kind never reparent, which AWT has to be told.
     NonReparentingWm.applyIfNeeded()
+    // A fractional output scale on sway and kin: an unscaled X server of our own (see XwaylandSatellite).
+    com.tmplayer.desktop.os.XwaylandSatellite.applyIfNeeded()
+    // Linux fractional scale for X11/XWayland, also before AWT loads (see LinuxScale).
+    com.tmplayer.desktop.os.LinuxScale.applyIfNeeded()
     // TDLib's Windows DLL needs the C++ runtime; take the bundled JVM's copy (see WindowsRuntime).
     WindowsRuntime.preload()
     // TDLib's macOS build needs OpenSSL 3, which the app carries (see MacOpenSsl). A failure here
     // shows as TDLib's own load error at sign in, which names the library.
-    runCatching { MacOpenSsl.preload() }
+    val _ = runCatching { MacOpenSsl.preload() }
     // A second launch hands its arguments (a pressed Windows toast's tmplayer: link, later tg:
     // links) to the first and leaves.
     var raise: () -> Unit = {}
@@ -90,6 +108,8 @@ fun main(args: Array<String>) {
             raise()
             // A media PC's autostart that finds TMPlayer already open: its layout, in this window.
             com.tmplayer.desktop.ui.LaunchOptions.parse(forwarded).layout?.let { com.tmplayer.desktop.ui.BigScreen.override = it }
+            // The launcher's actions (Continue watching, Downloads, Search) open their page in this window.
+            com.tmplayer.desktop.ui.LaunchOptions.parse(forwarded).go?.let { com.tmplayer.desktop.ui.LaunchGo.pending.value = it }
             com.tmplayer.desktop.os.ToastPresses.handle(forwarded)
         }
     }
@@ -112,7 +132,7 @@ fun main(args: Array<String>) {
         }
         // Up long enough: the crashes before this run are forgotten.
         Thread({
-            runCatching { Thread.sleep(com.tmplayer.data.CrashLoop.EARLY_MS) }
+            val _ = runCatching { Thread.sleep(com.tmplayer.data.CrashLoop.EARLY_MS) }
             crashLoop.clean()
         }, "crash-loop-clean").apply { isDaemon = true }.start()
     }
@@ -124,7 +144,12 @@ fun main(args: Array<String>) {
         // the first of the process, about a tenth of a second of class loading and disk that the
         // database no longer waits behind. A failure in it is caught and shown at sign in, and
         // [DesktopCrashReports.watch] above already writes down anything uncaught.
+        // The profile list (HX88) first: TDLib and every store open the open profile's folders and keys.
+        com.tmplayer.data.Accounts.open(java.io.File(DesktopPaths.dataDir, "accounts"))
         Td.start(DesktopPaths, desktopDeviceInfo(), desktopCredentials())
+        DesktopPaths.unusableRoot?.let {
+            com.tmplayer.platform.Logger.w("Main", "storage location ${it.path} cannot be used now; this run uses the default folders")
+        }
         // The crash reports switch next, so whatever fails from here on can be reported, and a
         // crash left from the last run is sent or asked about before anything else is built.
         DesktopCrashReports.launch(DesktopServices.settings)
@@ -134,7 +159,9 @@ fun main(args: Array<String>) {
         DesktopCrashReports.crashAtStartIfAsked()
         // For the log only, and about 60 ms of resource lookups and JNA's loading on a cold start:
         // off the thread that has the window to build.
-        Background.scope.launch { runCatching { NativeInventory.log() } }
+        Background.scope.launch { val _ = runCatching { NativeInventory.log() } }
+        // Warm bundled CJK/Indic/Arabic fallback fonts off the AWT EDT so frame 1 never stalls on font discovery.
+        com.tmplayer.ui.theme.warmFallbackFonts()
         OnlineSubtitles.current = desktopOnlineSubtitles()
         val settings = DesktopServices.settings
         // The interface size for a viewer who never chose one, from the screen (see UiScale.forScreen).
@@ -145,21 +172,60 @@ fun main(args: Array<String>) {
         com.tmplayer.data.AddedChats.follow(settings)
         // The viewer's corrections to names and groups, for every screen that arranges a chat.
         com.tmplayer.data.VideoCorrections.follow(settings)
+        // The pictures viewers chose as a video's poster, in the app's own data folder, per profile.
+        com.tmplayer.platform.Background.scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val _ = runCatching { com.tmplayer.data.CustomPosters.start(java.io.File(DesktopPaths.dataDir, "custom-posters"), settings) }
+        }
+        // "Wrong title?" (N1): the process's sender, none without an inbox address in the build.
+        com.tmplayer.data.TitleReports.install(settings.titleLedger, BuildInfo.LOG_UPLOAD_URL)
+        com.tmplayer.data.TitleReports.flushSoon()
+        // "Report a problem" and "Request a feature" written in the app (HX64), to the same inbox,
+        // with the scrubbed log bundle when the viewer ticks it. A report that waited is tried once.
+        // Screenshots on it (T3) are kept in a folder of their own beside the draft, until they are sent.
+        com.tmplayer.data.FeedbackReports.install(
+            settings.feedbackDraft,
+            BuildInfo.LOG_UPLOAD_URL,
+            buildLogs = { com.tmplayer.desktop.ui.SendLogs.bundleText() },
+            shotStore = com.tmplayer.data.FileFeedbackShots(java.io.File(DesktopPaths.dataDir, "feedback-shots")),
+        )
+        com.tmplayer.data.FeedbackReports.flushSoon()
         OnlineMetadata.current = desktopOnlineMetadata()
+        // The intros the viewer marked in the player, kept here and sent nowhere.
+        com.tmplayer.online.UserSkipMarks.open(com.tmplayer.online.FileSkipMarks(java.io.File(DesktopPaths.dataDir, "skip-marks.json")))
         // Home as it was last built, read now so its first frame finds it in memory (HomeCache).
         com.tmplayer.data.HomeCache.file = java.io.File(DesktopPaths.dataDir, "home-cache.json")
-        Background.scope.launch { runCatching { com.tmplayer.data.HomeCache.preload() } }
+        // Home's thumbnails by Telegram's stable id, drawn sharp on a cold start's first frame (HomeThumbs, SP1).
+        com.tmplayer.data.HomeThumbs.dir = DesktopPaths.cacheDir
+        // The seek bar's own storyboard frames, kept while videos play (TP1).
+        com.tmplayer.data.PreviewStore.dir = DesktopPaths.cacheDir
+        // The lists from before a destructive sync answer, kept 30 days (HX96 review).
+        com.tmplayer.data.SyncAnswerBackup.file = java.io.File(DesktopPaths.dataDir, "sync-before-answer.json")
+        Background.scope.launch { val _ = runCatching { com.tmplayer.data.HomeCache.preload() } }
         // And the chats opened most recently, so a cold start opens one of them at once (PageQueries).
         com.tmplayer.data.PageQueries.store = com.tmplayer.data.ChatGridDisk(java.io.File(DesktopPaths.dataDir, "chat-grids.json"))
-        Background.scope.launch { runCatching { com.tmplayer.data.PageQueries.preload() } }
+        Background.scope.launch { val _ = runCatching { com.tmplayer.data.PageQueries.preload() } }
+        // Every store that keeps a profile's data is open now (HX88, review LOW 1): the first sweep
+        // of a removed profile's folders may clear its keys and cache files from all of them.
+        DesktopServices.watched
+        DesktopServices.bookmarks
+        com.tmplayer.data.Accounts.storesRegistered()
+        // A profile's PIN (HX88): locked again on a switch, the app lock and a long absence (the
+        // window minimised or hidden for more than a minute, WindowPresence).
+        com.tmplayer.data.ProfileUnlock.install()
+        // The system's notifications and media controls follow the open profile's lock (HX88).
+        com.tmplayer.desktop.os.ProfileOutside.follow(Background.scope)
         // What an earlier run was in the middle of comes back paused, once there is an account to
         // ask TDLib about.
         // A storage move a crash or a kill cut short is finished first: it needs the settings store
         // and the disk, not TDLib, which is already starting over the new folders.
-        Background.scope.launch { runCatching { DesktopStorage.relocation.resumePending() } }
+        Background.scope.launch { val _ = runCatching { DesktopStorage.relocation.resumePending() } }
         // The UI language: the Settings choice, else the system's, else English. The en-XA
         // pseudo-locale is for development runs only (-Dtmplayer.pseudo=true).
         Translator.pseudoEnabled = System.getProperty("tmplayer.pseudo") == "true"
+        // Development runs built with -PtmDevTools: the debug "No poster only" switch (app/src/dev/shared).
+        if (System.getProperty("tmplayer.dev") == "true") {
+            runCatching { Class.forName("com.tmplayer.dev.NoPosterDebug").getMethod("install").invoke(null) }
+        }
         Background.scope.launch {
             settings.language.collect { saved -> Translator.select(saved, listOf(Locale.getDefault().toLanguageTag())) }
         }
@@ -171,22 +237,33 @@ fun main(args: Array<String>) {
             (Runtime.getRuntime().maxMemory() / 6).coerceIn(64L shl 20, 256L shl 20).toInt(),
         )
         Background.scope.launch { settings.lighterPictures.collect { com.tmplayer.data.Thumbnails.light = it } }
+        // 18+ videos: the profile's blur setting and Telegram's own option, read for every card (LG7).
+        Background.scope.launch { com.tmplayer.ui.components.SensitiveGate.follow(settings) }
         // In Low storage mode the stream warm-up brings the head and the index only
         // ([com.tmplayer.player.StreamWarmup]). Allowed once the setting is known.
         Background.scope.launch {
             settings.lowStorageMode.collect { low ->
                 com.tmplayer.player.StreamWarmup.lowStorage = { low }
+                com.tmplayer.player.StreamWarmup.unmetered = {
+                    !DesktopConnectivity.metered.value && DesktopConnectivity.canTryInternet()
+                }
                 com.tmplayer.player.StreamWarmup.allowed = { true }
             }
         }
-        Background.scope.launch { settings.reduceMotion.collect { com.tmplayer.ui.theme.Motion.reduced = it } }
+        // The viewer's choice, else the shared flag, else the OS's Animation effects (WP-50).
+        Background.scope.launch {
+            com.tmplayer.desktop.ui.SystemDefaults.reduceMotion(settings, DesktopServices.prefs).collect { com.tmplayer.ui.theme.Motion.reduced = it }
+        }
         // `-Dtmplayer.lowend=true`: the low-end verdict, short of storage, for checking the card and the step.
         if (System.getProperty("tmplayer.lowend") == "true") {
             com.tmplayer.data.DeviceFitOverride.forced = com.tmplayer.data.DeviceFit(shortOfMemory = false, shortOfStorage = true)
         }
+        // Each time a profile's client is signed in (the launch, a switch, a sign in after Add
+        // account, HX88): its own queue, paused. Restore is safe to run twice.
         Background.scope.launch {
-            Td.awaitAuthorizedSession()
-            DesktopServices.downloads.restore()
+            Td.auth.map { it == com.tmplayer.data.AuthState.Ready }.distinctUntilChanged().collect { ready ->
+                if (ready) { val _ = runCatching { DesktopServices.downloads.restore() } }
+            }
         }
         // "Remove after watching", for the life of the process: the grid, the player's button and the
         // player reaching the end all write the one watched list this reads.
@@ -200,7 +277,7 @@ fun main(args: Array<String>) {
         }
         DesktopUpdates.configure()
         // Before anything can rewrite desktop.properties, which would drop the old update keys.
-        Background.scope.launch { runCatching { DesktopUpdates.migrate(DesktopServices.prefs, settings) } }
+        Background.scope.launch { val _ = runCatching { DesktopUpdates.migrate(DesktopServices.prefs, settings) } }
         // Compose would end the process itself once the last window closes, with System.exit, which on
         // Linux can hang for good (see AppExit). It returns here instead, and AppExit ends it.
         // Who draws minimize, maximize and close: Windows gets an undecorated window with the app's
@@ -210,6 +287,7 @@ fun main(args: Array<String>) {
         // layout drawn first, then followed as Settings changes it.
         com.tmplayer.desktop.ui.BigScreen.layout = DesktopServices.prefs.now.layout
         com.tmplayer.desktop.ui.BigScreen.override = launch.layout
+        launch.go?.let { com.tmplayer.desktop.ui.LaunchGo.pending.value = it }
         Background.scope.launch {
             DesktopServices.prefs.state.collect { com.tmplayer.desktop.ui.BigScreen.layout = it.layout }
         }
@@ -223,19 +301,53 @@ fun main(args: Array<String>) {
         application(exitProcessOnExit = false) {
             val windowState = remember { WindowMemory.load() }
             LaunchedEffect(windowState) { WindowMemory.follow(windowState) }
-            val shell = remember {
+            // The window's state is the open profile's (HX88): a switch builds it again, so no page,
+            // chat, player or search of one profile is ever drawn for the next. With one profile it
+            // is made once, as before. Full screen is the window's, and carries over.
+            val profiles = remember { com.tmplayer.desktop.profiles.DesktopProfiles.flow() }
+            val openProfile by remember(profiles) {
+                profiles?.switcher?.profiles?.map { it.activeId } ?: kotlinx.coroutines.flow.flowOf(null)
+            }.collectAsState(initial = profiles?.switcher?.profiles?.value?.activeId)
+            val lastShell = remember { arrayOfNulls<ShellState>(1) }
+            val shell = remember(openProfile) {
                 ShellState(settings, DesktopServices.downloads, DesktopServices.watched, bookmarks = DesktopServices.bookmarks).also {
-                    if (openOnChats) it.go(com.tmplayer.desktop.ui.Destination.Chats)
+                    val before = lastShell[0]
+                    if (before == null && openOnChats) it.go(com.tmplayer.desktop.ui.Destination.Chats)
+                    if (before != null) it.fullscreen = before.fullscreen
+                    lastShell[0] = it
+
                 }
+            }
+            // For what outlives a switch (the trailers' notices, a notification's press): the shell now.
+            val shellNow = androidx.compose.runtime.rememberUpdatedState(shell)
+            // A launcher action's place, taken once by whichever shell is up (WP-52).
+            LaunchedEffect(shell) {
+                com.tmplayer.desktop.ui.LaunchGo.pending.collect { place ->
+                    if (place == null) return@collect
+                    com.tmplayer.desktop.ui.LaunchGo.pending.value = null
+                    com.tmplayer.desktop.ui.LaunchGo.apply(place, shellNow.value)
+                }
+            }
+            // In-app trailers (private/TRAILERS-PLAN.md, T4): nothing is looked at, downloaded or
+            // started until a trailer is pressed; the fallback lines show as the window's notices.
+            val trailerScope = androidx.compose.runtime.rememberCoroutineScope()
+            val trailers = remember {
+                com.tmplayer.desktop.trailer.DesktopTrailers(
+                    engine = com.tmplayer.desktop.trailer.CefTrailerEngine(places = DesktopPaths::browserPlaces),
+                    scope = trailerScope,
+                    notify = { shellNow.value.notices.tryEmit(it) },
+                    isOnline = { DesktopConnectivity.status.value != com.tmplayer.data.NetworkStatus.Offline },
+                )
             }
             // A card under the pointer or a key on it warms its stream (PlaybackWarmup, StreamWarmup).
             androidx.compose.runtime.DisposableEffect(shell) {
                 com.tmplayer.data.PlaybackWarmup.warmer = com.tmplayer.data.PlaybackWarmup.Warmer { shell.warmStream(it) }
                 onDispose { com.tmplayer.data.PlaybackWarmup.warmer = null }
             }
-            val quit = {
+            val quitNow = {
                 // Saving is a courtesy; a failure there must never keep the app from closing.
-                runCatching { WindowMemory.save(windowState) }
+                val _ = runCatching { WindowMemory.save(windowState) }
+                val _ = runCatching { com.tmplayer.desktop.player.MpvNatives.releasePool() }
                 // Should taking the window down hang (a native player that will not let go), the
                 // process still ends.
                 Thread {
@@ -244,6 +356,26 @@ fun main(args: Array<String>) {
                 }.apply { isDaemon = true }.start()
                 exitApplication()
             }
+            // Every way out asks first while a download runs (WP-46): Keep running, Quit and pause,
+            // Do not ask again (a device choice, in desktop.properties).
+            val quitGuard = remember {
+                com.tmplayer.desktop.ui.QuitGuard(
+                    running = { com.tmplayer.data.OfflineDownloads.runningCount(com.tmplayer.data.OfflineDownloads.active.value) },
+                    skip = { DesktopServices.prefs.now.quitWithoutAsking },
+                    rememberSkip = { DesktopServices.prefs.update { it.copy(quitWithoutAsking = true) } },
+                    pauseAll = { com.tmplayer.data.OfflineDownloads.pauseAll(DesktopServices.downloads) },
+                )
+            }
+            val quit = { quitGuard.request(quitNow) }
+            // The title follows the page and the video, and is only the name while a PIN profile is hidden (WP-51).
+            val profileHidden by remember { com.tmplayer.data.ProfileUnlock.hidden() }
+                .collectAsState(initial = com.tmplayer.desktop.os.ProfileOutside.hiddenNow())
+            val windowTitle = com.tmplayer.desktop.ui.WindowTitle.of(
+                hidden = profileHidden,
+                page = shell.destination.label,
+                video = shell.nowPlaying?.item?.title,
+                videoOwner = shell.nowPlaying?.owner,
+            )
             // Focus drawn for the keyboard only: a click hides it, Tab and the arrows show it.
             com.tmplayer.desktop.ui.FocusVisible.install()
             // A screen that throws is put away behind an error card, not the end of the app (HX10).
@@ -252,7 +384,7 @@ fun main(args: Array<String>) {
                 recovery = recovery,
                 onCloseRequest = quit,
                 state = windowState,
-                title = "TMPlayer",
+                title = windowTitle,
                 undecorated = undecorated,
                 icon = rememberVectorPainter(AppLogo.Mark),
                 // The open player hears its keys from the window too, wherever Compose's focus went
@@ -263,9 +395,11 @@ fun main(args: Array<String>) {
                 // The layouts are made for 960 by 600 at the Default size, so the least the window
                 // can be grows with the interface size, as far as the screen allows.
                 val uiScale by rememberUiScale(settings)
+                val hugeSize by remember { DesktopServices.prefs.state.map { it.hugeSize }.distinctUntilChanged() }.collectAsState(initial = DesktopServices.prefs.now.hugeSize)
                 // The big-screen mode scales to the window it is given, so it asks for no more room.
                 val bigScreen = com.tmplayer.desktop.ui.BigScreen.on
-                LaunchedEffect(uiScale, bigScreen) { window.minimumSize = minimumWindow(window, if (bigScreen) 1f else uiScale.factor) }
+                val sizeFactor = com.tmplayer.desktop.ui.DesktopSize.of(uiScale, hugeSize).factor
+                LaunchedEffect(sizeFactor, bigScreen) { window.minimumSize = minimumWindow(window, (if (bigScreen) 1f else sizeFactor) * com.tmplayer.desktop.os.LinuxScale.extraDensity) }
                 // Before the window is first shown, so one that opens maximized stops at the taskbar.
                 if (undecorated) UndecoratedFrame.holdToWorkArea(window)
                 DisposableEffect(window) {
@@ -281,6 +415,9 @@ fun main(args: Array<String>) {
                     UndecoratedFrame.restoreCaptionStyles(window)
                     UndecoratedFrame.holdToWorkArea(window)
                 }
+                // Minimised or hidden for more than a minute, the open profile asks its PIN again
+                // when the window is back (HX88); a window that only lost the focus is still shown.
+                DisposableEffect(window) { onDispose(com.tmplayer.desktop.profiles.WindowPresence.live.follow(window)) }
                 // AWT's focus kept on Compose's content rather than the frame around it, and the
                 // player told when a text field is being typed into (WindowKeyFocus, PlayerKeyRoute).
                 DisposableEffect(window) {
@@ -323,17 +460,43 @@ fun main(args: Array<String>) {
                         )
                     }
                 }
-                DesktopServices.selfUpdate.quit = quit
+                // Windows 11 shows its Snap Layouts flyout over a maximize button it recognises: the hit
+                // test answers for the app's own button (WP-51). Where it cannot be put in, the window
+                // is as it was, and the system title bar stays a setting away.
+                if (undecorated && chrome != null) {
+                    LaunchedEffect(window, chrome) {
+                        if (!com.tmplayer.desktop.os.SnapLayouts.supported()) return@LaunchedEffect
+                        repeat(100) { if (!window.isDisplayable) delay(50) }
+                        val win32 = com.tmplayer.desktop.os.SnapLayoutsWindows(window)
+                        val logic = com.tmplayer.desktop.os.SnapLayouts(
+                            host = win32.host,
+                            maximizeButton = { chrome.maximizeBounds },
+                            onToggleMaximize = { javax.swing.SwingUtilities.invokeLater { chrome.onToggleMaximize() } },
+                            onHover = { chrome.snapHover = it },
+                        )
+                        val installed = com.tmplayer.desktop.os.SnapLayouts.install(logic, win32)
+                        com.tmplayer.platform.Logger.i("Main", "Snap Layouts hit test: ${installed.outcome}")
+                        try {
+                            kotlinx.coroutines.awaitCancellation()
+                        } finally {
+                            installed.close()
+                        }
+                    }
+                }
+                // Restart now asks before its helper starts; the quit itself is then not asked twice.
+                DesktopServices.selfUpdate.quit = quitNow
+                DesktopServices.selfUpdate.beforeQuit = quitGuard::request
                 shell.quit = quit
                 shell.minimize = if (undecorated) ({ windowState.isMinimized = true }) else null
                 // Transfers show outside the window too, once there is a window for the taskbar bar.
                 LaunchedEffect(Unit) {
-                    DesktopStorage.closePlayer = { shell.closePlayer() }
+                    DesktopStorage.closePlayer = { shellNow.value.closePlayer() }
                     DesktopTransferNotifier.raise = { java.awt.EventQueue.invokeLater { raise() } }
                     DesktopStorage.notifier = DesktopTransferNotifier.create({ window }) {
                         java.awt.EventQueue.invokeLater {
                             raise()
-                            shell.go(com.tmplayer.desktop.ui.Destination.Downloads)
+                            shellNow.value.go(com.tmplayer.desktop.ui.Destination.Downloads)
+
                         }
                     }
                 }
@@ -395,6 +558,10 @@ fun main(args: Array<String>) {
                     StartupFailure.started()
                     // `-Dtmplayer.crashAfterWindow=true`: an uncaught exception with the window up.
                     DesktopCrashReports.crashAfterWindowIfAsked()
+                    // Pre-warm one reusable libmpv engine off the AWT EDT after the shell's first frame.
+                    com.tmplayer.desktop.player.MpvNatives.warmInBackground(
+                        com.tmplayer.desktop.player.OpenPrefs.hwdecFor(DesktopServices.prefs.now.softwareDecoding),
+                    )
                 }
                 DesktopTheme(settings) {
                     val colors = MaterialTheme.colorScheme
@@ -413,7 +580,18 @@ fun main(args: Array<String>) {
                     // minimise, and the remote leaves full screen with Back.
                     CompositionLocalProvider(LocalWindowChrome provides if (bigScreen && shell.fullscreen) null else chrome) {
                         // The pointer hides while it rests in the big-screen mode (IdleCursor).
-                        Box(Modifier.fillMaxSize().trackFocusVisibility().idleCursor(bigScreen)) {
+                        Box(
+                            Modifier.fillMaxSize().trackFocusVisibility().idleCursor(bigScreen).windowDropTarget { kind ->
+                                when (kind) {
+                                    is WindowDropKind.Link -> shell.searchEverywhere(kind.text)
+                                    is WindowDropKind.Backup -> {
+                                        shell.go(com.tmplayer.desktop.ui.Destination.Settings)
+                                        shell.notices.tryEmit(com.tmplayer.i18n.L.windowDropBackup)
+                                    }
+                                    WindowDropKind.Unsupported -> shell.notices.tryEmit(com.tmplayer.i18n.L.windowDropNotSupported)
+                                }
+                            },
+                        ) {
                             com.tmplayer.desktop.ui.ShellOrFailure(
                                 recovery,
                                 onTryAgain = { shell.closePlayer() },
@@ -422,6 +600,7 @@ fun main(args: Array<String>) {
                                     shell.go(com.tmplayer.desktop.ui.Destination.Settings)
                                 },
                             ) {
+                                CompositionLocalProvider(com.tmplayer.ui.online.LocalTrailerOpener provides trailers) {
                                 DesktopShell(shell) { request, close ->
                                     PlayerHost(
                                         request = request,
@@ -442,12 +621,26 @@ fun main(args: Array<String>) {
                                         },
                                     )
                                 }
+                                }
+                            }
+                            // Over the page as before, but only while the open profile's shell is what
+                            // shows (HX88): never over its PIN or the picker, and keyed on the open
+                            // profile, so a trailer or a report never carries over a switch.
+                            if (com.tmplayer.ui.lock.profileShellShown(profiles)) {
+                                androidx.compose.runtime.key(openProfile) {
+                                    // The trailer's consent, download and sheet, over the detail page.
+                                    com.tmplayer.desktop.trailer.DesktopTrailerHost(trailers, window)
+                                    // "Wrong title?" and the question after a rename (N1): over the page, so it outlives the pane whose rename asked it.
+                                    com.tmplayer.ui.components.TitleReportHost()
+                                }
                             }
                             // Nothing on screen with a page header (sign in, the PIN pad): the
                             // buttons on their own, top right. The player has its own in its bar.
-                            if (shell.nowPlaying == null || recovery.failure != null) WindowControlsFallback(Modifier.align(Alignment.TopEnd))
+                            if (!shell.playerUp || recovery.failure != null) WindowControlsFallback(Modifier.align(Alignment.TopEnd))
                             // A crash from the last run, signed in or not (DesktopCrashReports).
                             com.tmplayer.desktop.ui.CrashQuestionHost(settings)
+                            // Closing with a download running (WP-46).
+                            com.tmplayer.desktop.ui.QuitQuestionHost(quitGuard)
                             // Undecorated and floating: a hairline for the edge the system no
                             // longer draws, and the edges to resize by.
                             if (undecorated && windowState.placement == WindowPlacement.Floating && !shell.fullscreen) {
@@ -465,6 +658,7 @@ fun main(args: Array<String>) {
     }
     // TDLib's, libmpv's and D-Bus's threads are not daemons; with the window gone, nothing is left
     // that should keep the process alive.
+    val _ = runCatching { com.tmplayer.desktop.player.MpvNatives.releasePool() }
     AppExit.now()
 }
 
@@ -481,16 +675,18 @@ private fun unchosenUiScale(): com.tmplayer.data.UiScale = runCatching {
 
 /** 960 by 600 at [factor], no larger than the usable part of the screen [window] is on. */
 private fun minimumWindow(window: java.awt.Window, factor: Float): java.awt.Dimension {
-    val config = window.graphicsConfiguration ?: return java.awt.Dimension(MIN_WIDTH, MIN_HEIGHT)
+    val config = window.graphicsConfiguration
+        ?: return com.tmplayer.desktop.ui.WindowFloor.minimum(factor, Int.MAX_VALUE, Int.MAX_VALUE).let { java.awt.Dimension(it.first, it.second) }
     val insets = java.awt.Toolkit.getDefaultToolkit().getScreenInsets(config)
     val bounds = config.bounds
-    val width = (MIN_WIDTH * factor).toInt().coerceAtMost(bounds.width - insets.left - insets.right).coerceAtLeast(MIN_WIDTH)
-    val height = (MIN_HEIGHT * factor).toInt().coerceAtMost(bounds.height - insets.top - insets.bottom).coerceAtLeast(MIN_HEIGHT)
+    // Down to 800 by 480 on a small or scaled screen (WP-51), where the layouts scroll.
+    val (width, height) = com.tmplayer.desktop.ui.WindowFloor.minimum(
+        factor,
+        bounds.width - insets.left - insets.right,
+        bounds.height - insets.top - insets.bottom,
+    )
     return java.awt.Dimension(width, height)
 }
-
-private const val MIN_WIDTH = 960
-private const val MIN_HEIGHT = 600
 
 /**
  * The theme the Settings choice asks for. "System" follows the OS (SystemAppearance: Windows,
@@ -511,11 +707,16 @@ fun DesktopTheme(settings: SettingsStore, content: @Composable () -> Unit) {
     val scale by rememberUiScale(settings)
     val accent by settings.accent.collectAsState(initial = com.tmplayer.data.Accent.Default)
     val customAccent by settings.customAccent.collectAsState(initial = null)
-    val highContrast by settings.highContrast.collectAsState(initial = false)
+    val highContrast by remember(settings) { com.tmplayer.desktop.ui.SystemDefaults.highContrast(settings, DesktopServices.prefs) }
+        .collectAsState(initial = false)
+    val desktopPrefs by DesktopServices.prefs.state.collectAsState()
+    val textScale by com.tmplayer.desktop.os.SystemAccessibility.reading.collectAsState()
     val typeface by settings.typeface.collectAsState(initial = com.tmplayer.data.AppTypeface.Default)
     TmMaterialTheme(dark = dark, black = black, accent = accent, customAccent = customAccent, highContrast = highContrast, typeface = typeface) {
         // The big-screen mode (plan 8.7) sizes the whole window for a sofa's distance (TvScale).
-        ProvideFocusVisibility { com.tmplayer.desktop.ui.ProvideInterfaceScale(scale, com.tmplayer.desktop.ui.BigScreen.on, content) }
+        ProvideFocusVisibility { com.tmplayer.desktop.ui.ProvideInterfaceScale(scale, com.tmplayer.desktop.ui.BigScreen.on, desktopPrefs.hugeSize, textScale.textScale) {
+            com.tmplayer.ui.components.ProvideNotes(settings, content)
+        } }
     }
 }
 
@@ -529,7 +730,8 @@ internal fun desktopOnlineSubtitles(): OnlineSubtitles = OnlineSubtitles(
     store = OnlineSubtitlesStore(java.io.File(DesktopPaths.dataDir, "online-subtitles.properties")),
     cache = SubtitleCache(java.io.File(DesktopPaths.cacheDir, "online-subtitles")),
     appVersion = BuildInfo.VERSION,
-).also { online -> Background.scope.launch { runCatching { online.cache.prune() } } }
+    picks = com.tmplayer.online.SubtitlePicks(java.io.File(DesktopPaths.dataDir, "online-subtitle-picks.json")),
+).also { online -> Background.scope.launch { val _ = runCatching { online.cache.prune() } } }
 
 /**
  * Posters and overviews with this build's TMDB key: the switches beside the settings in the data
@@ -540,5 +742,5 @@ internal fun desktopOnlineMetadata(): OnlineMetadata = OnlineMetadata(
     store = MetadataStore(java.io.File(DesktopPaths.dataDir, "online-metadata.properties")),
     cache = MetadataCache(java.io.File(DesktopPaths.cacheDir, "online-metadata")),
     appVersion = BuildInfo.VERSION,
-    omdbKey = BuildInfo.OMDB_API_KEY,
-).also { metadata -> Background.scope.launch { runCatching { metadata.warmUp() }; runCatching { metadata.cache.prune() } } }
+    omdbProxyUrl = BuildInfo.OMDB_PROXY_URL,
+).also { metadata -> Background.scope.launch { val _ = runCatching { metadata.warmUp() }; val _ = runCatching { metadata.cache.prune() } } }

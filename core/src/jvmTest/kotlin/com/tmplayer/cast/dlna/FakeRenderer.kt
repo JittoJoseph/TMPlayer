@@ -30,6 +30,7 @@ class FakeRenderer(
     /** `0:00:05.250` (Rygel) or `0:00:05` (gmrender). */
     var fractionalTimes: Boolean = true,
     var reportsDuration: Boolean = true,
+    val udn: String = "uuid:fa4e0000-0000-0000-0000-000000000001",
 ) : Closeable {
 
     private val loopback: InetAddress = InetAddress.getLoopbackAddress()
@@ -37,7 +38,6 @@ class FakeRenderer(
     private val udp = DatagramSocket(0, loopback)
     val httpPort: Int get() = http.localPort
     val udpPort: Int get() = udp.localPort
-    val udn = "uuid:fa4e0000-0000-0000-0000-000000000001"
     val location: String get() = "http://127.0.0.1:$httpPort/description.xml"
 
     /** Every SOAP action received, in order. */
@@ -54,6 +54,19 @@ class FakeRenderer(
     @Volatile var didl = ""
     @Volatile var volume = 30
     @Volatile var muted = false
+
+    /** A slow TV: its description takes this long to come. */
+    @Volatile var descriptionDelayMs = 0L
+
+    /** The description is cut off, not XML, or a redirect to [redirectTo]. */
+    @Volatile var descriptionBody: String? = null
+    @Volatile var redirectTo: String? = null
+
+    /** The ST values M-SEARCH is answered for (an old TV may answer `ssdp:all` alone); empty: any. */
+    @Volatile var answersOnly: Set<String> = emptySet()
+
+    /** The M-SEARCH targets seen, in order. */
+    val searchTargets = CopyOnWriteArrayList<String>()
 
     /** Answer the next SetAVTransportURI with 701 (busy in another app), once. */
     @Volatile var busyOnce = false
@@ -72,11 +85,19 @@ class FakeRenderer(
     @Volatile var fetchedSubtitle: String? = null
     val setUris = CopyOnWriteArrayList<String>()
 
+    /** The CurrentURIMetaData of each SetAVTransportURI, in order. */
+    val setDidls = CopyOnWriteArrayList<String>()
+
     @Volatile private var closed = false
+
+    /** False once [powerOff] ran: a connection that still got through is dropped unanswered. */
+    @Volatile private var poweredOn = true
+
+    private val httpThread: Thread
 
     init {
         daemon("fake-ssdp") { ssdpLoop() }
-        daemon("fake-http") { httpLoop() }
+        httpThread = daemon("fake-http") { httpLoop() }
     }
 
     /** Playing time passes on the TV. At the end it stops, on the last position. */
@@ -96,15 +117,32 @@ class FakeRenderer(
         udp.send(DatagramPacket(bytes, bytes.size, InetSocketAddress(loopback, port)))
     }
 
-    /** The TV is switched off: nothing answers on HTTP any more. */
+    /** Sends an alive NOTIFY to a listener on [port], with the given max-age and an optional other LOCATION. */
+    fun alive(port: Int, maxAge: Int = 1800, at: String = location) {
+        val text = "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age=$maxAge\r\nLOCATION: $at\r\n" +
+            "NT: ${Ssdp.MEDIA_RENDERER}\r\nNTS: ssdp:alive\r\nSERVER: Linux/0 UPnP/1.0 FakeRenderer/1\r\nUSN: $udn::${Ssdp.MEDIA_RENDERER}\r\n\r\n"
+        val bytes = text.toByteArray()
+        udp.send(DatagramPacket(bytes, bytes.size, InetSocketAddress(loopback, port)))
+    }
+
+    /**
+     * The TV is switched off: nothing answers on HTTP any more, from the moment this returns.
+     * Closing the listening socket alone is not that: while the accept thread is still blocked in
+     * accept(), the kernel keeps the socket listening until the thread wakes, so a call made right
+     * after could still be accepted and answered (20 in 3,000 locally, the CI flake of
+     * threeSilentPollsLoseTheRendererAndClosePort). So the switch is flipped first, and the accept
+     * thread is waited for, which leaves the port refusing.
+     */
     fun powerOff() {
-        runCatching { http.close() }
+        poweredOn = false
+        val _ = runCatching { http.close() }
+        httpThread.join(5_000)
     }
 
     override fun close() {
         closed = true
-        runCatching { http.close() }
-        runCatching { udp.close() }
+        val _ = runCatching { http.close() }
+        val _ = runCatching { udp.close() }
     }
 
     private fun daemon(name: String, block: () -> Unit) = Thread(block, name).apply { isDaemon = true; start() }
@@ -120,13 +158,17 @@ class FakeRenderer(
             } catch (e: Exception) {
                 return
             }
-            if (!String(packet.data, 0, packet.length).startsWith("M-SEARCH")) continue
+            val text = String(packet.data, 0, packet.length)
+            if (!text.startsWith("M-SEARCH")) continue
             searches.incrementAndGet()
+            val st = text.lineSequence().firstOrNull { it.startsWith("ST:", ignoreCase = true) }?.substringAfter(':')?.trim().orEmpty()
+            searchTargets += st
             if (!answersSearches) continue
+            if (answersOnly.isNotEmpty() && st !in answersOnly) continue
             val answer = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\nLOCATION: $location\r\n" +
-                "SERVER: Linux/0 UPnP/1.0 FakeRenderer/1\r\nST: ${Ssdp.MEDIA_RENDERER}\r\nUSN: $udn::${Ssdp.MEDIA_RENDERER}\r\n\r\n"
+                "SERVER: Linux/0 UPnP/1.0 FakeRenderer/1\r\nST: ${if (st == Ssdp.ALL) Ssdp.ROOT_DEVICE else Ssdp.MEDIA_RENDERER}\r\nUSN: $udn::${if (st == Ssdp.ALL) Ssdp.ROOT_DEVICE else Ssdp.MEDIA_RENDERER}\r\n\r\n"
             val bytes = answer.toByteArray()
-            runCatching { udp.send(DatagramPacket(bytes, bytes.size, packet.socketAddress)) }
+            val _ = runCatching { udp.send(DatagramPacket(bytes, bytes.size, packet.socketAddress)) }
         }
     }
 
@@ -139,12 +181,13 @@ class FakeRenderer(
             } catch (e: Exception) {
                 return
             }
-            daemon("fake-conn") { runCatching { serve(socket) } }
+            daemon("fake-conn") { val _ = runCatching { serve(socket) } }
         }
     }
 
     private fun serve(socket: Socket) {
       socket.use { s ->
+        if (!poweredOn) return
         s.soTimeout = 5000
         val input = s.getInputStream()
         val requestLine = readLine(input) ?: return
@@ -164,7 +207,14 @@ class FakeRenderer(
         }
         val path = requestLine.split(' ').getOrNull(1).orEmpty()
         val (status, type, payload) = when {
-            path == "/description.xml" -> Triple(200, "text/xml", description().toByteArray())
+            path == "/description.xml" && redirectTo != null -> {
+                s.getOutputStream().apply { write("HTTP/1.1 302 Found\r\nLocation: ${redirectTo}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()); flush() }
+                return
+            }
+            path == "/description.xml" -> {
+                if (descriptionDelayMs > 0) Thread.sleep(descriptionDelayMs)
+                Triple(200, "text/xml", (descriptionBody ?: description()).toByteArray())
+            }
             path.startsWith("/ctl/") -> control(path.removePrefix("/ctl/"), headers["soapaction"].orEmpty(), String(body, Charsets.UTF_8))
             else -> Triple(404, "text/plain", ByteArray(0))
         }
@@ -269,6 +319,7 @@ $rc
 
     private fun setUri(newUri: String, newDidl: String): Triple<Int, String, ByteArray> {
         setUris += newUri
+        setDidls += newDidl
         if (busyOnce) {
             busyOnce = false
             return fault(701, "Transition not available")
@@ -310,7 +361,7 @@ $rc
             c.readTimeout = 2000
             headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
             val status = c.responseCode
-            if (method == "GET") (if (status < 400) c.inputStream else c.errorStream)?.use { it.readBytes() }
+            if (method == "GET") { val _ = (if (status < 400) c.inputStream else c.errorStream)?.use { it.readBytes() } }
             status to c.headerFields.filterKeys { it != null }.mapKeys { it.key.lowercase() }.mapValues { it.value.first() }
         } catch (e: Exception) {
             0 to emptyMap()

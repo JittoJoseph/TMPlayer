@@ -6,23 +6,27 @@ import android.util.Log
 import com.tmplayer.cast.dlna.Didl
 import com.tmplayer.cast.dlna.DlnaDevice
 import com.tmplayer.cast.dlna.DlnaDiscovery
+import com.tmplayer.cast.dlna.DlnaFailure
 import com.tmplayer.cast.dlna.DlnaFeatures
 import com.tmplayer.cast.dlna.DlnaLoad
 import com.tmplayer.cast.dlna.DlnaRenderer
-import com.tmplayer.cast.dlna.LoadRefusal
+import com.tmplayer.cast.dlna.ManualAddress
+import com.tmplayer.cast.dlna.ManualTvStore
 import com.tmplayer.cast.dlna.SeekOutcome
 import com.tmplayer.cast.dlna.SinkCaps
 import com.tmplayer.cast.dlna.dlnaServing
 import com.tmplayer.cast.dlna.forDlna
-import com.tmplayer.i18n.L
 import com.tmplayer.platform.JobFailures
+import com.tmplayer.ui.components.SavedTv
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 
@@ -43,14 +47,25 @@ import kotlinx.coroutines.isActive
  */
 class DlnaCastSupport(
     private val platform: DlnaPlatform,
-    private val discovery: (DlnaDiscovery.Listener) -> DlnaDiscovery = { DlnaDiscovery(it) },
-    private val rendererFor: (DlnaDevice) -> DlnaRenderer = { DlnaRenderer(it, clock = { SystemClock.elapsedRealtime() }) },
+    private val store: ManualTvStore? = null,
+    /** Asks the TV at an address who it is; a seam for the tests. */
+    private val resolve: (String) -> ManualAddress.Outcome = { ManualAddress.resolve(it) },
+    private val discovery: (DlnaDiscovery.Listener) -> DlnaDiscovery = { DlnaDiscovery(it, live = true, manual = { store?.locations().orEmpty() }) },
+    private val rendererFor: (DlnaDevice) -> DlnaRenderer = { DlnaRenderer(it, clock = { SystemClock.elapsedRealtime() }, watchFetches = true) },
     dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.IO,
+    switches: Flow<Any?> = com.tmplayer.data.Accounts.activeFolder.drop(1),
 ) : CastSupport {
 
     override val available: Boolean = true
 
     private val scope = CoroutineScope(SupervisorJob() + dispatcher + JobFailures.handler(TAG))
+
+    init {
+        // A switch, sign out or remove ends a cast (HX88): the video on the TV is the last profile's.
+        scope.launch {
+            switches.collect { val _ = runCatching { endSession() } }
+        }
+    }
 
     private val _devices = MutableStateFlow<List<CastDeviceInfo>>(emptyList())
     override val devices: StateFlow<List<CastDeviceInfo>> = _devices.asStateFlow()
@@ -92,14 +107,55 @@ class DlnaCastSupport(
     private var muted = false
 
     override val caps: ReceiverCaps? get() = if (connected != null) sink.caps else null
-    override val refusal: String? get() = refused
+    override val receiverContainers: Set<Container>? get() = if (connected != null && sink.declared) sink.containers else null
+    /** Why the last load was turned down, else why the video failed on the TV after it loaded. */
+    override val refusal: String? get() = refused ?: renderer?.failure?.text()
     override val serverAccess: ServerAccess?
         get() {
-            val tv = connected ?: return null
-            return ServerAccess(allowed = { it == tv.address }, serving = { dlnaServing(it) }, idleLimitMs = IDLE_LIMIT_MS)
+            if (connected == null) return null
+            // The TV connected now, not when the server was made: the player keeps one server while
+            // the viewer moves the cast to another TV, which the old TV's address would have turned away.
+            // Each request from it is the word that it can reach this phone ([DlnaRenderer.noteFetched]).
+            return ServerAccess(
+                allowed = { address -> connected?.address == address },
+                serving = { dlnaServing(it) },
+                idleLimitMs = IDLE_LIMIT_MS,
+                onRequest = { address -> if (connected?.address == address) renderer?.noteFetched() },
+            )
         }
 
     override fun adapt(plan: CastPlan): CastPlan = plan.forDlna()
+
+    private val savedTvs = MutableStateFlow(readSaved())
+
+    private fun readSaved(): List<SavedTv> = store?.load().orEmpty().map { SavedTv(it.location, it.name, it.address) }
+
+    /** "Add a TV by its address": a TV found is saved, put in the list at once and kept by the running search. */
+    override val manualTvs: ManualTvs? = store?.let {
+        object : ManualTvs {
+            override val saved: StateFlow<List<SavedTv>> get() = savedTvs
+
+            override fun add(address: String): ManualAddress.Outcome {
+                val outcome = resolve(address)
+                if (outcome is ManualAddress.Outcome.Found) {
+                    val device = outcome.device
+                    it.add(device.location, device.udn, device.name)
+                    synchronized(found) { found[ID_PREFIX + device.udn] = device }
+                    searching?.adopt(device)
+                    savedTvs.value = readSaved()
+                    publishDevices()
+                }
+                return outcome
+            }
+
+            override fun remove(key: String) {
+                it.remove(key)
+                val gone = synchronized(found) { found.entries.firstOrNull { (_, d) -> d.manual && d.location == key }?.also { e -> found.remove(e.key) } }
+                savedTvs.value = readSaved()
+                if (gone != null) publishDevices()
+            }
+        }
+    }
 
     private val listener = object : DlnaDiscovery.Listener {
         override fun onFound(device: DlnaDevice) {
@@ -112,7 +168,8 @@ class DlnaCastSupport(
             publishDevices()
         }
 
-        // Ended by itself (quiet for 10 s, or nothing for 20 s): the Wi-Fi lock is not needed any longer.
+        // The search ended by itself (there is no network to search on): the Wi-Fi lock is not needed any longer.
+        // A live search does not end after a quiet spell; the picker closing ends it ([stopDiscovery]).
         override fun onFinished(found: Int) = platform.releaseMulticast()
     }
 
@@ -150,7 +207,7 @@ class DlnaCastSupport(
     @Synchronized
     override fun stopDiscovery() {
         if (pickers > 0 && --pickers > 0) return
-        runCatching { searching?.stop() }
+        val _ = runCatching { searching?.stop() }
         searching = null
         platform.releaseMulticast()
     }
@@ -219,7 +276,7 @@ class DlnaCastSupport(
         platform.releaseKeepAlive()
         if (r != null) {
             scope.launch {
-                if (tellTv) runCatching { r.stop() }
+                if (tellTv) { val _ = runCatching { r.stop() } }
                 r.close()
             }
         }
@@ -242,16 +299,12 @@ class DlnaCastSupport(
                 }
                 is DlnaLoad.Refused -> {
                     Log.w(TAG, "Refused ${result.code} ${result.text}")
-                    refused = when (result.reason) {
-                        LoadRefusal.BadType -> L.castRefusedType
-                        LoadRefusal.NotFound -> L.castRefusedOpen
-                        LoadRefusal.Busy -> L.castRefusedBusy
-                        LoadRefusal.Other -> null
-                    }
+                    refused = DlnaFailure.of(result)?.text()
                     false
                 }
                 is DlnaLoad.Failed -> {
                     Log.w(TAG, "Load failed: ${result.message}")
+                    refused = DlnaFailure.of(result)?.text()
                     false
                 }
             }
@@ -304,7 +357,7 @@ class DlnaCastSupport(
     override fun stopMedia() {
         val r = renderer ?: return
         platform.releaseKeepAlive()
-        scope.launch { runCatching { r.stop() } }
+        scope.launch { val _ = runCatching { r.stop() } }
     }
 
     override fun setVolume(level: Double) {
@@ -332,6 +385,7 @@ class DlnaCastSupport(
         /** Paused with no request from the TV for this long closes the port; Play opens it again at the place. */
         const val IDLE_LIMIT_MS = 30 * 60_000L
 
-        fun create(context: Context): DlnaCastSupport = DlnaCastSupport(AndroidDlnaPlatform(context))
+        fun create(context: Context): DlnaCastSupport =
+            DlnaCastSupport(AndroidDlnaPlatform(context), ManualTvStore(java.io.File(context.applicationContext.filesDir, "dlna-manual-tvs.txt")))
     }
 }

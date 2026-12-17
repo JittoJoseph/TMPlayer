@@ -42,6 +42,10 @@ class CastServer(
     /** Who may ask; the private and link local ranges by default. Tests on loopback widen it. */
     private val allowed: (InetAddress) -> Boolean = ::isLocalNetwork,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    /** Hears how fast the receiver takes bytes of a file sent as it is, for the transcode's bitrate ([LinkEstimator]). */
+    private val meter: LinkMeter? = null,
+    /** Hears each request as `METHOD /path` with its Range and DLNA headers; the real-renderer check's log. */
+    private val onRequest: ((InetAddress, String) -> Unit)? = null,
 ) {
 
     /** This session's secret: the first segment of every path. */
@@ -90,15 +94,15 @@ class CastServer(
             isDaemon = true
             start()
         }
-        Logger.i(TAG, "Serving on ${bind.hostAddress}:${socket.localPort}")
+        Logger.i(TAG, "Serving on ${formatHost(bind)}:${socket.localPort}")
     }
 
     /** Closes the listener and every open connection; the resources are forgotten. */
     @Synchronized
     fun stop() {
-        runCatching { server?.close() }
+        val _ = runCatching { server?.close() }
         server = null
-        connections.forEach { runCatching { it.close() } }
+        connections.forEach { val _ = runCatching { it.close() } }
         connections.clear()
         streamsPerResource.clear()
         resources.clear()
@@ -114,20 +118,21 @@ class CastServer(
         resources[clean] = resource
         if (dlna != null) dlnaServing[clean] = dlna else dlnaServing.remove(clean)
         // A replaced video's open streams belong to the old one.
-        streamsPerResource.remove(clean)?.forEach { runCatching { it.close() } }
+        streamsPerResource.remove(clean)?.forEach { val _ = runCatching { it.close() } }
         return urlFor(clean)
     }
 
     fun unpublish(name: String) {
         resources.remove(name)
         dlnaServing.remove(name)
-        streamsPerResource.remove(name)?.forEach { runCatching { it.close() } }
+        streamsPerResource.remove(name)?.forEach { val _ = runCatching { it.close() } }
     }
 
-    fun urlFor(name: String): String {
-        val host = bind.hostAddress.let { if (':' in it) "[$it]" else it }
-        return "http://$host:$boundPort/$token/$name"
-    }
+    fun urlFor(name: String): String =
+        "http://${formatHost(bind)}:$boundPort/$token/$name"
+
+    internal fun isClientAllowed(address: InetAddress?): Boolean =
+        address != null && allowed(address)
 
     private fun acceptLoop(socket: ServerSocket) {
         while (!socket.isClosed) {
@@ -137,8 +142,9 @@ class CastServer(
                 if (!socket.isClosed) Logger.w(TAG, "Accept failed", e)
                 break
             }
-            if (!allowed(client.inetAddress)) {
-                Logger.w(TAG, "Refused ${client.inetAddress.hostAddress}")
+            val addr = client.inetAddress
+            if (!isClientAllowed(addr)) {
+                Logger.w(TAG, "Refused ${addr?.hostAddress ?: "unknown"}")
                 refuse(client)
                 continue
             }
@@ -165,10 +171,10 @@ class CastServer(
                 }
                 client.shutdownOutput()
                 val sink = ByteArray(2048)
-                runCatching { client.getInputStream().read(sink) }
+                val _ = runCatching { client.getInputStream().read(sink) }
             } catch (_: Exception) {
             } finally {
-                runCatching { client.close() }
+                val _ = runCatching { client.close() }
             }
         }, "cast-refuse").apply {
             isDaemon = true
@@ -187,6 +193,7 @@ class CastServer(
                 val request = HttpRequest.read(input) ?: break
                 served.incrementAndGet()
                 lastActivityMs = clock()
+                val _ = onRequest?.let { hear -> socket.inetAddress?.let { addr -> runCatching { hear(addr, describe(request)) } } }
                 val keepOpen = respond(socket, request, output)
                 output.flush()
                 if (!keepOpen || request.wantsClose) break
@@ -200,7 +207,7 @@ class CastServer(
         } finally {
             connections -= socket
             streamsPerResource.values.forEach { it.remove(socket) }
-            runCatching { socket.close() }
+            val _ = runCatching { socket.close() }
         }
     }
 
@@ -290,11 +297,15 @@ class CastServer(
         track(name, socket)
         resource.source.open(start).use { reader ->
             val buffer = ByteArray(COPY_BUFFER)
+            val burst = meter?.burst()
             var left = length
             while (left > 0) {
                 val n = reader.read(buffer, 0, minOf(buffer.size.toLong(), left).toInt())
                 if (n < 0) throw IOException("Source ended $left bytes early")
+                // Only the write is timed: the read is the source's speed, not the link's.
+                val wrote = System.nanoTime()
                 out.write(buffer, 0, n)
+                burst?.add(n, System.nanoTime() - wrote)
                 lastActivityMs = clock()
                 left -= n
             }
@@ -314,7 +325,7 @@ class CastServer(
         list += socket
         while (list.size > MAX_STREAMS) {
             val oldest = list.removeAt(0)
-            runCatching { oldest.close() }
+            val _ = runCatching { oldest.close() }
         }
     }
 
@@ -324,7 +335,7 @@ class CastServer(
 
     /**
      * The DLNA headers of an answer for a resource published with [DlnaServing]: the transfer mode
-     * (echoing what the renderer asked for), the content features when it asks for them, and the
+     * (echoing what the renderer asked for), the content features always, and the
      * subtitle's address for Samsung's `getCaptionInfo.sec`.
      */
     private fun dlnaHeaders(serving: DlnaServing?, request: HttpRequest, resource: CastResource): Map<String, String> {
@@ -333,11 +344,18 @@ class CastServer(
         val asked = request.header("transferMode.dlna.org")?.trim()
         out["transferMode.dlna.org"] = TRANSFER_MODES.firstOrNull { it.equals(asked, ignoreCase = true) }
             ?: if (serving.interactive) "Interactive" else "Streaming"
-        if (request.header("getcontentFeatures.dlna.org")?.trim() == "1") out["contentFeatures.dlna.org"] = serving.features
+        // Sent whether or not it was asked for (as MiniDLNA does): a TV that never asks still reads
+        // it to learn that the file takes byte ranges, and one that asks gets the same value.
+        out["contentFeatures.dlna.org"] = serving.features
         if (request.header("getCaptionInfo.sec")?.trim() == "1" && serving.captionName != null) {
             out["CaptionInfo.sec"] = urlFor(serving.captionName)
         }
         return out
+    }
+
+    private fun describe(r: HttpRequest): String = buildString {
+        append(r.method).append(' ').append(r.path.substringAfter("/$token", r.path))
+        for (h in LOGGED_HEADERS) r.header(h)?.let { append(" | ").append(h).append(": ").append(it.take(120)) }
     }
 
     private fun notFound(out: OutputStream): Boolean {
@@ -367,6 +385,7 @@ class CastServer(
         private const val SEND_BUFFER = 64 * 1024
         private const val REFUSE_READ_MS = 300
         private val TRANSFER_MODES = listOf("Streaming", "Interactive", "Background")
+        private val LOGGED_HEADERS = listOf("range", "user-agent", "transferMode.dlna.org", "getcontentFeatures.dlna.org", "TimeSeekRange.dlna.org", "connection")
 
         /** Reads of one resource at once, beyond which the oldest is closed. */
         const val MAX_STREAMS = 3
@@ -377,6 +396,11 @@ class CastServer(
             val bytes = ByteArray(18)
             random.nextBytes(bytes)
             return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        }
+
+        internal fun formatHost(address: InetAddress): String {
+            val raw = address.hostAddress ?: address.hostName.orEmpty()
+            return if (':' in raw) "[$raw]" else raw
         }
 
         /** Private, link local, unique local or loopback: anything a receiver on the Wi-Fi can be. */

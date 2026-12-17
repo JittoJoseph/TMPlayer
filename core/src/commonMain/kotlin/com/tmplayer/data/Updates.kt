@@ -36,6 +36,12 @@ sealed interface UpdateState {
      */
     data class Installing(val release: Release) : UpdateState
 
+    /**
+     * A store (Google Play's in-app update) has downloaded the update in the background and waits
+     * for the viewer to restart TMPlayer: nothing is downloading, and "Restart to update" finishes.
+     */
+    data class Downloaded(val release: Release) : UpdateState
+
     /** What went wrong, in words, and the release it went wrong for when there was one. */
     data class Failed(val message: String, val release: Release? = null) : UpdateState
 }
@@ -47,6 +53,7 @@ val UpdateState.release: Release?
         is UpdateState.Downloading -> release
         is UpdateState.Ready -> release
         is UpdateState.Installing -> release
+        is UpdateState.Downloaded -> release
         is UpdateState.Failed -> release
         else -> null
     }
@@ -82,8 +89,34 @@ object Updates {
     @Volatile
     var enabled: Boolean = true
 
+    /**
+     * The store delivers this build's updates and tells the app about them (Google Play's in-app
+     * updates, [StoreUpdates] in :app), so the update surfaces (the dot and pill, the dialog, the
+     * version line, the Settings row) show even though [enabled] is off: nothing is fetched from
+     * GitHub, [state] is moved by [storeState] alone.
+     */
+    @Volatile
+    var viaStore: Boolean = false
+
+    /** Whether the update surfaces are drawn: this build checks GitHub itself, or its store reports. */
+    val visible: Boolean get() = enabled || viaStore
+
     private val _state = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val state: StateFlow<UpdateState> = _state.asStateFlow()
+
+    private val _answeredAt = MutableStateFlow(0L)
+
+    /**
+     * When a check last got an answer, epoch milliseconds, 0 until one has: what lets the version
+     * line say "Up to date" only after a real check (WP-104). Set by a check that answers and, at
+     * launch, from the stored time of the last one ([UpdateScheduler.run]).
+     */
+    val answeredAt: StateFlow<Long> = _answeredAt.asStateFlow()
+
+    /** A check answered at [at], now or in an earlier session. Never moves backwards to 0. */
+    fun noteAnswered(at: Long) {
+        if (at > _answeredAt.value) _answeredAt.value = at
+    }
 
     /** This build's own version, as it is written on the releases page. */
     @Volatile
@@ -205,6 +238,7 @@ object Updates {
             release.version == skipped && quiet -> UpdateState.Idle
             else -> UpdateState.Available(release, skipped = release.version == skipped)
         }
+        if (release != null) noteAnswered(System.currentTimeMillis())
         return release != null
     }
 
@@ -252,6 +286,9 @@ object Updates {
                         target.outputStream().use { output ->
                             val buffer = ByteArray(64 * 1024)
                             var done = 0L
+                            // The state is drawn by the shell, so it moves a whole percent at a time: a 64 KB chunk
+                            // is a thousand changes to one APK, each a new value for every screen showing it.
+                            var shownPercent = -1
                             while (true) {
                                 val read = input.read(buffer)
                                 if (read < 0) break
@@ -259,7 +296,11 @@ object Updates {
                                 digest.update(buffer, 0, read)
                                 done += read
                                 if (total > 0) {
-                                    _state.value = UpdateState.Downloading(release, done.toFloat() / total)
+                                    val percent = (done * 100 / total).toInt()
+                                    if (percent != shownPercent) {
+                                        shownPercent = percent
+                                        _state.value = UpdateState.Downloading(release, done.toFloat() / total)
+                                    }
                                 }
                             }
                         }
@@ -288,6 +329,18 @@ object Updates {
 
         _state.value = if (installing) UpdateState.Installing(release) else UpdateState.Ready(release, file)
         return file
+    }
+
+    /**
+     * The store's answer, in a build with [viaStore]: what it offers, how far its own download
+     * is, that it waits for a restart, or why it failed. Ignored in any other build, so a stray
+     * call cannot light the dot where no store reports. [answered] notes that the store replied
+     * (so the version line can say "Up to date" after a check that found nothing).
+     */
+    fun storeState(next: UpdateState, answered: Boolean = true) {
+        if (!viaStore) return
+        _state.value = next
+        if (answered) noteAnswered(System.currentTimeMillis())
     }
 
     /** For the platform's installer to report that it could not take the file. */
@@ -331,12 +384,16 @@ object Updates {
 
     /** "Skip this version": the item and the popup go, for this version only. */
     fun skip() {
-        if (_state.value !is UpdateState.Downloading && _state.value !is UpdateState.Installing) _state.value = UpdateState.Idle
+        val now = _state.value
+        if (now !is UpdateState.Downloading && now !is UpdateState.Installing && now !is UpdateState.Downloaded) {
+            _state.value = UpdateState.Idle
+        }
     }
 
     /** A download, an APK handed over or an install under way: further along than a check. */
     private fun UpdateState.isInHand(): Boolean =
-        this is UpdateState.Downloading || this is UpdateState.Ready || this is UpdateState.Installing
+        this is UpdateState.Downloading || this is UpdateState.Ready || this is UpdateState.Installing ||
+            this is UpdateState.Downloaded
 
     private const val TAG = "Updates"
 }

@@ -4,7 +4,6 @@
 // The stored theme, applied before the first paint by the layout. With no stored choice nothing is
 // set and the stylesheet follows prefers-color-scheme, which is the system theme.
 import Base from '../../layouts/Base.astro';
-import BgArt from '../BgArt.astro';
 import Header from '../Header.astro';
 import Footer from '../Footer.astro';
 import ToTop from '../ToTop.astro';
@@ -25,9 +24,9 @@ const { page, title, socialTitle, description, ld } = Astro.props;
 <Base page={page} title={title} socialTitle={socialTitle} description={description} ogType="article">
   <Fragment slot="head">
     {guideLd(ld).map((data) => <JsonLd data={data} />)}
+    <slot name="head" />
   </Fragment>
   {/* Decorative background art, hidden from assistive technology and still under reduced motion. */}
-  <BgArt />
 
   <Header page={page} />
 

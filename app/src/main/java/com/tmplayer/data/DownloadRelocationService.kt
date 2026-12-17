@@ -31,6 +31,18 @@ class DownloadRelocationService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + JobFailures.handler(TAG))
 
+    /** The profile whose downloads are moving (HX88). */
+    private val owner = com.tmplayer.data.Accounts.stamp
+
+    init {
+        // A switch stops the move with its own Cancel: the files are that profile's.
+        com.tmplayer.data.ProfileJobs.stopOnSwitch(scope, owner) {
+            DownloadRelocation.cancel()
+            val _ = runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -39,13 +51,9 @@ class DownloadRelocationService : Service() {
             return START_NOT_STICKY
         }
         AndroidTransferNotifier.ensureChannel(this)
-        runCatching {
+        val _ = runCatching {
             val first = notification(DownloadRelocation.moving.value)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, first, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(NOTIFICATION_ID, first)
-            }
+            com.tmplayer.data.ProfileNotifications.foreground(this, NOTIFICATION_ID, first, com.tmplayer.data.ProfileNotifications.Kind.Ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, owner)
         }
         scope.launch {
             DownloadRelocation.moving.collect { moving ->
@@ -53,10 +61,22 @@ class DownloadRelocationService : Service() {
                     stopSelf()
                     return@collect
                 }
-                runCatching { notifier().notify(NOTIFICATION_ID, notification(moving)) }
+                val _ = runCatching { com.tmplayer.data.ProfileNotifications.post(this@DownloadRelocationService, NOTIFICATION_ID, notification(moving), com.tmplayer.data.ProfileNotifications.Kind.Ongoing, owner) }
             }
         }
         return START_NOT_STICKY
+    }
+
+    /**
+     * Android 15 gives data sync services a shared 6 hour allowance and calls this when it is
+     * spent; the service has to stop within seconds or the system ends the app with an error. The
+     * move is stopped with its own Cancel (the files already in place stay where they are).
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        android.util.Log.w(TAG, "The system's time for this foreground service is up, stopping (type $fgsType)")
+        DownloadRelocation.cancel()
+        val _ = runCatching { stopForegroundRemoving() }
+        stopSelf()
     }
 
     override fun onDestroy() {

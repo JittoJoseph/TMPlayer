@@ -64,7 +64,7 @@ class JoinedStreamBytes(
     override fun close() {
         closed = true
         opened.forEachIndexed { index, piece ->
-            runCatching { piece?.close() }
+            val _ = runCatching { piece?.close() }
             opened[index] = null
         }
     }
@@ -83,9 +83,9 @@ class JoinedStreamBytes(
         lastIndex = index
         if (last >= 0 && last != index && last != index - 1) {
             // Left behind by a seek: closed, so its download can stop and its bytes can go.
-            opened[last]?.let { left ->
+            val _ = opened[last]?.let { left ->
                 opened[last] = null
-                runCatching { left.close() }
+                val _ = runCatching { left.close() }
                 runCatching { onLeft(last) }
             }
         }
@@ -113,6 +113,80 @@ class LocalFileBytes(private val file: java.io.File) : StreamBytes {
     }
 
     override fun close() {
-        runCatching { channel.close() }
+        val _ = runCatching { channel.close() }
     }
+}
+
+/**
+ * Slices of [inner] shown end to end as the whole file: a stored video inside a ZIP or a RAR (one
+ * window), or inside a RAR set's volumes joined (one window a volume, [com.tmplayer.data.ArchiveWindows]),
+ * so mpv meets the video's own bytes and seeks within them. Positions are the file shown's; each
+ * maps to its window's start in the archive plus the way into that window.
+ */
+class WindowedBytes(
+    private val inner: StreamBytes,
+    windows: List<com.tmplayer.data.ArchiveSlice>,
+) : StreamBytes {
+
+    constructor(inner: StreamBytes, start: Long, length: Long) : this(inner, listOf(com.tmplayer.data.ArchiveSlice(start, length)))
+
+    private val starts = windows.map { it.start }
+    private val map = PieceMap(windows.map { it.length })
+
+    init {
+        require(windows.isNotEmpty() && windows.all { it.start >= 0 && it.length >= 0 && it.length <= inner.size - it.start }) { "Window outside the archive" }
+    }
+
+    override val size: Long get() = map.total
+
+    /** Where [position] is in [inner], and how many bytes of its window are left from there, or null past the end. */
+    private fun place(position: Long): Pair<Long, Long>? {
+        val spot = map.locate(position) ?: return null
+        return (starts[spot.index] + spot.offset) to (map.sizes[spot.index] - spot.offset)
+    }
+
+    override fun cachedAvailable(position: Long): Long? {
+        val (at, left) = place(position) ?: return null
+        return inner.cachedAvailable(at)?.let { minOf(it, left) }
+    }
+
+    override suspend fun awaitBytesAt(position: Long): Long {
+        val (at, left) = place(position) ?: throw IOException("Read past the end at $position")
+        return minOf(inner.awaitBytesAt(at), left)
+    }
+
+    override fun read(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+        val (at, left) = place(position) ?: return -1
+        return inner.read(at, buffer, offset, minOf(length.toLong(), left).toInt())
+    }
+
+    override suspend fun askAgain(position: Long) {
+        place(position)?.let { (at, _) -> inner.askAgain(at) }
+    }
+
+    override fun close() = inner.close()
+}
+
+/**
+ * [length] bytes at [offset] of these bytes, waiting for each to arrive, or null when they cannot
+ * be had (a piece missing, the network gone); fewer only at the end. Reads a ZIP's directory
+ * through [com.tmplayer.data.ZipArchive].
+ */
+suspend fun StreamBytes.readRange(offset: Long, length: Int): ByteArray? {
+    if (offset < 0 || length < 0) return null
+    if (offset >= size) return ByteArray(0)
+    val want = minOf(length.toLong(), size - offset).toInt()
+    val out = ByteArray(want)
+    var got = 0
+    try {
+        while (got < want) {
+            val here = awaitBytesAt(offset + got)
+            val n = read(offset + got, out, got, minOf(here, (want - got).toLong()).toInt())
+            if (n <= 0) break
+            got += n
+        }
+    } catch (e: IOException) {
+        return null
+    }
+    return if (got == want) out else out.copyOf(got)
 }

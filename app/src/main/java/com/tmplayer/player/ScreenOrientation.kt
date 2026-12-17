@@ -43,8 +43,71 @@ enum class ScreenOrientation(val requested: Int) {
          *
          * Landscape rather than [Follow], so the window is already the right way round before the
          * decoder reports a picture and playback does not begin by throwing the screen around.
-         * A portrait clip still turns, but that is the rare case.
+         * Always sideways (user, 2026-12-07): a tall clip no longer turns the window by itself,
+         * the rotate button does that, and the loader turns with the player from its first frame.
+         * The button's choice is never saved (user, 2026-12-13): a press of it once left every
+         * later video following the phone. It lasts for the video and the episodes reached from
+         * it ([CarriedOrientation]).
          */
         val DEFAULT = Landscape
+
+        /**
+         * Whether Android does what an app asks for here (WP-37). Not on a television; not in a
+         * window shared with another app (that covers Android 12L, which ignores the request there
+         * on a large screen); not on a large screen (smallest width 600 dp and up, a tablet or an
+         * unfolded foldable) from Android 16 ([ANDROID_16_SDK]) for an app that targets it, which
+         * this one does. On Android 13 to 15 a tablet in a full window honours it, so the button
+         * stays. Where it is not honoured the rotate button is hidden and the player follows the
+         * device ([Follow]).
+         */
+        fun honoured(tv: Boolean, smallestWidthDp: Int, multiWindow: Boolean, sdk: Int): Boolean =
+            !tv && !multiWindow && !(smallestWidthDp >= LARGE_SCREEN_DP && sdk >= ANDROID_16_SDK)
+
+        /**
+         * Whether a closing player first hands the screen back to the phone's own orientation and
+         * waits for the turn (T3.36). Without it Home, which follows the phone, is laid out sideways
+         * under the closing player and turns upright about 400 ms later.
+         *
+         * Only where the turn is known to come: a sideways window the player may turn ([honoured]),
+         * not the corner window, auto rotate off (with it on the phone may really be held sideways,
+         * and Home sideways is right), the phone locked upright ([userRotation] 0 or 2, Android's
+         * `Settings.System.USER_ROTATION`; anything else, garbage included, leaves the screen alone)
+         * and not a large screen, whose own way up is often sideways.
+         */
+        fun turnBackBeforeLeaving(
+            landscapeNow: Boolean,
+            honoured: Boolean,
+            pictureInPicture: Boolean,
+            autoRotate: Boolean,
+            userRotation: Int,
+            smallestWidthDp: Int,
+        ): Boolean = landscapeNow && honoured && !pictureInPicture && !autoRotate &&
+            (userRotation == 0 || userRotation == 2) && smallestWidthDp < LARGE_SCREEN_DP
+
+        /** How long a closing player waits for [turnBackBeforeLeaving]'s turn before it closes anyway. */
+        const val TURN_BACK_WAIT_MS = 450L
+
+        /** Smallest width from which Android treats a screen as a large one. */
+        const val LARGE_SCREEN_DP = 600
+
+        /** Android 16 (API 36), the first release that ignores an app's orientation request on a large screen. */
+        const val ANDROID_16_SDK = 36
     }
+}
+
+/**
+ * The rotate button's choice on its way from one episode to the next.
+ *
+ * Stepping through a series builds a new activity per episode, and a lock that had to be set again
+ * at every one is useless: the episode being left hands its choice over, and the next one takes it.
+ * Taken once, so a video the viewer opens afterwards starts at [ScreenOrientation.DEFAULT].
+ */
+object CarriedOrientation {
+    private var carried: ScreenOrientation? = null
+
+    fun hand(orientation: ScreenOrientation) {
+        carried = orientation
+    }
+
+    fun take(): ScreenOrientation = (carried ?: ScreenOrientation.DEFAULT).also { carried = null }
 }

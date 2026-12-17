@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  A television wider than 600dp: the phone's transport sizes and the television's own bar and text
+  sizes, which values-sw600dp would otherwise take over (smallest width outranks the television
+  qualifier).
+-->
+<resources>
+    <dimen name="player_play_size">78dp</dimen>
+    <dimen name="player_play_icon">54dp</dimen>
+    <dimen name="player_play_spinner">64dp</dimen>
+    <dimen name="player_seek_size">56dp</dimen>
+    <dimen name="player_seek_pad">11dp</dimen>
+    <dimen name="player_center_gap">24dp</dimen>
+    <dimen name="player_step_size">56dp</dimen>
+    <dimen name="player_step_pad">14dp</dimen>
+    <dimen name="player_step_column">64dp</dimen>
+    <dimen name="player_row_button">48dp</dimen>
+    <dimen name="player_timebar_touch">26dp</dimen>
+    <dimen name="player_timebar_height">6dp</dimen>
+    <dimen name="player_scrubber">14dp</dimen>
+    <dimen name="player_scrubber_dragged">20dp</dimen>
+    <dimen name="player_timebar_inset">0dp</dimen>
+    <dimen name="player_timebar_gap">10dp</dimen>
+    <dimen name="player_timebar_gap_bottom">0dp</dimen>
+    <dimen name="player_row_gap">2dp</dimen>
+    <dimen name="player_row_pad_v">4dp</dimen>
+    <dimen name="player_button_inset">0dp</dimen>
+    <dimen name="player_times_size">14sp</dimen>
+    <dimen name="player_row_slot_gap">4dp</dimen>
+    <dimen name="player_row_first_gap">4dp</dimen>
+    <dimen name="player_row_pill_gap">8dp</dimen>
+</resources>

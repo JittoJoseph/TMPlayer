@@ -134,6 +134,62 @@ class GlobalSearchTest {
         assertEquals(2, again.single().copies.size)
     }
 
+    // ---- videos cut into pieces -------------------------------------------------------------
+
+    private val zip = "Silver.Harbour.2007.1080p.zip"
+
+    private fun piece(messageId: Long, number: Int, size: Long = 1 * SizeFilter.GB, name: String = "$zip.00$number", chatId: Long = 1) =
+        video(chatId, messageId, name, size = size, duration = 0)
+
+    @Test
+    fun `the pieces of a cut video, found out of order, are one card that opens the joined video`() {
+        // Device pass 2026-12-12: the card led with ".zip.004", which played from the middle.
+        val page = listOf(piece(14, 4, size = 200 * SizeFilter.MB), piece(12, 2), piece(11, 1), piece(13, 3))
+        val groups = GlobalSearch.merge(emptyList(), page, q("silver harbour"))
+        val lead = groups.single().copies.single()
+        assertTrue(lead.isJoined)
+        assertEquals(11L, lead.messageId)
+        assertEquals(listOf(11L, 12L, 13L, 14L), lead.pieces.map { it.messageId })
+        assertEquals(3 * SizeFilter.GB + 200 * SizeFilter.MB, lead.sizeBytes)
+        assertEquals(1, groups.single().fileCount)
+    }
+
+    @Test
+    fun `pieces spread over pages fold into the card already on screen, a piece found again adds nothing`() {
+        val first = GlobalSearch.merge(emptyList(), listOf(piece(14, 4, size = 200 * SizeFilter.MB), piece(13, 3)), q("silver harbour"))
+        val key = first.single().key
+        val next = GlobalSearch.merge(first, listOf(video(2, 50, "Silver.Harbour.2007.720p.mkv", duration = 0), piece(12, 2), piece(11, 1)), q("silver harbour"))
+        val joined = next.flatMap { it.copies }.single { it.isJoined }
+        assertEquals(11L, joined.messageId)
+        assertEquals(listOf(1, 2, 3, 4), joined.pieces.map { it.splitPiece?.number })
+        assertEquals(key, next.first { joined in it.copies }.key)
+        assertTrue(next.flatMap { it.copies }.none { it.splitPiece != null && !it.isJoined })
+        // The same pieces from the device's own lists, or a later page, change nothing.
+        assertEquals(next, GlobalSearch.merge(next, listOf(piece(13, 3), piece(11, 1)), q("silver harbour")))
+    }
+
+    @Test
+    fun `a set whose names could be ordinary files stays as its files unless its sizes say it was cut`() {
+        val name = "Silver.Harbour.2007"
+        // "Name.001" to "Name.003" in sizes no splitter cuts: three files, none joined.
+        val unsure = listOf(piece(21, 1, size = 900 * SizeFilter.MB, name = "$name.001"), piece(22, 2, size = 400 * SizeFilter.MB, name = "$name.002"), piece(23, 3, size = 900 * SizeFilter.MB, name = "$name.003"))
+        val apart = GlobalSearch.merge(emptyList(), unsure, q("silver harbour")).flatMap { it.copies }
+        assertEquals(setOf(21L, 22L, 23L), apart.map { it.messageId }.toSet())
+        assertTrue(apart.none { it.isJoined })
+        // Cut alike, over two pages, they are one video.
+        val first = GlobalSearch.merge(emptyList(), listOf(piece(32, 2, name = "$name.002")), q("silver harbour"))
+        val joined = GlobalSearch.merge(first, listOf(piece(31, 1, name = "$name.001")), q("silver harbour")).flatMap { it.copies }.single()
+        assertEquals(listOf(31L, 32L), joined.pieces.map { it.messageId })
+    }
+
+    @Test
+    fun `pieces of one name in two chats are two videos`() {
+        val groups = GlobalSearch.merge(emptyList(), listOf(piece(11, 1), piece(12, 2), piece(11, 1, chatId = 2), piece(12, 2, chatId = 2)), q("silver harbour"))
+        val joined = groups.flatMap { it.copies }
+        assertEquals(2, joined.size)
+        assertTrue(joined.all { it.isJoined && it.pieces.size == 2 && it.pieces.all { p -> p.chatId == it.chatId } })
+    }
+
     // ---- grouping and ranking -------------------------------------------------------------
 
     @Test
@@ -148,10 +204,58 @@ class GlobalSearchTest {
             q("night train"),
         )
         val card = groups.single()
-        assertEquals(listOf(12L, 11L, 10L), card.copies.map { it.messageId })
-        assertEquals(listOf(3L, 2L, 1L), card.chatIds)
+        // On this device first, then the picture a phone suits (up to 1080p); the 4K stays selectable after (HX38).
+        assertEquals(listOf(12L, 10L, 11L), card.copies.map { it.messageId })
+        assertEquals(listOf(3L, 1L, 2L), card.chatIds)
         assertEquals("4K", card.bestQuality)
         assertEquals(3, card.asItem().versions.size)
+    }
+
+    @Test
+    fun `copies lead with the preferred audio language the name carries, then names with none, then other languages`() {
+        val tamil = video(1, 10, "Night.Train.2022.1080p.Tamil.WEB-DL.mkv", date = 30)
+        val hindi = video(2, 11, "Night.Train.2022.720p.Hindi.WEB-DL.mkv", date = 20)
+        val plain = video(3, 12, "Night.Train.2022.1080p.WEB-DL.mkv", date = 10)
+        val copies = listOf(tamil, plain, hindi)
+        // No preference: the best picture then the newest, as before.
+        assertEquals(listOf(10L, 12L, 11L), GlobalSearch.copyOrder(copies).map { it.messageId })
+        // Hindi wanted: the Hindi copy even at 720p, then the copy naming no language, then the Tamil one.
+        assertEquals(listOf(11L, 12L, 10L), GlobalSearch.copyOrder(copies, "hi").map { it.messageId })
+        assertEquals(listOf(10L, 12L, 11L), GlobalSearch.copyOrder(copies, "ta").map { it.messageId })
+        // A copy on this device still leads, whatever its language.
+        val local = video(4, 13, "Night.Train.2022.720p.Tamil.mkv", onDevice = true)
+        assertEquals(13L, GlobalSearch.copyOrder(copies + local, "hi").first().messageId)
+        // Two audio tracks named: either wanted language finds it.
+        val dual = video(5, 14, "Night.Train.2022.480p.Hindi.Tamil.mkv", date = 1)
+        assertEquals(listOf(10L, 14L, 12L, 11L), GlobalSearch.copyOrder(copies + dual, "ta").map { it.messageId })
+    }
+
+    @Test
+    fun `the identity with a preferred language orders merged cards by it, and without one is the default`() {
+        val tamil = video(1, 10, "Night.Train.2022.1080p.Tamil.mkv")
+        val hindi = video(2, 11, "Night.Train.2022.720p.Hindi.mkv")
+        assertTrue(SearchIdentity.preferring(SearchIdentity.Default, null) === SearchIdentity.Default)
+        val groups = GlobalSearch.merge(emptyList(), listOf(tamil, hindi), q("night train"), SearchSort.BestMatch, SearchIdentity.preferring(SearchIdentity.Default, "hi"))
+        assertEquals(1, groups.size)
+        assertEquals(11L, groups.single().lead.messageId)
+    }
+
+    @Test
+    fun `the count line counts videos once and the chats they are in, a show by its episodes`() {
+        val groups = GlobalSearch.merge(
+            emptyList(),
+            listOf(
+                video(1, 10, "Night.Train.2022.1080p.mkv"),
+                video(2, 11, "Night.Train.2022.720p.mkv"),
+                video(1, 20, "Harbour.Notes.S01E01.mkv"),
+                video(3, 21, "Harbour.Notes.S01E02.mkv"),
+            ),
+            q("night"),
+        )
+        val tally = GlobalSearch.tally(groups)
+        assertEquals(3, tally.videos)
+        assertEquals(3, tally.chats)
+        assertEquals(GlobalSearch.Tally(0, 0), GlobalSearch.tally(emptyList()))
     }
 
     @Test

@@ -1,7 +1,7 @@
 name: Desktop macOS package
 description: >
   Tests the desktop app, builds the Apple Silicon app bundle, signs it ad hoc, runs its --self-test,
-  and packs it into dist/TMPlayer-<version>-macos-arm64.dmg. Shared by ci.yml and release.yml; the
+  and packs it into dist/TMPlayer-<version>-macos-arm64.dmg. Shared by desktop-check.yml and release.yml; the
   caller checks out on an arm64 macOS 26 runner (the bundled TDLib needs macOS 26), sets up JDK 21
   and Gradle, and writes local.properties if the build should carry credentials.
 
@@ -21,9 +21,14 @@ runs:
       shell: bash
       run: ./gradlew :desktop:test
 
+    # The version reaches the scripts through env, never pasted into them, and must look like one.
     - name: Build the app bundle
       shell: bash
-      run: ./gradlew :desktop:createReleaseDistributable -PdesktopVersion=${{ inputs.version }}
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        [[ "$VERSION" =~ ^[0-9A-Za-z.+-]+$ ]] || { echo "::error::not a version: $VERSION"; exit 1; }
+        ./gradlew :desktop:createReleaseDistributable -PdesktopVersion="$VERSION"
 
     - name: Sign the bundle ad hoc
       shell: bash
@@ -49,8 +54,10 @@ runs:
 
     - name: Build the DMG
       shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
       run: |
-        V="${{ inputs.version }}"
+        V="$VERSION"
         stage="$RUNNER_TEMP/dmg"
         rm -rf "$stage" && mkdir -p "$stage" dist
         # ditto keeps the signature's extended attributes. The window the DMG opens to is laid out
@@ -60,7 +67,7 @@ runs:
         ditto desktop/build/compose/binaries/main-release/app/TMPlayer.app "$stage/TMPlayer.app"
         tiffutil -cathidpicheck desktop/packaging/macos/dmg-background.png \
           desktop/packaging/macos/dmg-background@2x.png -out "$RUNNER_TEMP/dmg-background.tiff"
-        python3 -m pip install --quiet --break-system-packages dmgbuild==1.6.7
+        python3 -m pip install --quiet --break-system-packages dmgbuild==2.0.0
         python3 -m dmgbuild -s desktop/packaging/macos/dmg-settings.py \
           -D app="$stage/TMPlayer.app" -D background="$RUNNER_TEMP/dmg-background.tiff" \
           -D icon=desktop/packaging/icons/tmplayer.icns \
@@ -68,8 +75,10 @@ runs:
 
     - name: Self-test the app from the DMG, without Homebrew
       shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
       run: |
-        V="${{ inputs.version }}"
+        V="$VERSION"
         mnt="$RUNNER_TEMP/mnt"
         mkdir -p "$mnt"
         hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist/TMPlayer-$V-macos-arm64.dmg"

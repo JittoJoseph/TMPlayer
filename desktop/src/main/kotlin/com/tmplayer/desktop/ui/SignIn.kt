@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.components.ToastKind
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -24,13 +25,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -85,6 +82,7 @@ import com.tmplayer.ui.auth.rememberQrClock
 import com.tmplayer.ui.auth.platformRegion
 import com.tmplayer.ui.auth.GuessFade
 import com.tmplayer.ui.auth.PhoneGrouping
+import com.tmplayer.ui.auth.StartCountryPrefetch
 import com.tmplayer.ui.auth.rememberCountryGuess
 import com.tmplayer.ui.auth.rememberEntryCountry
 import com.tmplayer.ui.auth.rememberPhoneEntry
@@ -92,6 +90,9 @@ import com.tmplayer.ui.auth.rememberPhonePattern
 import com.tmplayer.ui.auth.rememberSignInCountries
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.components.AppLogo
+import com.tmplayer.ui.components.PressButton
+import com.tmplayer.ui.components.PressOutlinedButton
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
 import com.tmplayer.ui.theme.Tone
@@ -150,36 +151,25 @@ fun SignInScreen(auth: AuthState) {
             // one, rather than only once the line is known to be down, and Save logs, for a sign
             // in stuck with no error state to Try again from (HX request, 2026-10-31: the window
             // had no way to get logs out until a pane actually failed). One icon rather than two
-            // text buttons under the form, since both are rare, diagnostic actions.
-            var moreOpen by remember { mutableStateOf(false) }
+            // text buttons under the form, since both are rare, diagnostic actions. Words rather than a
+            // three dot icon (Raju pass 2, 2.4): "Can't connect? Get help" opens both.
             val scope = rememberCoroutineScope()
             val toast = com.tmplayer.ui.components.rememberToast()
-            Box {
-                IconButton(onClick = { moreOpen = true }) {
-                    Icon(TmIcons.MoreVert, contentDescription = s.commonMoreOptions, tint = Tone.muted)
-                }
-                com.tmplayer.ui.components.TmDropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
-                    androidx.compose.material3.DropdownMenuItem(
-                        text = { Text(s.loginProxySettings) },
-                        onClick = { moreOpen = false; com.tmplayer.ui.connect.ProxyScreenState.open = true },
-                    )
-                    androidx.compose.material3.DropdownMenuItem(
-                        text = { Text(s.logsSave) },
-                        onClick = {
-                            moreOpen = false
-                            scope.launch {
-                                val file = SendLogs.save()
-                                if (file == null) {
-                                    toast(L.logsFailed)
-                                } else {
-                                    toast(L.logsSavedTo(file.absolutePath))
-                                    com.tmplayer.desktop.os.OpenExternal.reveal(file)
-                                }
-                            }
-                        },
-                    )
-                }
-            }
+            com.tmplayer.ui.connect.SignInHelpLink(
+                onProxy = { com.tmplayer.ui.connect.ProxyScreenState.open = true },
+                onSendLogs = {
+                    scope.launch {
+                        val file = SendLogs.save()
+                        if (file == null) {
+                            toast(L.logsFailed, ToastKind.Error)
+                        } else {
+                            toast(L.logsSavedTo(file.absolutePath), ToastKind.Success)
+                            com.tmplayer.desktop.os.OpenExternal.reveal(file)
+                        }
+                    }
+                },
+                sendLogsLabel = s.logsSave,
+            )
             Text(
                 LocalStrings.current.authUnofficial,
                 style = MaterialTheme.typography.labelSmall,
@@ -231,6 +221,7 @@ private fun kotlinx.coroutines.CoroutineScope.send(request: Request, call: suspe
 @Composable
 private fun QrPane(link: String, scanned: Boolean) {
     val s = LocalStrings.current
+    StartCountryPrefetch(::platformRegion)
     val scope = rememberCoroutineScope()
     val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = link) {
         value = withContext(Dispatchers.Default) { QrCode.render(link, QR_PIXELS) }
@@ -271,7 +262,13 @@ private fun QrPane(link: String, scanned: Boolean) {
         Text(s.loginQrNote, style = MaterialTheme.typography.bodySmall, color = Tone.muted)
     }
     val usePhone: @Composable () -> Unit = {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // Wraps rather than running out of the pane: beside the steps, at a larger font, the second button's name was cut ("Get a").
+        @OptIn(ExperimentalLayoutApi::class)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
             TextButton(onClick = { scope.launch { Td.chooseSignInMethod(SignInMethod.Phone) } }) {
                 Text(s.signinUsePhone)
             }
@@ -363,7 +360,7 @@ private fun PhonePane(wrong: Boolean, initial: String?, onBack: (() -> Unit)?) {
         onFound = entry::guess,
     )
     // Into the number the moment it opens, with the code already in front of it.
-    LaunchedEffect(detecting) { if (!detecting) runCatching { focus.requestFocus() } }
+    LaunchedEffect(detecting) { if (!detecting) { val _ = runCatching { focus.requestFocus() } } }
 
     if (picking) {
         Dialog(onDismissRequest = { picking = false }) {
@@ -374,7 +371,7 @@ private fun PhonePane(wrong: Boolean, initial: String?, onBack: (() -> Unit)?) {
                     onPick = { picked ->
                         entry.pick(picked)
                         picking = false
-                        scope.launch { runCatching { focus.requestFocus() } }
+                        scope.launch { val _ = runCatching { focus.requestFocus() } }
                     },
                     onDismiss = { picking = false },
                 )
@@ -386,7 +383,7 @@ private fun PhonePane(wrong: Boolean, initial: String?, onBack: (() -> Unit)?) {
     val submit = { if (ready) scope.send(request) { Td.submitPhoneNumber(entry.full) } }
     Heading(s.signinPhoneTitle, s.signinPhoneBody)
     // The country row. A code no country has says so here rather than showing somebody else's flag.
-    OutlinedButton(
+    PressOutlinedButton(
         onClick = { picking = true },
         enabled = !detecting,
         shape = RoundedCornerShape(Corner.Medium),
@@ -404,6 +401,8 @@ private fun PhonePane(wrong: Boolean, initial: String?, onBack: (() -> Unit)?) {
                 maxLines = 1,
             )
         }
+        // The chip's second half: "India +91".
+        if (country != null) SignInWords.dialChip(entry.dial)?.let { Text(it, color = Tone.muted, maxLines = 1, modifier = Modifier.padding(end = 8.dp)) }
         Icon(TmIcons.ChevronRight, contentDescription = null, tint = Tone.muted, modifier = Modifier.size(20.dp))
     }
     // A number reads left to right in every language, Arabic and Persian included.
@@ -420,7 +419,7 @@ private fun PhonePane(wrong: Boolean, initial: String?, onBack: (() -> Unit)?) {
                     placeholder = if (detecting) null else ({ Text("+") }),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone, imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(onNext = { runCatching { focus.requestFocus() } }),
+                    keyboardActions = KeyboardActions(onNext = { val _ = runCatching { focus.requestFocus() } }),
                     modifier = Modifier.fillMaxWidth().focusRequester(dialFocus),
                 )
                 // The code's shimmer, faded out as the guessed code comes in under it.
@@ -444,13 +443,13 @@ private fun PhonePane(wrong: Boolean, initial: String?, onBack: (() -> Unit)?) {
                     // Backspace in an empty number goes back into the code, as in Telegram.
                     .onPreviewKeyEvent { event ->
                         val back = event.type == KeyEventType.KeyDown && event.key == Key.Backspace && entry.national.isEmpty()
-                        if (back) runCatching { dialFocus.requestFocus() }
+                        if (back) { val _ = runCatching { dialFocus.requestFocus() } }
                         back
                     },
             )
         }
     }
-    Button(onClick = { submit() }, enabled = !request.busy && ready, modifier = Modifier.fillMaxWidth()) {
+    PressButton(onClick = { submit() }, enabled = !request.busy && ready, modifier = Modifier.fillMaxWidth()) {
         Text(if (request.busy) s.signinSending else s.signinNext)
     }
     if (onBack != null) {
@@ -514,7 +513,7 @@ private fun CodePane(state: AuthState.Code, onChangeNumber: () -> Unit) {
         keyboardActions = KeyboardActions(onDone = { submit() }),
         modifier = Modifier.fillMaxWidth().focusRequester(focus),
     )
-    Button(onClick = { submit() }, enabled = !request.busy && code.isNotBlank() && code != submitted, modifier = Modifier.fillMaxWidth()) {
+    PressButton(onClick = { submit() }, enabled = !request.busy && code.isNotBlank() && code != submitted, modifier = Modifier.fillMaxWidth()) {
         Text(if (request.busy) s.signinChecking else s.signinSignIn)
     }
     @OptIn(ExperimentalLayoutApi::class)
@@ -530,6 +529,11 @@ private fun CodePane(state: AuthState.Code, onChangeNumber: () -> Unit) {
                 enabled = remaining <= 0 && !resend.busy,
             ) {
                 Text(if (remaining > 0) s.loginResendIn(SignInWords.clock(remaining)) else SignInWords.resendLabel(state.next))
+            }
+        } else {
+            // Never just gone: with no other route the row says what is left to do.
+            SignInWords.resendNone(state)?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = Tone.muted, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
             }
         }
         TextButton(onClick = onChangeNumber) { Text(s.loginWrongNumber) }
@@ -561,7 +565,7 @@ private fun PasswordField(
         trailingIcon = {
             val what = if (shown) s.loginHidePassword else s.loginShowPassword
             com.tmplayer.ui.components.IconTip(what) {
-                IconButton(onClick = { shown = !shown }) {
+                PressIconButton(onClick = { shown = !shown }) {
                     Icon(if (shown) TmIcons.VisibilityOff else TmIcons.Visibility, contentDescription = what)
                 }
             }
@@ -578,27 +582,17 @@ private fun PasswordPane(state: AuthState.Password) {
     val scope = rememberCoroutineScope()
     var password by remember { mutableStateOf("") }
     var forgot by remember { mutableStateOf(false) }
-    var confirming by remember { mutableStateOf(false) }
     val request = rememberRequest()
     val asking = rememberRequest()
     val focus = remember { FocusRequester() }
-    LaunchedEffect(forgot) { if (!forgot) runCatching { focus.requestFocus() } }
+    LaunchedEffect(forgot) { if (!forgot) { val _ = runCatching { focus.requestFocus() } } }
 
     if (forgot) {
-        // No password and no recovery email: what is left, and the account reset behind a
-        // second, plainly worded confirmation.
-        Heading(s.loginNoRecoveryTitle, if (confirming) s.loginResetAccountSure else s.loginNoRecoveryBody)
-        asking.error?.let { Text(it, color = MaterialTheme.colorScheme.error, textAlign = TextAlign.Center) }
-        Button(onClick = { if (confirming) confirming = false else forgot = false }, modifier = Modifier.fillMaxWidth()) {
-            Text(if (confirming) s.commonCancel else s.loginBackToPassword)
-        }
-        OutlinedButton(
-            onClick = { if (confirming) scope.send(asking) { Td.resetAccount() } else confirming = true },
-            enabled = !asking.busy,
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(if (confirming) s.loginResetAccountConfirm else s.loginResetAccount)
+        // No password and no recovery email: TMPlayer never resets an account, so this points
+        // to Telegram's own app and help page.
+        Heading(s.loginNoRecoveryTitle, s.loginNoRecoveryHelp)
+        PressButton(onClick = { forgot = false }, modifier = Modifier.fillMaxWidth()) {
+            Text(s.loginBackToPassword)
         }
         return
     }
@@ -616,7 +610,7 @@ private fun PasswordPane(state: AuthState.Password) {
         onDone = { submit() },
         modifier = Modifier.focusRequester(focus),
     )
-    Button(onClick = { submit() }, enabled = !request.busy && password.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
+    PressButton(onClick = { submit() }, enabled = !request.busy && password.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
         Text(if (request.busy) s.signinChecking else s.signinSignIn)
     }
     @OptIn(ExperimentalLayoutApi::class)
@@ -638,7 +632,7 @@ private fun PasswordRecoveryPane(state: AuthState.PasswordRecovery) {
     val scope = rememberCoroutineScope()
     val request = rememberRequest()
     val focus = remember { FocusRequester() }
-    LaunchedEffect(state.code == null) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(state.code == null) { val _ = runCatching { focus.requestFocus() } }
     val back: @Composable () -> Unit = {
         TextButton(onClick = { scope.launch { Td.backToPassword() } }) { Text(s.loginBackToPassword) }
     }
@@ -659,7 +653,7 @@ private fun PasswordRecoveryPane(state: AuthState.PasswordRecovery) {
             keyboardActions = KeyboardActions(onDone = { submit() }),
             modifier = Modifier.fillMaxWidth().focusRequester(focus),
         )
-        Button(onClick = { submit() }, enabled = !request.busy && code.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+        PressButton(onClick = { submit() }, enabled = !request.busy && code.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
             Text(if (request.busy) s.signinChecking else s.signinSignIn)
         }
         back()
@@ -688,7 +682,7 @@ private fun PasswordRecoveryPane(state: AuthState.PasswordRecovery) {
             modifier = Modifier.fillMaxWidth(),
         )
     }
-    Button(onClick = { submit() }, enabled = !request.busy, modifier = Modifier.fillMaxWidth()) {
+    PressButton(onClick = { submit() }, enabled = !request.busy, modifier = Modifier.fillMaxWidth()) {
         Text(if (request.busy) s.signinChecking else if (password.isEmpty()) s.loginRecoveryTurnOff else s.loginRecoverySave)
     }
     back()
@@ -718,7 +712,7 @@ private fun EmailAddressPane(state: AuthState.EmailAddress) {
         keyboardActions = KeyboardActions(onDone = { submit() }),
         modifier = Modifier.fillMaxWidth().focusRequester(focus),
     )
-    Button(onClick = { submit() }, enabled = !request.busy && ready, modifier = Modifier.fillMaxWidth()) {
+    PressButton(onClick = { submit() }, enabled = !request.busy && ready, modifier = Modifier.fillMaxWidth()) {
         Text(if (request.busy) s.signinSending else s.loginEmailSend)
     }
     TextButton(onClick = { scope.launch { Td.restartSignIn() } }) { Text(s.signinStartOver) }
@@ -765,7 +759,7 @@ private fun EmailCodePane(state: AuthState.EmailCode) {
         keyboardActions = KeyboardActions(onDone = { submit() }),
         modifier = Modifier.fillMaxWidth().focusRequester(focus),
     )
-    Button(onClick = { submit() }, enabled = !request.busy && code.isNotBlank() && code != submitted, modifier = Modifier.fillMaxWidth()) {
+    PressButton(onClick = { submit() }, enabled = !request.busy && code.isNotBlank() && code != submitted, modifier = Modifier.fillMaxWidth()) {
         Text(if (request.busy) s.signinChecking else s.signinSignIn)
     }
     @OptIn(ExperimentalLayoutApi::class)
@@ -786,9 +780,18 @@ private fun EmailCodePane(state: AuthState.EmailCode) {
 private fun FailedPane(state: AuthState.Failed) {
     val s = LocalStrings.current
     val scope = rememberCoroutineScope()
+    // The own API pair's file could not be read (HX112): enter the pair again or start over, never Try again.
+    if (state.apiPair == com.tmplayer.data.ApiPairTrouble.Damaged) {
+        com.tmplayer.ui.connect.ApiPairDamagedPane(
+            onEnterAgain = { com.tmplayer.ui.connect.ApiIdScreenState.open = true },
+            onStartOver = { Td.startOverApiPair() },
+        )
+        SendLogsActions()
+        return
+    }
     val left = rememberCountdown(state.waitSeconds, state)
     Heading(s.signinFailed, state.message)
-    Button(onClick = { scope.launch { Td.restartSignIn() } }, enabled = left <= 0) {
+    PressButton(onClick = { scope.launch { Td.restartSignIn() } }, enabled = left <= 0) {
         Text(if (left > 0) s.loginTryAgainIn(SignInWords.clock(left)) else s.commonTryAgain)
     }
     SendLogsActions()

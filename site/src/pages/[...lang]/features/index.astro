@@ -3,7 +3,6 @@
 // nothing is set and the stylesheet follows prefers-color-scheme, which is the system theme.
 
 import Base from '../../../layouts/Base.astro';
-import BgArt from '../../../components/BgArt.astro';
 import Header from '../../../components/Header.astro';
 import Footer from '../../../components/Footer.astro';
 import ToTop from '../../../components/ToTop.astro';
@@ -46,14 +45,20 @@ const SHOWN = 4;
 const watching: { k: string; shot?: ReturnType<typeof pic> }[] = [
   { k: 'features.skipping_ahead_re_aims_the' },
   { k: 'features.mkv_mp4_avi_and_ts', shot: pic('desktop-grid-badges', 'features.alt_badges', 800, 500) },
+  { k: 'features.archives_and_rar' },
   { k: 'features.with_a_continue_watching_row', shot: pic('tv-continue', 'features.alt_continue_row', 1920, 460) },
   { k: 'features.subtitles_found_online', shot: pic('desktop-subtitles-online', 'features.alt_subtitles_online', 960, 541, false) },
   { k: 'features.cast_from_phone' },
+  { k: 'features.cast_dlna' },
   { k: 'features.lighter_copies' },
   { k: 'features.player_tools' },
   { k: 'features.subtitle_style' },
+  { k: 'features.picture_zoom' },
+  { k: 'features.engine_switch' },
+  { k: 'features.tv_subtitle_browser' },
   { k: 'features.only_the_video_playing_is_kept' },
   { k: 'features.downloads_you_choose' },
+  { k: 'features.download_location' },
   { k: 'features.skips_intros_and_credits' },
   { k: 'features.bookmarks_and_a_b_repeat' },
   { k: 'features.the_same_library_drawn_for', shot: pic('phone-grid-top', 'features.alt_phone_grid', 1080, 1440) },
@@ -61,7 +66,9 @@ const watching: { k: string; shot?: ReturnType<typeof pic> }[] = [
 const browsing: { k: string; shot?: ReturnType<typeof pic> }[] = [
   { k: 'features.new_home' },
   { k: 'features.search_all_chats' },
+  { k: 'features.search_only_mine' },
   { k: 'features.home_and_series_pages', shot: pic('phone-show-season', 'features.alt_show_season', 1080, 1380) },
+  { k: 'features.episode_versions' },
   { k: 'features.with_your_remote_s_microphone', shot: pic('tv-search', 'android_tv.search_shot_alt', 960, 480) },
   { k: 'features.chats_filter_down_to_playable' },
   { k: 'features.tv_home_channels', shot: pic('tv-home-screen', 'features.tv_home_screen_alt', 1440, 420, false) },
@@ -69,6 +76,7 @@ const browsing: { k: string; shot?: ReturnType<typeof pic> }[] = [
   { k: 'features.tme_links' },
   { k: 'features.watch_later_new_episodes' },
   { k: 'features.posters_and_overviews' },
+  { k: 'features.own_picture' },
   { k: 'features.the_next_one_starts_after', shot: pic('tv-next-episode', 'android_tv.next_episode_shot_alt', 840, 420, false) },
   { k: 'features.typos_missing_accents_and_one' },
 ];
@@ -82,6 +90,7 @@ const setup: { k: string; shot?: ReturnType<typeof pic> }[] = [
   { k: 'features.hide_chat' },
   { k: 'features.pin_kids_lock_backup' },
   { k: 'features.from_github_on_android_windows' },
+  { k: 'features.updates_by_store' },
 ];
 const groups = [
   { id: 'watching', icon: 'play-card', tone: 'play', title: 'features.watching', items: watching },
@@ -205,7 +214,6 @@ const next = [
     <JsonLd data={breadcrumb(['Features', '/features/'])} />
   </Fragment>
 {/* Decorative background art, hidden from assistive technology and still under reduced motion. */}
-<BgArt />
 
 <Header page="features" />
 
@@ -219,7 +227,7 @@ const next = [
       <a class="btn btn-outline" href={l('/install/')}>{t('features.how_to_install')} <Icon name="arrow-right-sm" /></a>
     </Fragment>
     <TickRow items={facts} />
-    <nav class="platform-jump" aria-label={t('features.on_this_page')}>
+    <nav class="platform-jump" data-glide aria-label={t('features.on_this_page')}>
       <a href="#screens">{t('features.jump_looks')}</a>
       <a href="#does">{t('features.jump_does')}</a>
       <a href="#tour">{t('features.jump_closer')}</a>

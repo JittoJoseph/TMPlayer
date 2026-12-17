@@ -28,6 +28,37 @@ class FailuresTest {
     }
 
     @Test
+    fun `a file TDLib keeps outside its folder is said plainly, not blamed on Telegram (TMP-8H4B)`() {
+        val text = Failures.humanise("File is not inside the cache")
+        assertEquals(com.tmplayer.i18n.L.errorsFileOutsideCache, text)
+        assertTrue(Failures.isOutsideCache("400: File is not inside the cache"))
+        assertFalse(Failures.isOutsideCache("File not found"))
+        assertFalse(Failures.isOutsideCache(null))
+        assertFalse(Failures.isNetwork("File is not inside the cache"))
+    }
+
+    @Test
+    fun `the exact TDLib text from the logs logs no unmapped warning, garbage still does (T2)`() {
+        val warned = mutableListOf<String>()
+        val before = com.tmplayer.platform.Logger.sink
+        com.tmplayer.platform.Logger.sink = object : com.tmplayer.platform.LogSink {
+            override fun i(tag: String, message: String) = Unit
+            override fun w(tag: String, message: String, error: Throwable?) { warned += message }
+        }
+        try {
+            assertEquals(com.tmplayer.i18n.L.errorsFileOutsideCache, Failures.humanise("File is not inside the cache"))
+            assertTrue(warned.toString(), warned.isEmpty())
+            assertEquals(Failures.DEFAULT, Failures.humanise("inside the cach\u0000e ~~ 400"))
+            assertEquals(1, warned.size)
+            assertTrue(Failures.isOutsideCache("NOT INSIDE THE CACHE"))
+            assertFalse(Failures.isOutsideCache("\u0000� inside"))
+            assertFalse(Failures.isOutsideCache(""))
+        } finally {
+            com.tmplayer.platform.Logger.sink = before
+        }
+    }
+
+    @Test
     fun `a private channel is distinguished from a deleted one`() {
         assertTrue(Failures.humanise("CHANNEL_PRIVATE").contains("not in this channel"))
     }
@@ -100,5 +131,34 @@ class FailuresTest {
         assertFalse(Failures.needsFreshFileReference("FLOOD_WAIT_42"))
         assertFalse(Failures.needsFreshFileReference("Canceled by another downloadFile request"))
         assertFalse(Failures.needsFreshFileReference("No space left on device"))
+    }
+
+    @Test
+    fun `Media3's parser text is not logged as an unmapped Telegram failure (TMP-9USY)`() {
+        val lines = mutableListOf<String>()
+        val before = com.tmplayer.platform.Logger.sink
+        com.tmplayer.platform.Logger.sink = object : com.tmplayer.platform.LogSink {
+            override fun i(tag: String, message: String) { lines += message }
+            override fun w(tag: String, message: String, error: Throwable?) { lines += message }
+        }
+        try {
+            // As the 2026-12-11 log had it: garbage bytes read as a Matroska string's size.
+            val parser = "String element size: 2147483649 {contentIsMalformed=true, dataType=1}"
+            assertTrue(Failures.isPlayerParserText(parser))
+            assertEquals(Failures.DEFAULT, Failures.humanise(parser))
+            assertEquals(Failures.DEFAULT, Failures.humanise(RuntimeException(parser)))
+            // Garbage near it: cut short, doubled, alone, null.
+            for (raw in listOf("{contentIsMalformed=", "{contentIsMalformed".repeat(3), "contentIsMalformed=true", "{", "", null)) {
+                Failures.humanise(raw)
+                Failures.isPlayerParserText(raw)
+            }
+            assertFalse(Failures.isPlayerParserText("String element size: 2147483649"))
+            assertFalse(Failures.isPlayerParserText(null))
+        } finally {
+            com.tmplayer.platform.Logger.sink = before
+        }
+        assertTrue(lines.joinToString(), lines.none { "String element size" in it })
+        // A Telegram failure nobody mapped still goes to the log.
+        assertTrue(lines.joinToString(), lines.any { it.startsWith("Unmapped failure: contentIsMalformed=true") })
     }
 }

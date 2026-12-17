@@ -1,5 +1,6 @@
 package com.tmplayer.desktop.ui
 
+import com.tmplayer.ui.components.ToastKind
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -7,7 +8,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.tmplayer.data.Feedback
+import com.tmplayer.data.LogBundle
 import com.tmplayer.data.LogExport
 import com.tmplayer.desktop.DesktopServices
 import com.tmplayer.desktop.os.DesktopLog
@@ -28,6 +29,7 @@ import com.tmplayer.desktop.os.UserDirs
 import com.tmplayer.i18n.L
 import com.tmplayer.platform.Logger
 import com.tmplayer.ui.components.rememberToast
+import com.tmplayer.ui.components.PressOutlinedButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import kotlinx.coroutines.Dispatchers
@@ -53,8 +55,32 @@ object SendLogs {
             if (lines.isEmpty()) return@runCatching null
             val known = LogExport.knownNames(DesktopServices.settings, DesktopServices.watched)
             folder.mkdirs()
-            File(folder, LogExport.fileName()).apply { writeText(LogExport.report(desktopFeedbackFacts(), lines, known)) }
+            File(folder, LogExport.fileName()).apply { writeText(bundle(lines, known).text) }
         }.onFailure { Logger.w(TAG, "Logs not saved", it) }.getOrNull()
+    }
+
+    /** The bundle's text for feedback (HX64), or null when there is no log yet. Off the main thread. */
+    suspend fun bundleText(): String? = withContext(Dispatchers.IO) {
+        val lines = DesktopLog.recentLines(LogExport.MAX_LINES)
+        if (lines.isEmpty()) return@withContext null
+        bundle(lines, LogExport.knownNames(DesktopServices.settings, DesktopServices.watched)).text
+    }
+
+    /**
+     * The same bundle as the phone's (L5), from the desktop's own log file: the facts of this machine
+     * and the log's last lines, scrubbed and under the cap. The desktop keeps no playback trace.
+     */
+    fun bundle(lines: List<String>, known: Collection<String>): LogBundle.Result = LogBundle.build(
+        desktopFeedbackFacts(),
+        LogBundle.Parts(device = machineLines(), appLog = lines),
+        known,
+    )
+
+    private fun machineLines(): List<String> = buildList {
+        val rt = Runtime.getRuntime()
+        add("Operating system: ${System.getProperty("os.name")} ${System.getProperty("os.version")} (${System.getProperty("os.arch")})")
+        add("Java: ${System.getProperty("java.vendor")} ${System.getProperty("java.version")}")
+        add("CPU cores: ${rt.availableProcessors()}, memory limit of the app ${rt.maxMemory() / (1024 * 1024)} MB")
     }
 
     /** A new issue on GitHub, with the version, the system and the language filled in. */
@@ -79,7 +105,7 @@ fun SendLogsActions(modifier: Modifier = Modifier) {
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        OutlinedButton(
+        PressOutlinedButton(
             enabled = !busy,
             onClick = {
                 busy = true
@@ -87,9 +113,9 @@ fun SendLogsActions(modifier: Modifier = Modifier) {
                     val file = SendLogs.save()
                     busy = false
                     if (file == null) {
-                        toast(L.logsFailed)
+                        toast(L.logsFailed, ToastKind.Error)
                     } else {
-                        toast(L.logsSavedTo(file.absolutePath))
+                        toast(L.logsSavedTo(file.absolutePath), ToastKind.Success)
                         OpenExternal.reveal(file)
                     }
                 }

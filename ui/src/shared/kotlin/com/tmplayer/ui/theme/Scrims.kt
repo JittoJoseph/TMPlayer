@@ -34,26 +34,180 @@ import androidx.compose.ui.unit.LayoutDirection
 object Scrims {
 
     /**
+     * [anchors] (position, alpha) joined by a monotone cubic (Fritsch and Carlson), sampled
+     * [SAMPLES_PER_SEGMENT] times between neighbours. A gradient drawn through a few stops is
+     * straight between them, and the eye finds every change of slope as a visible step; a curve
+     * whose slope changes smoothly has none, which is how the big streaming apps lay a scrim.
+     * Every anchor is kept exactly (the contrast each curve promises is at its anchors), the
+     * result never overshoots between two of them, and a flat stretch stays exactly flat.
+     */
+    internal fun smooth(anchors: List<Pair<Float, Float>>): List<Pair<Float, Float>> {
+        val n = anchors.size
+        if (n < 3) return anchors
+        val h = FloatArray(n - 1) { anchors[it + 1].first - anchors[it].first }
+        val d = FloatArray(n - 1) { (anchors[it + 1].second - anchors[it].second) / h[it] }
+        val m = FloatArray(n)
+        m[0] = d[0]
+        m[n - 1] = d[n - 2]
+        for (k in 1 until n - 1) {
+            m[k] = if (d[k - 1] * d[k] <= 0f) 0f else {
+                // Harmonic mean of the two secants, weighted by the segment lengths.
+                val w1 = 2f * h[k] + h[k - 1]
+                val w2 = h[k] + 2f * h[k - 1]
+                (w1 + w2) / (w1 / d[k - 1] + w2 / d[k])
+            }
+        }
+        val out = ArrayList<Pair<Float, Float>>(n * SAMPLES_PER_SEGMENT)
+        for (i in 0 until n - 1) {
+            val (x0, y0) = anchors[i]
+            val (_, y1) = anchors[i + 1]
+            out += x0 to y0
+            if (y0 == y1) continue
+            for (j in 1 until SAMPLES_PER_SEGMENT) {
+                val t = j.toFloat() / SAMPLES_PER_SEGMENT
+                val t2 = t * t
+                val t3 = t2 * t
+                val y = (2 * t3 - 3 * t2 + 1) * y0 + (t3 - 2 * t2 + t) * h[i] * m[i] +
+                    (-2 * t3 + 3 * t2) * y1 + (t3 - t2) * h[i] * m[i + 1]
+                out += (x0 + t * h[i]) to y.coerceIn(minOf(y0, y1), maxOf(y0, y1))
+            }
+        }
+        out += anchors[n - 1]
+        return out
+    }
+
+    private const val SAMPLES_PER_SEGMENT = 8
+
+    /**
      * The long curve, as (position, alpha) pairs from the clear end to the solid end. At its foot
      * it reaches 0.84 of the background by the last sixth, which is what keeps text there at
      * 4.5:1 over any picture.
      */
-    internal val LongCurve: List<Pair<Float, Float>> = listOf(
-        0f to 0f,
-        0.16f to 0.04f,
-        0.32f to 0.14f,
-        0.50f to 0.34f,
-        0.68f to 0.62f,
-        0.84f to 0.84f,
-        1f to 1f,
+    internal val LongCurve: List<Pair<Float, Float>> = smooth(
+        listOf(
+            0f to 0f,
+            0.16f to 0.04f,
+            0.32f to 0.14f,
+            0.50f to 0.34f,
+            0.68f to 0.62f,
+            0.84f to 0.84f,
+            1f to 1f,
+        ),
     )
 
     /** The foot of a tile, as (position, alpha) pairs of black down the tile's height. */
-    internal val FootCurve: List<Pair<Float, Float>> = listOf(
-        0f to 0f,
-        0.45f to 0f,
-        0.60f to 0.70f,
-        1f to 0.95f,
+    internal val FootCurve: List<Pair<Float, Float>> = smooth(
+        listOf(
+            0f to 0f,
+            0.45f to 0f,
+            0.60f to 0.70f,
+            1f to 0.95f,
+        ),
+    )
+
+    /**
+     * The foot of a Continue watching card, which carries only a progress pill on its art (the
+     * name sits under the picture): clear for the top 45 per cent, then one long ease in to 0.50
+     * of black at the bottom, just enough for the pill to read over a bright picture (user,
+     * 2026-12-07: "just enough for the visibility", "not seamless, it feels like steps"). The
+     * three anchors are joined by [smooth], so there is no corner anywhere on it. [FootCurve]
+     * reaches 0.70 within 15 per cent of the height, which is for a title drawn on the art and
+     * read as a black band here.
+     */
+    internal val ProgressFootCurve: List<Pair<Float, Float>> = smooth(
+        listOf(
+            0f to 0f,
+            0.45f to 0f,
+            0.75f to 0.14f,
+            1f to 0.50f,
+        ),
+    )
+
+    /**
+     * The one soft foot of the named scrims ([heroFoot], [detailFoot] and [cardFoot]): eight stops
+     * (position, alpha toward the ground colour) joined by [smooth], so no line shows where the
+     * fade meets the ground. The last tenth changes by no more than 0.05.
+     */
+    internal val SoftFootCurve: List<Pair<Float, Float>> = smooth(
+        listOf(
+            0f to 0f,
+            0.20f to 0.10f,
+            0.38f to 0.30f,
+            0.52f to 0.52f,
+            0.66f to 0.72f,
+            0.78f to 0.86f,
+            0.90f to 0.95f,
+            1f to 1f,
+        ),
+    )
+
+    /** Where [heroFoot] starts, as a share of the art's height. */
+    const val HERO_FOOT_START = 0.45f
+
+    /** How far past the art's foot a hero or detail foot runs, as a share of the art's height: the dots and the first row heading sit on the tail. */
+    const val FOOT_OVERHANG = 0.25f
+
+    /** The share of the art's height [detailFoot] covers, from the bottom edge up. */
+    const val DETAIL_FOOT_SHARE = 0.55f
+
+    /** The share of a 16:9 card's height [cardFoot] covers, from the bottom edge up. */
+    const val CARD_FOOT_SHARE = 0.45f
+
+    /** The most alpha [heroTop] reaches: the flat 0.55 band it replaces was darker than a light picture needs. */
+    const val HERO_TOP_CAP = 0.45f
+
+    /** The pixels a foot spans: [share] of the art plus [overhang] of it, drawn in a box that starts [share] up from the art's foot. */
+    internal fun footLength(artHeight: Float, share: Float, overhang: Float): Float = artHeight * (share + overhang)
+
+    private fun softFoot(color: Color, length: Float): Brush = Brush.verticalGradient(
+        colorStops = SoftFootCurve.map { (at, alpha) -> at to color.copy(alpha = alpha) }.toTypedArray(),
+        startY = 0f,
+        endY = length,
+    )
+
+    /**
+     * The foot of a hero's picture: draw it in a box of [heroFootLength] that starts
+     * [HERO_FOOT_START] of the way down the art, so it runs [FOOT_OVERHANG] of the art past its foot.
+     */
+    @Composable
+    @ReadOnlyComposable
+    fun heroFoot(artHeight: Float): Brush = softFoot(Tone.scrim, heroFootLength(artHeight))
+
+    /** The height of the box [heroFoot] is drawn in. */
+    fun heroFootLength(artHeight: Float): Float = footLength(artHeight, 1f - HERO_FOOT_START, FOOT_OVERHANG)
+
+    /** The foot of a detail page's art over its bottom [DETAIL_FOOT_SHARE], with the same overhang; the box is [detailFootLength] tall. */
+    @Composable
+    @ReadOnlyComposable
+    fun detailFoot(artHeight: Float): Brush = softFoot(Tone.scrim, detailFootLength(artHeight))
+
+    /** The height of the box [detailFoot] is drawn in. */
+    fun detailFootLength(artHeight: Float): Float = footLength(artHeight, DETAIL_FOOT_SHARE, FOOT_OVERHANG)
+
+    /** The foot of a 16:9 card (a logo or a text mark on it) over its bottom [CARD_FOOT_SHARE]: black, the card being all art. */
+    val cardFoot: Brush = Brush.verticalGradient(
+        colorStops = SoftFootCurve.map { (at, alpha) -> at to Color.Black.copy(alpha = alpha) }.toTypedArray(),
+    )
+
+    /** [headerTop] capped at [HERO_TOP_CAP], for a hero's top under the status bar, fixed at [height] px. */
+    fun heroTop(height: Float): Brush = Brush.verticalGradient(
+        colorStops = HeroTopCurve.map { (at, alpha) -> at to Color.Black.copy(alpha = alpha) }.toTypedArray(),
+        startY = 0f,
+        endY = height,
+    )
+
+    /**
+     * [SoftFootCurve] mirrored from top (`1f`) to bottom (`0f`), for a status-bar ground once a
+     * hero's art has scrolled away, so the bar's ground melts out with no hard line in the top 48 dp.
+     */
+    internal val StatusTopCurve: List<Pair<Float, Float>> =
+        SoftFootCurve.asReversed().map { (at, alpha) -> (1f - at) to alpha }
+
+    /** Soft status-bar ground in [color] fading smoothly to clear at [height] px. */
+    fun statusTop(color: Color, height: Float): Brush = Brush.verticalGradient(
+        colorStops = StatusTopCurve.map { (at, alpha) -> at to color.copy(alpha = alpha) }.toTypedArray(),
+        startY = 0f,
+        endY = height,
     )
 
     /**
@@ -63,14 +217,19 @@ object Scrims {
      * picture, and [Tone.onArt] at 7:1. Under the header it eases out to clear in a short step, so
      * it stops before the hero's own words below the header.
      */
-    internal val TopCurve: List<Pair<Float, Float>> = listOf(
-        0f to 0.74f,
-        0.40f to 0.70f,
-        HEADER_SHARE to 0.66f,
-        0.90f to 0.42f,
-        0.95f to 0.16f,
-        1f to 0f,
+    internal val TopCurve: List<Pair<Float, Float>> = smooth(
+        listOf(
+            0f to 0.74f,
+            0.40f to 0.70f,
+            HEADER_SHARE to 0.66f,
+            0.90f to 0.42f,
+            0.95f to 0.16f,
+            1f to 0f,
+        ),
     )
+
+    /** [TopCurve] held to [HERO_TOP_CAP]. */
+    internal val HeroTopCurve: List<Pair<Float, Float>> = TopCurve.map { (at, alpha) -> at to minOf(alpha, HERO_TOP_CAP) }
 
     /**
      * [TopCurve] down whatever it is drawn across: a header's own height stretched by
@@ -186,11 +345,17 @@ object Scrims {
  * but the top 45 per cent of every tile is no longer filled with a transparent gradient. A
  * TV stick's GPU paid for every pixel of the old full-tile rectangle on every frame.
  */
-fun Modifier.tileFootScrim(): Modifier = drawWithCache {
-    val clear = Scrims.FootCurve[1].first
+fun Modifier.tileFootScrim(): Modifier = footScrim(Scrims.FootCurve)
+
+/** [Scrims.ProgressFootCurve] over a Continue watching card's art, drawn like [tileFootScrim]. */
+fun Modifier.progressFootScrim(): Modifier = footScrim(Scrims.ProgressFootCurve)
+
+private fun Modifier.footScrim(curve: List<Pair<Float, Float>>): Modifier = drawWithCache {
+    // Where the curve stops being clear: only the band below it is drawn.
+    val clear = curve.lastOrNull { it.second == 0f }?.first ?: 0f
     val top = size.height * clear
-    // The curve's stops past the clear part, measured from where the drawn band starts.
-    val stops = Scrims.FootCurve.drop(1).map { (at, alpha) -> (at - clear) / (1f - clear) to Color.Black.copy(alpha = alpha) }.toTypedArray()
+    val stops = curve.filter { it.first >= clear }
+        .map { (at, alpha) -> (at - clear) / (1f - clear) to Color.Black.copy(alpha = alpha) }.toTypedArray()
     val brush = Brush.verticalGradient(colorStops = stops, startY = top, endY = size.height)
     onDrawBehind { drawRect(brush, topLeft = Offset(0f, top), size = Size(size.width, size.height - top)) }
 }

@@ -14,15 +14,20 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.MaterialTheme as M3
 import androidx.compose.material3.Text as M3Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import com.tmplayer.ui.theme.focusEdge
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -32,7 +37,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import com.tmplayer.ui.components.dpadLeavesField
 import com.tmplayer.ui.components.isTouch
+import com.tmplayer.ui.components.liveMessage
+import com.tmplayer.ui.components.PressIconButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.icons.TmIcons
 import com.tmplayer.ui.theme.Corner
@@ -97,9 +105,14 @@ fun PaneField(
         return
     }
 
+    // The field the remote is on says so: an accent edge, as the TV search box has. Without it a
+    // prompt opened on its field showed no focus at all (Mi TV, 2026-12-07).
+    var focused by remember { mutableStateOf(false) }
     Box(
         modifier
             .height(FIELD_HEIGHT)
+            .onFocusChanged { focused = it.hasFocus }
+            .focusEdge(focused, RoundedCornerShape(Corner.Medium))
             .clip(RoundedCornerShape(Corner.Medium))
             .background(Tone.surface)
             .padding(horizontal = 16.dp),
@@ -121,7 +134,7 @@ fun PaneField(
                 visualTransformation = visualTransformation,
                 keyboardOptions = keyboardOptions,
                 keyboardActions = keyboardActions,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().dpadLeavesField(),
                 // Placeholder and field must be stacked, not siblings: emitted flat they are laid
                 // out one after the other and the text lands off to the side.
                 decorationBox = { inner ->
@@ -142,6 +155,20 @@ fun PaneField(
 }
 
 /**
+ * What went wrong on a sign-in pane, in the danger colour and read out by a screen reader the moment
+ * it appears (a rejected code that nobody hears is a button that seems to do nothing).
+ */
+@Composable
+internal fun PaneError(error: String, modifier: Modifier = Modifier) {
+    Text(
+        error,
+        style = MaterialTheme.typography.bodyLarge,
+        color = Tone.danger,
+        modifier = modifier.liveMessage(),
+    )
+}
+
+/**
  * The arrow at the top left of a sign-in pane, on a phone.
  *
  * A phone's system Back is a gesture from the edge that plenty of people never learn, and this
@@ -152,7 +179,7 @@ fun PaneField(
 @Composable
 fun BackArrow(onBack: () -> Unit, description: String = LocalStrings.current.commonBack) {
     com.tmplayer.ui.components.IconTip(description, side = com.tmplayer.ui.components.TipSide.Below) {
-        IconButton(onClick = onBack, modifier = Modifier.size(BACK_TARGET)) {
+        PressIconButton(onClick = onBack, modifier = Modifier.size(BACK_TARGET)) {
             Icon(
                 TmIcons.ArrowBack,
                 contentDescription = description,

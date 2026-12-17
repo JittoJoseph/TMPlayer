@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +47,7 @@ import com.tmplayer.ui.browse.BrowseTab
 import com.tmplayer.ui.components.ScrollToTop
 import com.tmplayer.ui.components.FastScroller
 import com.tmplayer.ui.components.rememberToast
+import com.tmplayer.ui.components.PressOutlinedButton
 import com.tmplayer.ui.i18n.LocalStrings
 import com.tmplayer.ui.theme.Tone
 import kotlinx.coroutines.CoroutineScope
@@ -101,7 +101,14 @@ fun WatchedPage(state: ShellState, tabs: @Composable () -> Unit = {}) {
             com.tmplayer.data.HistoryEdits.removeWatchedCards(st, w, cards)
         }
     }
-    val clearAll: () -> Unit = {
+    val historyCards = historyCardCount(state)
+    // Asked first (HX59); Undo still follows the answer.
+    val clearAll = rememberClearAllConfirm(
+        count = historyCards,
+        title = s.browseClearHistoryTitle,
+        message = s.browseClearHistoryMessage(historyCards),
+        detail = s.browseClearHistoryDetail,
+    ) {
         runHistoryEdit(scope, state, undoToast, toast, { s.browseHistoryCleared }, s.browseUndo) { st, w -> com.tmplayer.data.HistoryEdits.clear(st, w) }
     }
     val gridOrder = remember(records) { records?.let { list -> daySections(list, System.currentTimeMillis()) { it.watchedAt }.sections.flatMap { it.second } }.orEmpty() }
@@ -128,9 +135,11 @@ fun WatchedPage(state: ShellState, tabs: @Composable () -> Unit = {}) {
             BrowseTab.History.heading,
             HistoryTab.Watched.blurb,
             actions = {
+                // The named lists (HX43), beside History's own lists.
+                PressOutlinedButton(onClick = { state.openLists() }) { Text(s.listsOpen) }
                 if (!records.isNullOrEmpty()) {
-                    if (!selection.active) OutlinedButton(onClick = { selection.start() }) { Text(s.browseSelect) }
-                    OutlinedButton(onClick = clearAll) { Text(s.browseClearHistory) }
+                    if (!selection.active) PressOutlinedButton(onClick = { selection.start() }) { Text(s.browseSelect) }
+                    PressOutlinedButton(onClick = clearAll) { Text(s.browseClearHistory) }
                 }
             },
         )
@@ -252,7 +261,13 @@ fun WatchLaterPage(state: ShellState, tabs: @Composable () -> Unit = {}) {
             com.tmplayer.data.HistoryEdits.removeLater(w, cards.map { it.id }, cards.size)
         }
     }
-    val clearAll: () -> Unit = {
+    // Asked first (HX59); Undo still follows the answer.
+    val clearAll = rememberClearAllConfirm(
+        count = saved?.size ?: 0,
+        title = s.browseClearWatchLaterTitle,
+        message = s.browseClearWatchLaterMessage(saved?.size ?: 0),
+        detail = s.browseClearWatchLaterDetail,
+    ) {
         runHistoryEdit(scope, state, undoToast, toast, { s.browseWatchLaterCleared }, s.browseUndo) { _, w -> com.tmplayer.data.HistoryEdits.clearLater(w) }
     }
     val gridOrder = records.orEmpty()
@@ -271,9 +286,11 @@ fun WatchLaterPage(state: ShellState, tabs: @Composable () -> Unit = {}) {
             BrowseTab.History.heading,
             HistoryTab.WatchLater.blurb,
             actions = {
+                // The named lists (HX43), beside History's own lists.
+                PressOutlinedButton(onClick = { state.openLists() }) { Text(s.listsOpen) }
                 if (!records.isNullOrEmpty()) {
-                    if (!selection.active) OutlinedButton(onClick = { selection.start() }) { Text(s.browseSelect) }
-                    OutlinedButton(onClick = clearAll) { Text(s.browseClearWatchLater) }
+                    if (!selection.active) PressOutlinedButton(onClick = { selection.start() }) { Text(s.browseSelect) }
+                    PressOutlinedButton(onClick = clearAll) { Text(s.browseClearWatchLater) }
                 }
             },
         )

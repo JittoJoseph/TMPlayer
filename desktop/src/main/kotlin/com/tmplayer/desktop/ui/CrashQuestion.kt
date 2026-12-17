@@ -1,17 +1,11 @@
 package com.tmplayer.desktop.ui
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.tmplayer.data.SettingsStore
 import com.tmplayer.desktop.DesktopCrashReports
@@ -35,10 +29,10 @@ fun CrashQuestionHost(settings: SettingsStore) {
         onSend = { always ->
             Background.scope.launch(Dispatchers.IO) {
                 if (always) {
-                    runCatching { settings.setCrashReports(true) }
-                    runCatching { DesktopCrashReports.start(true) }
+                    val _ = runCatching { settings.setCrashReports(true) }
+                    val _ = runCatching { DesktopCrashReports.start(true) }
                 }
-                runCatching { DesktopCrashReports.sendPending() }
+                val _ = runCatching { DesktopCrashReports.sendPending() }
             }
         },
         onDismiss = { DesktopCrashReports.discardPending() },
@@ -59,13 +53,7 @@ internal fun CrashQuestion(onSend: (always: Boolean) -> Unit, onDismiss: () -> U
         destructive = false,
         focusConfirm = true,
         extra = {
-            Row(
-                Modifier.fillMaxWidth().clickable { always = !always },
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Checkbox(checked = always, onCheckedChange = null)
-                Text(s.mainCrashAlways)
-            }
+            CheckRow(always, { always = it }, s.mainCrashAlways)
             // The logs as well, sent the viewer's own way: the report carries the stack, these
             // carry what led up to it.
             SendLogsActions()

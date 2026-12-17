@@ -21,6 +21,7 @@ import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import com.tmplayer.data.Accounts
 import com.tmplayer.data.Td
 import com.tmplayer.data.Thumbnails
 import com.tmplayer.ui.theme.Motion
@@ -43,6 +44,14 @@ import kotlinx.coroutines.withContext
  * chat's letter with tv-material's text and the phone and the desktop with Material 3's. Without
  * one it is the [GeneratedCover] for [cover], and with neither the frame is left as the surface.
  */
+/**
+ * True under Home's rows: a thumbnail fetched there is also kept on the disk under its stable id
+ * ([com.tmplayer.data.HomeThumbs]), so the next cold start draws it sharp at once. Elsewhere (a
+ * chat's grid, search) a kept copy is drawn when there is one, but nothing new is kept, so the
+ * cap stays for Home's pictures.
+ */
+val LocalKeepThumbnails = androidx.compose.runtime.staticCompositionLocalOf { false }
+
 @Composable
 fun MediaArt(
     miniThumbnail: ByteArray?,
@@ -55,13 +64,21 @@ fun MediaArt(
      * only its colour, number and chat initial rather than the same words twice.
      */
     showCoverTitle: Boolean = true,
+    /** Telegram's stable id of the picture ([com.tmplayer.data.MediaItem.thumbnailKey]), or empty: see [Thumbnails.full]. */
+    thumbnailKey: String = "",
     fallback: (@Composable () -> Unit)? = null,
 ) {
     // Decoded off the composition thread. One ~40 px JPEG is nothing, but a grid row scrolling into
     // view is a dozen of them in a single frame, plus a hash of each byte array to key the cache,
     // which is a dropped frame on a stick every time the list moves. Null while that is under way,
     // so the stand-in is not flashed for a frame under a picture that is about to arrive.
-    var full by remember(thumbnailFileId) { mutableStateOf(Thumbnails.peekFull(thumbnailFileId)) }
+    val profile = Accounts.stamp
+    val keep = LocalKeepThumbnails.current
+    val stable = com.tmplayer.data.HomeThumbs.validKey(thumbnailKey)
+    var full by remember(thumbnailFileId, thumbnailKey, profile) { mutableStateOf(Thumbnails.peekFull(thumbnailFileId, thumbnailKey)) }
+    // An uploader's advert on the cover ([PromoCovers]): not drawn, not decoded, not fetched. The
+    // stand-in is drawn instead, which is the generated cover wherever the caller gave one.
+    val promo = rememberIsPromoCover(miniThumbnail)
     // Not at all when the sharp thumbnail is already in memory: a tile scrolling back into view
     // would decode and hash a preview it never shows.
     var mini by remember {
@@ -71,9 +88,9 @@ fun MediaArt(
     // the message, and the effect below restarts on the array itself; the same picture is not
     // decoded and hashed again for it, nor is one decoded at all under a sharp thumbnail.
     val miniSource = remember { MiniSource() }
-    LaunchedEffect(miniThumbnail) {
+    LaunchedEffect(miniThumbnail, promo) {
         val bytes = miniThumbnail
-        if (bytes == null || bytes.isEmpty()) {
+        if (bytes == null || bytes.isEmpty() || promo) {
             if (mini == null) mini = NoMini
             return@LaunchedEffect
         }
@@ -88,13 +105,14 @@ fun MediaArt(
     // [Td.connected]: TDLib on a stick flaps often, and twenty collectors would mean the effect
     // restarting under every visible tile at once. A message with no thumbnail at all has nothing
     // to wait for.
-    LaunchedEffect(thumbnailFileId) {
-        if (thumbnailFileId <= 0) return@LaunchedEffect
-        if (full == null) full = Thumbnails.full(thumbnailFileId)
-        if (full != null) return@LaunchedEffect
+    LaunchedEffect(thumbnailFileId, thumbnailKey, promo, profile) {
+        if ((thumbnailFileId <= 0 && !stable) || promo) return@LaunchedEffect
+        if (full == null) full = Thumbnails.full(thumbnailFileId, thumbnailKey, keep)
+        // No file id yet (a tile drawn from Home's cache): nothing to wait for but the live row.
+        if (full != null || thumbnailFileId <= 0) return@LaunchedEffect
         Td.connected.collectLatest { connected ->
             if (!connected || full != null) return@collectLatest
-            full = Thumbnails.full(thumbnailFileId)
+            full = Thumbnails.full(thumbnailFileId, thumbnailKey, keep)
         }
     }
 
@@ -103,7 +121,7 @@ fun MediaArt(
     // Where a television or a Lighter picture draws by hand ([DrawnPicture]) the surface under it
     // is left out, which on a television was one more fill of every tile on screen, every frame.
     val drawn = Motion.television || Thumbnails.light
-    val shown: Any? = full ?: mini?.bitmap ?: if (mini == null) null else Missing
+    val shown: Any? = if (promo) Missing else full ?: mini?.bitmap ?: if (mini == null) null else Missing
     Box(
         modifier.then(if (drawn && shown is ImageBitmap) Modifier else Modifier.background(Tone.surface)),
         contentAlignment = Alignment.Center,

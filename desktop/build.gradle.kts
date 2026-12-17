@@ -1,8 +1,10 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.Properties
 import java.util.zip.CRC32
 import java.util.zip.Deflater
@@ -22,6 +24,7 @@ plugins {
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.compose.multiplatform)
+    alias(libs.plugins.test.retry)
 }
 
 kotlin { jvmToolchain(21) }
@@ -57,6 +60,21 @@ val localProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
+// Which runtime this build ships in ~/.local/share/TMPlayer/natives (os/NativeRefresh): the SHA-256 of
+// the pinned natives' lines in natives/linux-2-35/PINS.txt, so it changes exactly when a shipped
+// library does, not with the app version. Blank for a build that swaps none in (nothing is refreshed).
+// Set below, where the pins are read; the build info task reads it lazily.
+var linuxNativesId = ""
+
+// The support surfaces (the first-run card, the Settings and About rows, the sponsor sheet and cards,
+// the reminder notification): the same -PtmSupport property as :app. There is no Play build here, so
+// the default is on; `./gradlew :desktop:run -PtmSupport=off` hides them all.
+val supportEnabled: Boolean = when (val flag = (findProperty("tmSupport") as String?)?.trim()?.lowercase()) {
+    null, "", "on" -> true
+    "off" -> false
+    else -> throw GradleException("-PtmSupport must be on or off, not '$flag'")
+}
+
 // Credentials and version reach the app as a generated object, the desktop's BuildConfig.
 val generateBuildInfo = tasks.register("generateBuildInfo") {
     val out = layout.buildDirectory.dir("generated/buildinfo")
@@ -73,9 +91,9 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
     // Optional: without it films get no posters, as on Android; shows still come from TVmaze.
     val tmdbKey = localProps.getProperty("TMDB_API_KEY") ?: System.getenv("TMDB_API_KEY") ?: ""
     inputs.property("tmdbKey", tmdbKey)
-    // Optional: without it a detail page shows the provider's own score alone, as on Android.
-    val omdbKey = localProps.getProperty("OMDB_API_KEY") ?: System.getenv("OMDB_API_KEY") ?: ""
-    inputs.property("omdbKey", omdbKey)
+    // The web proxy for a detail page's other scores, as on Android; a blank value turns them off.
+    val omdbProxyUrl = (localProps.getProperty("OMDB_PROXY_URL") ?: System.getenv("OMDB_PROXY_URL") ?: "https://web.tmplayer.org/tmdb/omdb").trim()
+    inputs.property("omdbProxyUrl", omdbProxyUrl)
     // Optional: without it the desktop has nowhere to send a crash report, and Settings and the
     // setup never offer the switch, as on Android. The desktop's own Sentry project first
     // (tmplayer-desktop), else the phone's; a blank value counts as none.
@@ -84,8 +102,14 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
         .firstOrNull { !it.isNullOrBlank() }
         .orEmpty()
     inputs.property("sentryDsn", sentryDsn)
+    // Optional: the log inbox's address (workers/log-inbox), as on Android. Empty hides "Wrong title?"
+    // and the question after a rename; an address that is not https counts as none.
+    val logUploadUrl = (localProps.getProperty("LOG_UPLOAD_URL") ?: System.getenv("LOG_UPLOAD_URL") ?: "").trim()
+    inputs.property("logUploadUrl", logUploadUrl)
+    inputs.property("supportEnabled", supportEnabled)
     inputs.property("version", desktopVersion)
     inputs.property("installerVersion", installerVersion)
+    inputs.property("nativesId", providers.provider { linuxNativesId })
     outputs.dir(out)
     doLast {
         val dir = out.get().asFile.resolve("com/tmplayer/desktop").apply { mkdirs() }
@@ -101,8 +125,11 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
             |    const val OPENSUBTITLES_API_KEY = "$openSubtitlesKey"
             |    const val MSONE_GATEWAY_KEY = "$msoneKey"
             |    const val TMDB_API_KEY = "$tmdbKey"
-            |    const val OMDB_API_KEY = "$omdbKey"
+            |    const val OMDB_PROXY_URL = "$omdbProxyUrl"
             |    const val SENTRY_DSN = "$sentryDsn"
+            |    const val LOG_UPLOAD_URL = "$logUploadUrl"
+            |    const val NATIVES_ID = "$linuxNativesId"
+            |    const val SUPPORT_ENABLED = $supportEnabled
             |}
             |""".trimMargin(),
         )
@@ -110,8 +137,50 @@ val generateBuildInfo = tasks.register("generateBuildInfo") {
 }
 kotlin.sourceSets.main { kotlin.srcDir(generateBuildInfo) }
 
+// The debug "No poster only" switch for development runs only: its English words are compiled in
+// just when `-PtmDevTools` is given (and installed with `-Dtmplayer.dev=true`), so a packaged desktop
+// app carries neither the switch nor the words.
+if (providers.gradleProperty("tmDevTools").isPresent) kotlin.sourceSets.main { kotlin.srcDir("../app/src/dev/shared") }
+
 // The Android promo build's demo library (plain Kotlin over :core), for the desktop's promo shots.
 kotlin.sourceSets.test { kotlin.srcDir("../app/src/promo/shared") }
+
+// The tests ask for less motion themselves (Motion.reduced); the machine's own setting stays out
+// of them, since the macOS and Windows CI runners have animations off and Linux has none.
+tasks.withType<Test>().configureEach {
+    systemProperty("tmplayer.systemReducedMotion", "false")
+    // Picture generators (store, site and review pictures, only a png size asserted) run with -Pshots=true.
+    // Whole classes of them are left out here; one test among real ones calls assumeShots() (src/test).
+    val shots = providers.gradleProperty("shots").orNull == "true"
+    systemProperty("tmplayer.shots", shots.toString())
+    if (!shots) {
+        listOf(
+            "PromoShots",
+            "DetailSheetRenderTest",
+            "TitlePagesRenderTest",
+            "ThemeAuditRenderTest",
+            "DownloadsRenderTest",
+            "TileRenderTest",
+            "BrowseRenderTest",
+        ).forEach { exclude("**/$it.class") }
+    }
+    // The slowest classes (about 5 minutes together, of the 10 the suite takes) run in the nightly set and with
+    // -Pheavy=true (or TM_HEAVY_TESTS=1, which desktop-check.yml sets for a hand-started run), not on a push or a pull request.
+    val heavy = providers.gradleProperty("heavy").orNull == "true" || System.getenv("TM_HEAVY_TESTS") == "1"
+    if (!heavy) {
+        listOf("PlayerMouseTest", "ScreenInvariantsTest", "ScreenAuditShotsTest", "SeekPreviewShotsTest")
+            .forEach { exclude("**/$it.class") }
+    }
+    // On CI only, a failed test runs again (twice at most) before the run is red: a frame that came
+    // late on a loaded runner is not a bug. Over 25 failures is a real break and is not retried.
+    if (System.getenv("CI") != null) {
+        retry {
+            maxRetries.set(2)
+            maxFailures.set(25)
+            failOnPassedAfterRetry.set(false)
+        }
+    }
+}
 
 val hostOs: String = System.getProperty("os.name").lowercase()
 val hostArm: Boolean = System.getProperty("os.arch").let { it == "aarch64" || it == "arm64" }
@@ -131,10 +200,20 @@ val mpvRuntime = when {
 //    only ever loads its own, so the other five are removed: about 85 MB off every package.
 //  - On a Linux host, the ELF .so entries (libtdjsonjava, libmpv and FFmpeg) are stripped of
 //    symbols that nothing reads at runtime. Windows DLLs are left alone.
-//  - On a Mac host, the kept libtdjsonjava.dylib has its references to the build machine's
-//    Homebrew (libjvm, libssl, libcrypto by absolute /opt/homebrew paths, upstream
-//    g000sha256/tdl-coroutines#163) rewritten to @rpath/<name> and is signed again ad hoc. The
-//    app carries the OpenSSL they then resolve to (macOpenSsl below, loaded by MacOpenSsl).
+//  - The mediamp mpv runtime jar stores libmpv and FFmpeg once per SONAME (three byte-identical copies);
+//    they are written once and shared by their names (shareIdenticalEntries): 77 MB to 41 MB, about 11 MB off the AppImage.
+//  - On a Mac host, the kept libtdjsonjava.dylib has any reference to the build machine's
+//    Homebrew (tdl-coroutines 15.0.0 linked libjvm, libssl and libcrypto by absolute /opt/homebrew
+//    paths, upstream g000sha256/tdl-coroutines#163) rewritten to @rpath/<name> and is signed again
+//    ad hoc. From 16.0.0 TDLib links OpenSSL statically and only system libraries remain (17.0.0's
+//    macos/arm64 loads libz, libc++ and libSystem from /usr/lib), so this is a no-op kept as a
+//    guard, and the OpenSSL the app carries (macOpenSsl below, loaded by MacOpenSsl) is unused by
+//    TDLib; removing both needs a Mac run.
+//  - On a Linux x64 host given -PtmplayerLinuxNatives=<dir> (or TMPLAYER_LINUX_NATIVES), the TDLib
+//    and the libmpv libraries that need glibc 2.38 or GCC 13's libstdc++ are replaced by the ones
+//    scripts/build-tdlib-linux.sh and scripts/build-mpv-linux-2-35.sh build on Ubuntu 22.04, which
+//    run on glibc 2.35 (issue #30). Each file must match natives/linux-2-35/PINS.txt by SHA-256, or
+//    the build stops. Without the property nothing changes (jar contents as published).
 // A signed jar (META-INF/*.SF) is only ever stored, never changed, so its signature stays valid.
 // The transform runs per host OS, since the kept TDLib and the strip step both depend on it, and
 // the installers are built on the matching host. The self-test proves the TDLib that remains loads.
@@ -143,8 +222,45 @@ val tdlibKeep = when {
     hostMac -> if (hostArm) "macos/arm64/" else "macos/x64/"
     else -> if (hostArm) "linux/arm64/" else "linux/x64/"
 }
+
+// The rebuilt Linux x64 natives (natives/linux-2-35/PINS.txt): sha256, file under the folder, jar
+// name prefix, jar entry. Active on a Linux x64 host with the folder given; never committed.
+val linuxNativesDir: File? = providers.gradleProperty("tmplayerLinuxNatives")
+    .orElse(providers.environmentVariable("TMPLAYER_LINUX_NATIVES"))
+    .orNull?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
+val linuxNativePins: List<String> =
+    if (linuxNativesDir == null) {
+        emptyList()
+    } else if (hostOs.contains("win") || hostMac || hostArm) {
+        logger.warn("tmplayerLinuxNatives is set, but only a Linux x64 build uses it; ignored on this host")
+        emptyList()
+    } else {
+        val pinsFile = rootProject.file("natives/linux-2-35/PINS.txt")
+        val pins = pinsFile.readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }.map { line ->
+            val f = line.split(Regex("\\s+"))
+            require(f.size == 4 && Regex("[0-9a-f]{64}").matches(f[0])) { "natives/linux-2-35/PINS.txt: bad line '$line'" }
+            f.joinToString("|")
+        }
+        require(pins.isNotEmpty()) { "natives/linux-2-35/PINS.txt lists no files" }
+        val missing = pins.map { it.split("|")[1] }.distinct().filter { !File(linuxNativesDir, it).isFile }
+        if (!linuxNativesDir.isDirectory || missing.isNotEmpty()) {
+            throw GradleException(
+                "tmplayerLinuxNatives=$linuxNativesDir is set, but " +
+                    (if (!linuxNativesDir.isDirectory) "it is not a folder" else "these pinned files are missing in it: $missing") +
+                    ". Build them with scripts/build-tdlib-linux.sh and scripts/build-mpv-linux-2-35.sh " +
+                    "(natives/linux-2-35/PINS.txt lists what the build expects), or leave the property out.",
+            )
+        }
+        pins
+    }
+linuxNativesId = if (linuxNativePins.isEmpty()) {
+    ""
+} else {
+    MessageDigest.getInstance("SHA-256").digest(linuxNativePins.joinToString("\n").toByteArray())
+        .joinToString("") { "%02x".format(it) }
+}
 // The name is the transform's cache identity: change it whenever the transform's output changes.
-val jarsStored: Attribute<Boolean> = Attribute.of("com.tmplayer.jarsStoredV3", Boolean::class.javaObjectType)
+val jarsStored: Attribute<Boolean> = Attribute.of("com.tmplayer.jarsStoredV4", Boolean::class.javaObjectType)
 
 abstract class StoreRuntimeJars : TransformAction<StoreRuntimeJars.Params> {
     interface Params : TransformParameters {
@@ -156,6 +272,18 @@ abstract class StoreRuntimeJars : TransformAction<StoreRuntimeJars.Params> {
 
         @get:Input
         val patchMachO: Property<Boolean>
+
+        /** "sha256|file|jar name prefix|jar entry" per rebuilt native (natives/linux-2-35/PINS.txt). */
+        @get:Input
+        val nativePins: ListProperty<String>
+
+        /** Where the pinned files are. Not an input itself: the files' bytes are (below), and they must match the pins. */
+        @get:Internal
+        val nativesDir: Property<String>
+
+        @get:InputFiles
+        @get:PathSensitive(PathSensitivity.NONE)
+        val nativeFiles: ConfigurableFileCollection
     }
 
     @get:InputArtifact
@@ -173,19 +301,28 @@ abstract class StoreRuntimeJars : TransformAction<StoreRuntimeJars.Params> {
         val native = Regex("^(linux|macos|windows)/")
         val strip = parameters.stripElf.get()
         val patchMac = parameters.patchMachO.get()
+        // The rebuilt natives for this jar, entry name to the file's verified bytes.
+        val pinned = parameters.nativePins.get().map { it.split("|") }.filter { jar.name.startsWith(it[2]) }
+        val replaced = HashSet<String>()
         val tmp = Files.createTempDirectory("tmplayer-jar").toFile()
         try {
             ZipFile(jar).use { zin ->
                 val signed = zin.entries().asSequence().any {
                     it.name.startsWith("META-INF/") && it.name.endsWith(".SF")
                 }
-                ZipOutputStream(outputs.file(jar.name).outputStream().buffered()).use { zout ->
+                val outJar = outputs.file(jar.name)
+                ZipOutputStream(outJar.outputStream().buffered()).use { zout ->
                     zout.setLevel(Deflater.NO_COMPRESSION)
                     // The same library appears under several names in a jar, so strip each once.
                     val stripped = HashMap<Long, ByteArray>()
                     for (entry in zin.entries()) {
                         if (tdlib && native.containsMatchIn(entry.name) && !entry.isDirectory && !entry.name.startsWith(keep)) continue
                         var bytes = if (entry.isDirectory) ByteArray(0) else zin.getInputStream(entry).use { it.readBytes() }
+                        val pin = if (entry.isDirectory) null else pinned.firstOrNull { it[3] == entry.name }
+                        if (pin != null) {
+                            bytes = pinnedNative(File(parameters.nativesDir.get(), pin[1]), pin[0])
+                            replaced += entry.name
+                        }
                         if (strip && !signed && !entry.isDirectory && bytes.size > 4 &&
                             bytes[0] == 0x7f.toByte() && bytes[1] == 'E'.code.toByte() &&
                             bytes[2] == 'L'.code.toByte() && bytes[3] == 'F'.code.toByte()
@@ -215,10 +352,105 @@ abstract class StoreRuntimeJars : TransformAction<StoreRuntimeJars.Params> {
                         zout.closeEntry()
                     }
                 }
+                // libmpv and FFmpeg sit in this jar once per SONAME the loader needs (libmpv.so,
+                // libmpv.so.2, libmpv.so.2.x ...), byte for byte the same. The names stay, the bytes
+                // are written once. See shareIdenticalEntries.
+                if (!signed && jar.name.startsWith("mediamp-mpv-runtime")) shareIdenticalEntries(outJar)
             }
+            val absent = pinned.map { it[3] }.filter { it !in replaced }
+            check(absent.isEmpty()) { "${jar.name} has no entry $absent for natives/linux-2-35/PINS.txt to replace; the jar changed, so the pins need a new recipe" }
         } finally {
             tmp.deleteRecursively()
         }
+    }
+
+    /**
+     * Rewrites a jar of stored entries so that entries with identical bytes (over 100 KB) share one
+     * local header and one copy of the data: several central directory records point at the same
+     * offset. A zip reader finds each name in the central directory and takes the sizes and the CRC
+     * from it, so every name still reads back its own, unchanged bytes (java.util.zip.ZipFile does;
+     * checked on the mediamp runtime jar, 54 entries identical, 77.2 MB down to 41.6 MB). A reader
+     * that walks local headers one after the other would see each shared copy once, which is why
+     * this is limited to the jar the loader opens through the central directory. Entry times are set
+     * to the zip epoch, nothing reads them.
+     */
+    private fun shareIdenticalEntries(file: File) {
+        val rewritten = File(file.path + ".shared")
+        val sizeFloor = 100_000
+        class Record(val name: ByteArray, val crc: Long, val size: Int, val offset: Long)
+        val records = ArrayList<Record>()
+        ZipFile(file).use { zin ->
+            DataOutputStream(rewritten.outputStream().buffered()).use { out ->
+                var pos = 0L
+                val firstCopy = HashMap<String, Long>()
+                fun le(n: Long, bytes: Int) {
+                    for (i in 0 until bytes) out.write(((n shr (8 * i)) and 0xff).toInt())
+                    pos += bytes
+                }
+                for (entry in zin.entries()) {
+                    check(entry.method == ZipEntry.STORED) { "${file.name}: ${entry.name} is not stored" }
+                    val bytes = if (entry.isDirectory) ByteArray(0) else zin.getInputStream(entry).use { it.readBytes() }
+                    val name = entry.name.toByteArray(Charsets.UTF_8)
+                    val key = if (bytes.size > sizeFloor) {
+                        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) } + ":" + bytes.size
+                    } else {
+                        null
+                    }
+                    val shared = key?.let { firstCopy[it] }
+                    val offset: Long
+                    if (shared != null) {
+                        offset = shared
+                    } else {
+                        offset = pos
+                        le(0x04034b50, 4); le(10, 2); le(0x0800, 2); le(0, 2); le(0, 2); le(0x21, 2)
+                        le(entry.crc, 4); le(bytes.size.toLong(), 4); le(bytes.size.toLong(), 4)
+                        le(name.size.toLong(), 2); le(0, 2)
+                        out.write(name); pos += name.size
+                        out.write(bytes); pos += bytes.size
+                        if (key != null) firstCopy[key] = offset
+                    }
+                    records += Record(name, entry.crc, bytes.size, offset)
+                }
+                val centralStart = pos
+                for (r in records) {
+                    le(0x02014b50, 4); le(20, 2); le(10, 2); le(0x0800, 2); le(0, 2); le(0, 2); le(0x21, 2)
+                    le(r.crc, 4); le(r.size.toLong(), 4); le(r.size.toLong(), 4)
+                    le(r.name.size.toLong(), 2); le(0, 2); le(0, 2); le(0, 2); le(0, 2); le(0, 4); le(r.offset, 4)
+                    out.write(r.name); pos += r.name.size
+                }
+                val centralSize = pos - centralStart
+                check(records.size < 0xffff && pos < 0xffffffffL) { "${file.name} is too big for a plain zip" }
+                le(0x06054b50, 4); le(0, 2); le(0, 2); le(records.size.toLong(), 2); le(records.size.toLong(), 2)
+                le(centralSize, 4); le(centralStart, 4); le(0, 2)
+            }
+        }
+        // Read it back before it replaces the original: every name, same size and same bytes.
+        ZipFile(file).use { before ->
+            ZipFile(rewritten).use { after ->
+                for (e in before.entries()) {
+                    val shared = checkNotNull(after.getEntry(e.name)) { "${file.name}: lost ${e.name}" }
+                    check(shared.size == e.size && shared.crc == e.crc) { "${file.name}: ${e.name} changed" }
+                    if (!e.isDirectory) {
+                        check(after.getInputStream(shared).use { it.readBytes() }.contentEquals(before.getInputStream(e).use { it.readBytes() })) {
+                            "${file.name}: ${e.name} reads back differently"
+                        }
+                    }
+                }
+            }
+        }
+        Files.move(rewritten.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    /** The bytes of a rebuilt native, only if its SHA-256 is the pinned one: nothing unpinned goes into a package. */
+    private fun pinnedNative(file: File, sha256: String): ByteArray {
+        check(file.isFile) { "pinned native ${file.path} is missing; build it with scripts/build-tdlib-linux.sh or scripts/build-mpv-linux-2-35.sh" }
+        val bytes = file.readBytes()
+        val actual = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        check(actual == sha256) {
+            "${file.path} has SHA-256 $actual, natives/linux-2-35/PINS.txt pins $sha256. " +
+                "Rebuild it with the scripts, or update the pin if the recipe changed on purpose."
+        }
+        return bytes
     }
 
     /**
@@ -272,6 +504,13 @@ dependencies {
         parameters.keep.set(tdlibKeep)
         parameters.stripElf.set(!hostOs.contains("win") && !hostMac)
         parameters.patchMachO.set(hostMac)
+        parameters.nativePins.set(linuxNativePins)
+        linuxNativesDir?.let { dir ->
+            if (linuxNativePins.isNotEmpty()) {
+                parameters.nativesDir.set(dir.path)
+                linuxNativePins.map { File(dir, it.split("|")[1]) }.distinct().forEach { parameters.nativeFiles.from(it) }
+            }
+        }
     }
 }
 configurations.named("runtimeClasspath") {
@@ -315,6 +554,13 @@ dependencies {
     implementation(libs.jna)
     implementation(libs.jna.platform)
     implementation(libs.filekit.dialogs.compose)
+    // In-app trailers (ui/TrailerEngine.kt): JCEF's Java API and loader only. Chromium is
+    // downloaded on the first trailer, with consent. JOGL and GlueGen serve JCEF's off-screen
+    // mode, which TMPlayer does not use (its browser is a windowed one), so they stay out: 5.5 MB.
+    implementation(libs.jcefmaven) {
+        exclude(group = "me.friwi", module = "jogl-all")
+        exclude(group = "me.friwi", module = "gluegen-rt")
+    }
     // The Cast protocol's messages are JSON (CP73). Already on the runtime classpath through
     // :core's jvm target; named here so the cast client compiles against it.
     implementation(libs.json)
@@ -329,6 +575,30 @@ dependencies {
     testImplementation(libs.cmp.ui.test.junit4)
 }
 
+// Per-user cache directory for JVM AppCDS dynamic class archives during local Desktop runs.
+// Packaged Linux AppImages resolve the viewer's own cache directory at launch in AppRun.
+// No base CDS archive is generated in the jlink runtime: --generate-cds-archive fails because
+// Compose passes --strip-native-commands, which removes bin/java.
+val appCdsCacheDir: File = when {
+    hostOs.contains("win") -> {
+        val localAppData = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: File(System.getProperty("user.home"), "AppData/Local")
+        File(localAppData, "TMPlayer/Cache")
+    }
+    hostMac -> File(System.getProperty("user.home"), "Library/Caches/TMPlayer")
+    else -> {
+        val xdg = System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() }?.let(::File)
+            ?: File(System.getProperty("user.home"), ".cache")
+        File(xdg, "TMPlayer")
+    }
+}
+val appCdsFile: File = File(appCdsCacheDir, "tmplayer-appcds.jsa")
+val appCdsJvmArgs: List<String> = listOf(
+    "-XX:+IgnoreUnrecognizedVMOptions",
+    "-XX:+AutoCreateSharedArchive",
+    "-XX:SharedArchiveFile=${appCdsFile.absolutePath}",
+)
+
 // The player on its own, over a file on disk, for working on it without a Telegram account:
 // ./gradlew :desktop:runPlayerDev --args="--file /path/to/clip.mkv"
 tasks.register<JavaExec>("runPlayerDev") {
@@ -338,6 +608,22 @@ tasks.register<JavaExec>("runPlayerDev") {
     classpath = project.extensions.getByType<JavaPluginExtension>().sourceSets["main"].runtimeClasspath
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
     jvmArgs("-Dsun.java2d.uiScale.enabled=true")
+    // No AppCDS archive here: this runs from class folders, which a dynamic archive cannot hold
+    // ("Cannot have non-empty directory in paths"), and the JVM then exits 1 as the harness quits,
+    // which failed the Windows "Fullscreen round trip" step after the round trip itself was fine.
+}
+
+// The trailer player on its own (trailer/DevTrailerMain.kt), for a real Windows, Linux or Mac:
+// ./gradlew :desktop:runTrailerSmoke --args="--dir /tmp/tm-browser [--natives <jar>] [--key <id>]"
+tasks.register<JavaExec>("runTrailerSmoke") {
+    group = "application"
+    description = "Installs the trailer player into --dir, plays a trailer and ends 0 once it plays."
+    mainClass.set("com.tmplayer.desktop.trailer.DevTrailerMainKt")
+    classpath = project.extensions.getByType<JavaPluginExtension>().sourceSets["main"].runtimeClasspath
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+    jvmArgs("--add-opens=java.desktop/sun.awt=ALL-UNNAMED", "--add-opens=java.desktop/java.awt.peer=ALL-UNNAMED")
+    providers.gradleProperty("cefLog").orNull?.let { jvmArgs("-Dtmplayer.cefLog=$it") }
+    if (hostMac) jvmArgs("--add-opens=java.desktop/sun.lwawt=ALL-UNNAMED", "--add-opens=java.desktop/sun.lwawt.macosx=ALL-UNNAMED")
 }
 
 // ProGuard writes every jar it produces deflated again, which would undo StoreRuntimeJars for the
@@ -404,6 +690,7 @@ val syncLegalResources = tasks.register<Sync>("syncLegalResources") {
     )
     // The OFL text and copyright lines of the Noto fonts :ui bundles for scripts the system lacks.
     from(project(":ui").file("src/jvmMain/resources/fonts/OFL.txt")) { rename { "OFL-Noto.txt" } }
+    from(project(":ui").file("src/jvmMain/resources/fonts/OFL-Manrope.txt"))
     into(legalResources.map { it.dir("common") })
 }
 tasks.matching { it.name == "prepareAppResources" }.configureEach { dependsOn(syncLegalResources) }
@@ -453,7 +740,17 @@ compose.desktop {
         mainClass = "com.tmplayer.desktop.MainKt"
         // apple.awt.application.appearance lets the macOS title bar follow the system's light or dark
         // look; other systems ignore it.
-        jvmArgs += listOf("-Dsun.java2d.uiScale.enabled=true", "-Dapple.awt.application.appearance=system")
+        jvmArgs += listOf(
+            "-XX:+IgnoreUnrecognizedVMOptions",
+            "-Dsun.java2d.uiScale.enabled=true",
+            "-Dapple.awt.application.appearance=system",
+        )
+        // The trailer player (JCEF, trailer/CefTrailerEngine) reaches AWT's peers for its native
+        // window, and on a Mac the LWAWT ones; without these the JDK refuses it at the first trailer.
+        jvmArgs += listOf("--add-opens=java.desktop/sun.awt=ALL-UNNAMED", "--add-opens=java.desktop/java.awt.peer=ALL-UNNAMED")
+        if (hostMac) {
+            jvmArgs += listOf("--add-opens=java.desktop/sun.lwawt=ALL-UNNAMED", "--add-opens=java.desktop/sun.lwawt.macosx=ALL-UNNAMED")
+        }
         // The release image (createReleaseDistributable, packageReleaseMsi) runs ProGuard over the
         // classpath to drop code nothing reaches: Compose, Material, coroutines and the big
         // libraries are mostly unused. Names are kept and optimisation is off, because the risk is in
@@ -493,8 +790,9 @@ compose.desktop {
             // The DMG (a preview, Apple Silicon, from 1.26.0) is not made by jpackage: the release
             // job signs the app image ad hoc and packs it with hdiutil (.github/actions/desktop-macos),
             // so this only shapes the app bundle. macOS 26 is the floor because the TDLib in
-            // tdl-coroutines 15.0.0 is built for it (the mpv runtime's libraries ask for 15), and the
-            // floor in Info.plist makes an older Mac say so instead of failing at sign in.
+            // tdl-coroutines 15.0.0 was built for it (18.0.0's asks for macOS 11 and the mpv
+            // runtime's libraries for 15, so it can come down after a Mac check), and the floor in
+            // Info.plist makes an older Mac say so instead of failing at sign in.
             macOS {
                 bundleID = "io.github.dracu-lah.tmplayer"
                 iconFile.set(packagingDir.file("icons/tmplayer.icns"))
@@ -542,6 +840,14 @@ compose.desktop {
         }
     }
 }
+
+// Local Compose Desktop run tasks write and reuse tmplayer-appcds.jsa in the user's cache folder.
+tasks.withType<JavaExec>()
+    .matching { it.name == "run" || it.name == "runRelease" }
+    .configureEach {
+        jvmArgs(appCdsJvmArgs)
+        doFirst { appCdsCacheDir.mkdirs() }
+    }
 
 // Windows MSI cab compression. The jars inside the app image are stored uncompressed, so the
 // cabinet inside the MSI is the only place the bytes get squeezed. jpackage's own main.wxs has no

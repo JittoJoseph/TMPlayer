@@ -24,20 +24,37 @@ data class SeriesEpisode(
      * "S01E01E02" file for episode two. Watching one counts as watching this episode.
      */
     val alsoIn: List<MediaItem> = emptyList(),
+    /** Which half of a split episode this is (1 for "E06a", 2 for "E06b"); 0 for a whole episode. */
+    val part: Int = 0,
 ) {
     /** Watched when any copy is, or any file of several episodes that holds it. */
     fun watched(finished: (MediaItem) -> Boolean): Boolean = copies.any(finished) || alsoIn.any(finished)
 
     /** "S01E02"; a release with no season of its own counts as season one. */
     val code: String
-        get() = "S${season.toString().padStart(2, '0')}E${episode.toString().padStart(2, '0')}"
+        get() = "S${season.toString().padStart(2, '0')}E${episode.toString().padStart(2, '0')}" + partLetter
+
+    /** "a" for the first half of a split episode, "b" for the second; empty for a whole one. */
+    val partLetter: String
+        get() = if (part > 0) ('a' + (part - 1)).toString() else ""
 
     /** The same episode, whichever copy each of the two stands for. */
-    fun sameAs(other: SeriesEpisode): Boolean = season == other.season && episode == other.episode
+    fun sameAs(other: SeriesEpisode): Boolean = season == other.season && episode == other.episode && part == other.part
 }
 
 /** One season's episodes, in watching order. */
 data class SeriesSeason(val number: Int, val episodes: List<SeriesEpisode>)
+
+/**
+ * A season, or several, posted as one file ("Harbour Notes Season 2 Complete 1080p"): not an
+ * episode, so it is never counted, never "up next" and never in the episode list's numbering.
+ * The show's page lists it under [season] as one row that plays the file.
+ *
+ * [seasonEnd] is the last season of a span pack ("S01-S03"), null for a pack of one season.
+ */
+data class SeriesPack(val item: MediaItem, val season: Int, val seasonEnd: Int? = null) {
+    val key: String get() = "pack-${item.id}"
+}
 
 /**
  * Every file in a chat that belongs to one show, grouped by season.
@@ -45,13 +62,22 @@ data class SeriesSeason(val number: Int, val episodes: List<SeriesEpisode>)
  * [key] is what the files were grouped on and stays stable while pages load, so a list can key
  * the tile on it. [title] is the show's name as the first of its files wrote it.
  */
-data class Series(val key: String, val title: String, val seasons: List<SeriesSeason>) {
+data class Series(
+    val key: String,
+    val title: String,
+    val seasons: List<SeriesSeason>,
+    /** Whole-season files of the show ([SeriesPack]), by season then newest first; none for most shows. */
+    val packs: List<SeriesPack> = emptyList(),
+) {
     val episodes: List<SeriesEpisode> get() = seasons.flatMap { it.episodes }
     val episodeCount: Int get() = seasons.sumOf { it.episodes.size }
 
     /** The newest upload in the show, for the tile's picture: it is what was posted last. */
     val cover: MediaItem get() = episodes.maxBy { it.item.date }.item
 }
+
+/** One question about a show for the providers: a file name to read, and the caption that goes with it. */
+data class SeriesAsk(val name: String, val caption: String?)
 
 /** One thing in a chat's listing once series are folded together: a show, or a file on its own. */
 sealed interface ShelfEntry {
@@ -142,17 +168,77 @@ object SeriesShelf {
         item: MediaItem,
         corrections: Map<String, VideoCorrection> = VideoCorrections.current,
         name: ParsedName = episodeOf(item, corrections),
+        spelling: Boolean = false,
     ): String? {
         if (corrections[item.id]?.separate == true || name.extra != null) return null
         // One byte piece of a cut video is no video at all, so never a copy of one; the video the
         // pieces make ([SplitPieces.join]) is keyed as any other.
         if (item.splitPiece?.certain == true && item.pieces.isEmpty()) return null
-        filmKeyOf(item, name)?.let { return it }
-        val key = name.titleKey.ifEmpty { return null }
+        filmKeyOf(item, name, spelling)?.let { return it }
+        // An episode's key keeps the title as it is spelt: its twins are joined as a show ([spellingTwins]), not as copies.
+        val key = foldAccents(name.titleKey).ifEmpty { return null }
         name.airDate?.let { return "date:$key|$it" }
         val episode = name.episode ?: return null
         return "episode:$key|${name.season ?: 1}|$episode"
     }
+
+    /**
+     * The key of the full-name sibling of each file whose name Telegram cut (the file id to the key).
+     * Telegram keeps 64 characters of a file name, and a cut that lands before the year ("... Cut
+     * (201") leaves a name with no year, which keyed as another film from its own full copy. A
+     * name of [CUT_MIN] to [CUT_MAX] characters that has no dated key of its own and that begins
+     * another name of the same chat, which is longer and whose keys (all of them, so the same film)
+     * are dated, takes that key. Two different films behind one cut ("... (2019)" and "... (2018)")
+     * are no sibling, so the cut joins neither; a name in another chat never counts. Files are
+     * sorted and searched by prefix, so a chat of thousands costs a sort, not a pass per cut name.
+     *
+     * @param keyOf the key a file would have ([candidateKey]); a file with a dated one is never a cut.
+     * @param eligible false for a file the viewer set apart or an extra: never joined.
+     */
+    internal fun cutSiblingKeys(
+        items: List<MediaItem>,
+        eligible: (MediaItem) -> Boolean,
+        keyOf: (MediaItem) -> String?,
+    ): Map<String, String> {
+        if (items.size < 2) return emptyMap()
+        val out = HashMap<String, String>()
+        for (chat in items.groupBy { it.chatId }.values) {
+            val cuts = chat.filter { it.fileName.length in CUT_MIN..CUT_MAX && eligible(it) }
+            if (cuts.isEmpty()) continue
+            val sorted = chat.filter { it.fileName.length > CUT_MIN && eligible(it) }
+                .map { it.fileName.lowercase() to it }
+                .sortedBy { it.first }
+            for (cut in cuts) {
+                val own = keyOf(cut)
+                // A name that holds its year is whole: nothing to join.
+                if (own != null && !own.endsWith("|")) continue
+                val prefix = cut.fileName.lowercase()
+                var low = 0
+                var high = sorted.size
+                while (low < high) {
+                    val mid = (low + high) ushr 1
+                    if (sorted[mid].first < prefix) low = mid + 1 else high = mid
+                }
+                var key: String? = null
+                var ambiguous = false
+                var at = low
+                while (at < sorted.size && sorted[at].first.startsWith(prefix)) {
+                    val (name, other) = sorted[at++]
+                    if (name.length <= prefix.length || other.id == cut.id) continue
+                    val k = keyOf(other)
+                    if (k == null || k.endsWith("|") || k.startsWith("episode:") || k.startsWith("date:")) { ambiguous = true; break }
+                    if (key != null && key != k) { ambiguous = true; break }
+                    key = k
+                }
+                if (!ambiguous && key != null) out[cut.id] = key
+            }
+        }
+        return out
+    }
+
+    /** The shortest and the longest name Telegram leaves of a cut file name: 64 characters, a little less where trailing space went. */
+    private const val CUT_MIN = 60
+    private const val CUT_MAX = 64
 
     /**
      * "harbour notes" for "Harbour.Notes", "Harbour Notes:" and "HARBOUR NOTES": the letters,
@@ -183,6 +269,44 @@ object SeriesShelf {
             }
         }
         return out.toString()
+    }
+
+    /**
+     * [key] with the accents of Latin letters taken off, for the keys that fold copies of one film
+     * ("Am\u00e9lie" and "Amelie" are one film in two names). Only film copies use it: a show's key
+     * is stored on the device ([WatchLaterRecord]) and stays as it was.
+     */
+    internal fun foldAccents(key: String): String {
+        if (key.all { it < '\u00c0' }) return key
+        val out = StringBuilder(key.length)
+        for (char in key) {
+            when {
+                char in '\u0300'..'\u036f' -> Unit
+                char < '\u00c0' -> out.append(char)
+                else -> out.append(LATIN_BASE[char] ?: char)
+            }
+        }
+        return out.toString()
+    }
+
+    private val LATIN_BASE: Map<Char, Char> = buildMap {
+        for ((base, accented) in listOf(
+            'a' to "\u00e0\u00e1\u00e2\u00e3\u00e4\u00e5\u0101\u0103\u0105",
+            'c' to "\u00e7\u0107\u010d",
+            'd' to "\u010f\u0111",
+            'e' to "\u00e8\u00e9\u00ea\u00eb\u0113\u0117\u0119\u011b",
+            'g' to "\u011f",
+            'i' to "\u00ec\u00ed\u00ee\u00ef\u012b\u0131",
+            'l' to "\u0142",
+            'n' to "\u00f1\u0144\u0148",
+            'o' to "\u00f2\u00f3\u00f4\u00f5\u00f6\u00f8\u014d\u0151",
+            'r' to "\u0159",
+            's' to "\u015b\u0161\u015f\u00df",
+            't' to "\u0165\u021b",
+            'u' to "\u00f9\u00fa\u00fb\u00fc\u016b\u016f\u0171",
+            'y' to "\u00fd\u00ff",
+            'z' to "\u017a\u017c\u017e",
+        )) for (c in accented) put(c, base)
     }
 
     private fun isWordChar(char: Char): Boolean = if (char < '\u0080') {
@@ -245,8 +369,10 @@ object SeriesShelf {
         val out = ArrayList<ShelfEntry>(items.size)
         items.forEachIndexed { index, item ->
             val show = plan.showOf[index]
-            if (show != null) {
-                if (placed.add("show:$show")) out += ShelfEntry.Show(plan.shows.getValue(show))
+            // A show the plan names but holds no series for (a key that fell out of step) is read as a plain file, never a throw.
+            val series = if (show != null) plan.shows[show] else null
+            if (show != null && series != null) {
+                if (placed.add("show:$show")) out += ShelfEntry.Show(series)
                 return@forEachIndexed
             }
             emit(item, plan, placed) { out += ShelfEntry.File(it) }
@@ -275,9 +401,13 @@ object SeriesShelf {
         // post is, so a file whose caption opens with one is read by its name alone.
         val repeated = MediaText.repeatedCaptionLines(items)
         val trusted = items.map { item -> repeated.isEmpty() || firstLine(item)?.lowercase()?.let { it !in repeated } != false }
-        val names = items.mapIndexed { index, item -> episodeOf(item, corrections, trusted[index]) }
         val separate = items.map { corrections[it.id]?.separate == true }
-        val strict = items.indices.map { index ->
+        val parsed = items.mapIndexed { index, item -> episodeOf(item, corrections, trusted[index]) }
+        // A listing no rule knows ("Show 06", "Show #07", "E08 Show"): files of one chat that differ by one number.
+        val names = SiblingEpisodes.apply(items, parsed) { index ->
+            corrections[items[index].id]?.title == null && trusted[index] && !separate[index]
+        }
+        val written = items.indices.map { index ->
             val item = items[index]
             val name = names[index]
             val key = name.titleKey
@@ -288,6 +418,11 @@ object SeriesShelf {
                 val alternates = if (corrections[item.id]?.title != null || !trusted[index]) emptyList() else alternatesOf(item, key)
                 Found(item, key, name, number, alternates)
             }
+        }
+        // One show in two spellings is one show (N3): every file of a twin goes under the key that stands for it.
+        val twins = spellingTwins(written)
+        val strict = if (twins.isEmpty()) written else written.map { file ->
+            file?.let { twins[it.key]?.let { stands -> Found(it.item, stands, it.name, it.episode, it.alternates) } ?: it }
         }
         // A show is two episodes or more, not two files: three copies of one episode are one.
         val showKeys = strict.filterNotNull()
@@ -301,9 +436,15 @@ object SeriesShelf {
         // sequel under a longer name has episodes of its own and stays apart.
         val numbersOf = strict.filterNotNull().groupBy { it.key }
             .mapValues { (_, files) -> files.mapTo(HashSet()) { (it.name.season ?: 1) to it.episode } }
+        val filesOf = strict.filterNotNull().groupBy { it.key }
         val alias = showKeys.associateWith { key ->
             val mine = numbersOf[key].orEmpty()
-            showKeys.filter { other -> other != key && key.startsWith("$other ") && other.split(' ').size >= 2 }
+            // Episode numbers alone prove nothing: every show has an S01E01. "Ben 10", "Ben 10 Alien
+            // Force" and "Ben 10 Omniverse" overlap on most numbers and are three shows.
+            showKeys.filter { other ->
+                other != key && key.startsWith("$other ") && other.split(' ').size >= 2 &&
+                    !areDifferentShows(filesOf[key].orEmpty(), filesOf[other].orEmpty())
+            }
                 .maxByOrNull { it.length }
                 ?.takeIf { other -> mine.count { it in numbersOf[other].orEmpty() } * 2 >= mine.size }
                 ?: key
@@ -316,16 +457,19 @@ object SeriesShelf {
             val found = strict[index] ?: if (readLoosely && showKeys.isNotEmpty()) loose(items[index]) else null
             when {
                 found == null -> null
-                found.key in showKeys -> alias.getValue(found.key).let { key ->
+                found.key in showKeys -> (alias[found.key] ?: found.key).let { key ->
                     if (key == found.key) found else Found(found.item, key, found.name, found.episode, emptyList())
                 }
-                else -> joining(found, showKeys)?.let { key -> Found(found.item, alias.getValue(key), found.name, found.episode, emptyList()) }
+                else -> joining(found, showKeys)?.let { key -> Found(found.item, alias[key] ?: key, found.name, found.episode, emptyList()) }
             }
         }
+        // A whole-season file of an established show is part of the show, not a loose tile.
+        val packsOf = packsOf(items, names, trusted, corrections, showKeys, alias)
         val shows = placedUnder.filterNotNull()
             .groupBy { it.key }
-            .mapValues { (key, files) -> series(key, files, separate = { corrections[it.id]?.separate == true }, durationOf) }
+            .mapValues { (key, files) -> series(key, files, packsOf[key].orEmpty(), separate = { corrections[it.id]?.separate == true }, durationOf) }
         val showOf = Array(items.size) { placedUnder[it]?.key }
+        for ((key, packs) in packsOf) for (pack in packs) showOf[pack.index] = key
 
         // What is left over and names a film, or one episode of a show the chat has no more of:
         // copies of it (a 720p and a 1080p of Loki S02E05) fold into one tile, where the evidence
@@ -333,12 +477,21 @@ object SeriesShelf {
         val loose = items.indices.filter { showOf[it] == null }
         val shown = HashMap<String, MediaItem>()
         val group = HashMap<String, String>()
-        loose.mapNotNull { index -> candidateKey(items[index], corrections, names[index])?.let { it to index } }
+        val indexOf = HashMap<String, Int>(items.size * 2)
+        items.forEachIndexed { index, item -> indexOf[item.id] = index }
+        val cutSiblings = cutSiblingKeys(
+            loose.map { items[it] },
+            eligible = { corrections[it.id]?.separate != true && names[indexOf.getValue(it.id)].extra == null },
+            keyOf = { candidateKey(it, corrections, names[indexOf.getValue(it.id)], spelling = true) },
+        )
+        loose.mapNotNull { index ->
+            (cutSiblings[items[index].id] ?: candidateKey(items[index], corrections, names[index], spelling = true))?.let { it to index }
+        }
             .groupBy({ it.first }, { it.second })
             .forEach { (key, members) ->
                 // An episode's code or its air date says which one it is as surely as a year
                 // says which film.
-                val dated = names[members.first()].year != null || key.startsWith("episode:") || key.startsWith("date:")
+                val dated = members.any { names[it].year != null } || key.startsWith("episode:") || key.startsWith("date:")
                 SameVideo.videosOf(members.map { items[it] to names[it] }, dated, durationOf).forEachIndexed { n, video ->
                     if (video.members.size < 2) return@forEachIndexed
                     video.members.forEach { member ->
@@ -455,10 +608,9 @@ object SeriesShelf {
      * The film's own name for a tile that stands for several copies: "Night Train (2019)" rather
      * than whichever file name happened to be newest. The item's title when the name reads as nothing.
      */
-    fun filmTitle(item: MediaItem): String {
-        val name = episodeOf(item)
-        if (name.title.isBlank()) return item.title
-        return if (name.year != null) "${name.title} (${name.year})" else name.title
+    fun filmTitle(item: MediaItem, corrections: Map<String, VideoCorrection> = VideoCorrections.current): String {
+        val name = episodeOf(item, corrections)
+        return name.title.ifBlank { item.title }
     }
 
     /**
@@ -542,12 +694,44 @@ object SeriesShelf {
      * same multi-word title fold even when neither carries a year (a channel handle prefixed to
      * the name instead, HX45).
      */
-    private fun filmKeyOf(item: MediaItem, name: ParsedName): String? {
+    private fun filmKeyOf(item: MediaItem, name: ParsedName, spelling: Boolean = false): String? {
         if (name.isSeries) return null
-        val key = name.titleKey
+        // Whether a name is one generic word is judged on the title as it is spelt, never on its
+        // spelling key, which runs the words of a title together.
+        val key = foldAccents(name.titleKey)
         if (key.isEmpty()) return null
         if (name.year == null && item.nameMarkers.isEmpty() && (item.genericFileName || ' ' !in key)) return null
-        return "$key|${name.year ?: ""}"
+        // Only a title with a year is folded with its twins: without one, two names a letter or two apart are two names.
+        return "${if (spelling && name.year != null) titlePart(name, true) else key}|${name.year ?: ""}"
+    }
+
+    /**
+     * The title as a candidate key holds it: as it is spelt (accents folded), or with its spelling
+     * twins folded in ([MediaName.spellingKey], N3), so "Aarya 2" and "Arya 2" are candidates for one video.
+     * Only [plan] asks for the second; [sameVideoKey], which others read and may print, keeps the first.
+     */
+    private fun titlePart(name: ParsedName, spelling: Boolean): String =
+        if (spelling) MediaName.spellingKey(name.title) else foldAccents(name.titleKey)
+
+    /**
+     * The show keys of [found] that are one title in two spellings (N3), each to the one the most
+     * files carry (the shorter, then the first alphabetically, on a tie): "kathanayakan" and
+     * "kadhanayakan" in one chat are one show, "aarya" and "aarya 2" are two. Only keys of the same
+     * [MediaName.spellingKey] are joined, which leaves a short title, another script and a number alone.
+     * A key stays as it was written: this only says which one stands for the rest.
+     */
+    private fun spellingTwins(found: List<Found?>): Map<String, String> {
+        val counts = HashMap<String, Int>()
+        for (file in found) if (file != null) counts[file.key] = (counts[file.key] ?: 0) + 1
+        if (counts.size < 2) return emptyMap()
+        val twins = HashMap<String, String>()
+        counts.keys.groupBy { MediaName.spellingKey(it) }.forEach { (_, keys) ->
+            if (keys.size < 2) return@forEach
+            val stands = keys.sortedWith(compareByDescending<String> { counts[it] ?: 0 }.thenBy { it.length }.thenBy { it }).firstOrNull()
+                ?: return@forEach
+            keys.forEach { if (it != stands) twins[it] = stands }
+        }
+        return twins
     }
 
     /**
@@ -565,6 +749,42 @@ object SeriesShelf {
         val number = name.episode ?: return null
         if (key.isEmpty()) return null
         return Found(item, key, name, number, alternatesOf(item, key))
+    }
+
+    /**
+     * Whether two sets of files, whose titles one starts with the other, are shown to be two shows
+     * rather than one season uploaded twice. Two things show it: each side names one year of its
+     * own and the years differ ("Ben 10 (2005)", "Ben 10 Omniverse (2012)"), or files of the same
+     * season and episode carry different episode names ("Dogged Pursuit" against "Darkstar
+     * Rising") for most of the pairs that name one. Silence proves nothing either way: files with
+     * no year and no episode name stay as the overlap of their numbers says.
+     */
+    private fun areDifferentShows(a: List<Found>, b: List<Found>): Boolean {
+        val yearsA = a.mapNotNullTo(HashSet()) { it.name.year }
+        val yearsB = b.mapNotNullTo(HashSet()) { it.name.year }
+        if (yearsA.size == 1 && yearsB.size == 1 && yearsA != yearsB) return true
+        val namesB = HashMap<Pair<Int, Int>, MutableList<String>>()
+        for (file in b) episodeNameKey(file)?.let { namesB.getOrPut((file.name.season ?: 1) to file.episode) { ArrayList() } += it }
+        if (namesB.isEmpty()) return false
+        var compared = 0
+        var conflicts = 0
+        for (file in a) {
+            // Only a file whose number the other side holds is worth the name read.
+            if ((file.name.season ?: 1) to file.episode !in namesB) continue
+            val mine = episodeNameKey(file) ?: continue
+            val theirs = namesB[(file.name.season ?: 1) to file.episode] ?: continue
+            compared++
+            if (theirs.none { it == mine || it.contains(mine) || mine.contains(it) }) conflicts++
+        }
+        return compared >= MIN_EPISODES && conflicts * 2 > compared
+    }
+
+    /** The key of the episode's own name in [file]'s name or caption, null where it has none. */
+    private fun episodeNameKey(file: Found): String? {
+        val caption = file.item.caption.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+        val name = listOfNotNull(file.item.nameForParsing.ifBlank { null }, caption)
+            .firstNotNullOfOrNull { MediaName.episodeName(it) } ?: return null
+        return keyOf(name).ifEmpty { null }
     }
 
     /**
@@ -604,13 +824,54 @@ object SeriesShelf {
         ).map(::keyOf)
     }
 
-    private fun series(key: String, files: List<Found>, separate: (MediaItem) -> Boolean, durationOf: (MediaItem) -> Int): Series {
+    /** A whole-season file read off item number [index] of the listing, before it is put under its show. */
+    private class PackFound(val index: Int, val item: MediaItem, val name: ParsedName)
+
+    /**
+     * The whole-season files ("Season 2 Complete", "S01-S03") that belong to a show the chat has
+     * established, by the show's key: the file's own title, or one of its alternates, is the show's
+     * (the way [joining] finds a show for a loosely named episode). A pack of a title with no show
+     * is not here, so it stays the plain tile it was.
+     */
+    private fun packsOf(
+        items: List<MediaItem>,
+        names: List<ParsedName>,
+        trusted: List<Boolean>,
+        corrections: Map<String, VideoCorrection>,
+        showKeys: Set<String>,
+        alias: Map<String, String>,
+    ): Map<String, List<PackFound>> {
+        if (showKeys.isEmpty()) return emptyMap()
+        var out: HashMap<String, ArrayList<PackFound>>? = null
+        for (index in items.indices) {
+            val name = names[index]
+            if (!name.pack) continue
+            val item = items[index]
+            // A file the viewer set apart is its own video.
+            if (corrections[item.id]?.separate == true) continue
+            val key = name.titleKey.ifEmpty { continue }
+            val alternates = if (corrections[item.id]?.title != null || !trusted[index]) emptyList() else alternatesOf(item, key)
+            val show = (if (key in showKeys) key else joining(Found(item, key, name, 0, alternates), showKeys)) ?: continue
+            val into = out ?: HashMap<String, ArrayList<PackFound>>().also { out = it }
+            into.getOrPut(alias[show] ?: show) { ArrayList() } += PackFound(index, item, name)
+        }
+        return out ?: emptyMap()
+    }
+
+    private fun series(
+        key: String,
+        files: List<Found>,
+        packFiles: List<PackFound>,
+        separate: (MediaItem) -> Boolean,
+        durationOf: (MediaItem) -> Int,
+    ): Series {
         // A release with no season (the fansub form, a bare "Ep 04") is season one, unless every
         // file that does name a season names the same one.
         val named = files.mapNotNull { it.name.season }.distinct()
         val defaultSeason = named.singleOrNull() ?: 1
         val episodes = files
-            .groupBy { (it.name.season ?: defaultSeason) to it.episode }
+            // A split episode's halves ("E06a", "E06b") are rows of their own: they are not copies.
+            .groupBy { Triple(it.name.season ?: defaultSeason, it.episode, it.name.episodePart ?: 0) }
             .flatMap { (number, copies) ->
                 // Copies of one episode (720p and 1080p) under one row, the newer first; a copy
                 // whose length says it is something else, or that the viewer set apart, a row of
@@ -618,24 +879,32 @@ object SeriesShelf {
                 val (apart, rest) = copies.partition { separate(it.item) }
                 val rows = SameVideo.videosOf(rest.map { it.item to it.name }, dated = true, durationOf).map { it.members } +
                     apart.map { listOf(it.item) }
-                rows.filter { it.isNotEmpty() }.map { members ->
+                val kept = rows.filter { it.isNotEmpty() }
+                kept.map { members ->
                     val sorted = members.sortedWith(compareByDescending<MediaItem> { it.date }.thenBy { it.messageId })
-                    SeriesEpisode(sorted.first(), number.first, number.second, sorted)
+                    // "S01E05 Part 1" and "Part 2" are rows of their own (HX99), in their order, the
+                    // way "E05a" and "E05b" are. A lone file keeps its plain number.
+                    val part = number.third.takeIf { it != 0 || kept.size < 2 } ?: (SameVideo.partMark(sorted.first()) ?: 0)
+                    SeriesEpisode(sorted.first(), number.first, number.second, sorted, part = part)
                 }
             }
             .let { rows -> withMultiEpisodeFiles(rows, files, defaultSeason) }
         val seasons = episodes
             .groupBy { it.season }
             .sortedByKey()
-            .map { (number, list) -> SeriesSeason(number, list.sortedBy { it.episode }) }
+            .map { (number, list) -> SeriesSeason(number, list.sortedWith(compareBy({ it.episode }, { it.part }))) }
         // "harbour_notes_720p" is the same show as "Harbour.Notes", but the second is how to write it.
         // A file that joined under another name is a last resort for the title.
         // Each title keyed once, not once per comparison of a sort.
         val (own, joined) = files.map { it.name.title }.partition { keyOf(it) == key }
         val title = own.firstOrNull { it != it.lowercase() }
             ?: own.firstOrNull()
-            ?: joined.first()
-        return Series(key = key, title = title, seasons = seasons)
+            ?: joined.firstOrNull()
+            ?: key
+        val packs = packFiles
+            .mapNotNull { file -> file.name.packSeason?.let { SeriesPack(file.item, it, file.name.seasonEnd) } }
+            .sortedWith(compareBy<SeriesPack> { it.season }.thenByDescending { it.item.date }.thenBy { it.item.messageId })
+        return Series(key = key, title = title, seasons = seasons, packs = packs)
     }
 
 
@@ -687,7 +956,8 @@ object SeriesShelf {
 
     /**
      * Which copy of [episode] to play: the one partway through, else the one most like [like]
-     * (the copy the viewer watched last), else the newest.
+     * (the copy the viewer watched last), else the best one this device suits (the newest where
+     * no copy states its picture).
      */
     fun pick(
         episode: SeriesEpisode,
@@ -697,7 +967,35 @@ object SeriesShelf {
     ): MediaItem {
         if (episode.copies.size <= 1) return episode.item
         episode.copies.firstOrNull { !finished(it) && position(it) > 0f }?.let { return it }
-        return like?.let { EpisodeCopies.closest(it, episode.copies) } ?: episode.item
+        // Nothing watched yet in the show: the best picture this device suits ([VideoCopies.bestForDevice]).
+        return like?.let { EpisodeCopies.closest(it, episode.copies) } ?: VideoCopies.bestForDevice(episode.copies) ?: episode.item
+    }
+
+    /** How many member titles are asked after the group's own ([asks]). */
+    const val MAX_MEMBER_ASKS = 3
+
+    /**
+     * What to ask the providers about [series] when its cover's own name found nothing: first the
+     * group's standing title ([Series.title], as the first of its files wrote it, with the cover's
+     * episode code so the answer is backed), then up to [MAX_MEMBER_ASKS] more titles that members
+     * spell differently, newest member first. A title the cover already asked, or one asked before,
+     * is not repeated, so a group whose files all spell it one way asks nothing more. A group of
+     * 300 episodes still asks at most [MAX_MEMBER_ASKS] + 1 times.
+     */
+    fun asks(series: Series): List<SeriesAsk> {
+        val episodes = series.episodes
+        val cover = episodes.maxByOrNull { it.item.date } ?: return emptyList()
+        val asked = HashSet<String>()
+        asked += keyOf(cover.item.parsedName.title)
+        val out = ArrayList<SeriesAsk>()
+        val standing = series.title.trim()
+        if (standing.isNotEmpty() && asked.add(keyOf(standing))) out += SeriesAsk("$standing ${cover.code}", null)
+        for (member in episodes.sortedByDescending { it.item.date }) {
+            if (out.size > MAX_MEMBER_ASKS) break
+            val item = member.item
+            if (asked.add(keyOf(item.parsedName.title))) out += SeriesAsk(item.nameForParsing, item.caption.ifBlank { null })
+        }
+        return out
     }
 
     private val NOT_WORD = Regex("""[^\p{L}\p{M}\p{N}]+""")

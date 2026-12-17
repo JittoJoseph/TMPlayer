@@ -1,6 +1,5 @@
 ---
 import Base from '../../../layouts/Base.astro';
-import BgArt from '../../../components/BgArt.astro';
 import Header from '../../../components/Header.astro';
 import Footer from '../../../components/Footer.astro';
 import ToTop from '../../../components/ToTop.astro';
@@ -41,6 +40,7 @@ type Question =
 const groups: { id: string; title: string; questions: Question[] }[] = [
   {
     id: 'faq-devices', title: 'faq.group_devices', questions: [
+      { q: 'faq.player_q', a: 'faq.player_a', href: l('/alternatives/') },
       { ld: 'Can I download Telegram on my TV?', more: { k: 'guide_no_casting.the_ways_to_get_telegram', href: l('/guides/telegram-on-tv-without-casting/') } },
       { ld: 'Can I watch Telegram videos on Android TV?', more: { k: 'guide_no_casting.install_the_apk_and_sign__a1', href: l('/guides/telegram-videos-on-android-tv/') } },
       { ld: 'Is there a Telegram app for Fire TV Stick?', more: { k: 'guide_no_casting.install_it_with_the_downloader__a1', href: l('/guides/telegram-videos-on-fire-tv/') } },
@@ -54,10 +54,13 @@ const groups: { id: string; title: string; questions: Question[] }[] = [
     id: 'faq-trust', title: 'faq.group_trust', questions: [
       { ld: 'Is TMPlayer safe? Can it read my messages?', more: { k: 'faq.neither_the_app_talks_to__a1', href: '/security/' } },
       { q: 'faq.is_there_a_server_or', a: 'faq.neither_the_app_talks_to', href: '/security/' },
+      { q: 'faq.trailers_q', a: 'faq.trailers_a', href: '/privacy/' },
       { ld: 'Do I need a phone to sign in?' },
       { ld: 'Does TMPlayer work where Telegram is blocked?' },
       { ld: 'Is it the same as the official Telegram app?' },
       { q: 'faq.is_tmplayer_affiliated_with_telegram', a: 'faq.no_it_is_an_unofficial' },
+      { ld: 'Where do the skip intro times come from, and what is sent?' },
+      { ld: 'What does the sync file in my Saved Messages hold?' },
     ],
   },
   {
@@ -73,6 +76,7 @@ const groups: { id: string; title: string; questions: Question[] }[] = [
       { ld: 'Does it play music and audio files?', more: { k: 'faq.mkv_mp4_avi_and_ts__a1', href: l('/formats/') } },
       { ld: 'How much storage does it need?' },
       { ld: 'Can I use an external player for Telegram videos, such as VLC?' },
+      { ld: "Video stutters? Try another decoder or another player", more: { k: 'faq.stutter_guide', href: '/troubleshooting/video-stutters/' } },
       { ld: 'Can I search for a video across all my chats?' },
       { ld: 'Can I open a t.me link in TMPlayer?' },
       { ld: 'Can I stop on one device and carry on watching on another?' },
@@ -104,7 +108,6 @@ const quick = ['faq.quick_free', 'faq.quick_source', 'faq.quick_account', 'faq.q
     <JsonLd data={faqLd} />
   </Fragment>
 {/* Decorative background art, hidden from assistive technology and still under reduced motion. */}
-<BgArt />
 
 <Header page="faq" />
 
@@ -127,7 +130,7 @@ const quick = ['faq.quick_free', 'faq.quick_source', 'faq.quick_account', 'faq.q
         height animation lives on the inner .faq-body, since details itself cannot be transitioned. */}
     <div class="faq-layout">
       <aside class="faq-aside">
-        <nav class="faq-topics" aria-label={t('faq.topics')}>
+        <nav class="faq-topics" data-glide aria-label={t('faq.topics')}>
           {groups.map((g) => <a href={`#${g.id}`}><span>{t(g.title)}</span><span class="faq-topic-count">{g.questions.length}</span></a>)}
         </nav>
         <div class="faq-ask">
@@ -152,7 +155,6 @@ const quick = ['faq.quick_free', 'faq.quick_source', 'faq.quick_account', 'faq.q
     </div>
   </Band>
 
-  <Icon name="wave-flip" />
 
   <StarBand lede={t('faq.no_money_no_account_no')} />
 

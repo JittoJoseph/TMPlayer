@@ -41,12 +41,53 @@ object AppLogo {
             viewportWidth = 1024f,
             viewportHeight = 1024f,
         ).apply {
-            layer(0xFF1E1E28, TILE)
-            layer(0xFF0E0E12, SCREEN)
-            layer(0xFF3A3A46, TRACK)
-            layer(0xFF2AABEE, PROGRESS)
-            layer(0xFFEDEDF2, PLAYHEAD_AND_TRIANGLE)
+            layer(Figures.PLATE, TILE)
+            layer(Figures.SCREEN, SCREEN)
+            layer(Figures.TRACK, TRACK)
+            layer(Figures.PROGRESS, PROGRESS)
+            layer(Figures.INK, PLAYHEAD_AND_TRIANGLE)
         }.build()
+    }
+
+    /**
+     * The mark's parts as numbers in its 1024 unit tile, the same figures as the paths below: the
+     * intro's first page ([IntroStageGeometry]) draws the mark from these so it can morph it, and
+     * `IntroStageGeometryTest` holds that drawing to [Mark].
+     */
+    object Figures {
+        const val SIDE = 1024f
+        const val PLATE_INSET = 21.333333f
+        const val SCREEN_LEFT = 64f
+        const val SCREEN_TOP = 64f
+        const val SCREEN_RIGHT = 960f
+        const val SCREEN_BOTTOM = 746.666667f
+        const val SCREEN_RADIUS = 120f
+
+        /** The bar's two caps' outer ends, its top and its height (the caps' radius is half of it). */
+        const val BAR_START = 106.666667f
+        const val BAR_END = 917.333333f
+        const val BAR_TOP = 853.333333f
+        const val BAR_HEIGHT = 42.666667f
+
+        /** The playhead's travel: between the centres of the bar's caps. */
+        const val RUN_START = 128f
+        const val RUN_END = 896f
+        const val PLAYHEAD_X = 640f
+        const val PLAYHEAD_Y = 874.666667f
+        const val PLAYHEAD_RADIUS = 85.333333f
+
+        /** The play triangle's corners before its round join of [PLAY_JOIN] all round. */
+        const val PLAY_LEFT = 426.666667f
+        const val PLAY_TOP = 277.333333f
+        const val PLAY_TIP = 618.666667f
+        const val PLAY_BOTTOM = 533.333333f
+        const val PLAY_JOIN = 21.333333f
+
+        const val PLATE = 0xFF1E1E28
+        const val SCREEN = 0xFF0E0E12
+        const val TRACK = 0xFF3A3A46
+        const val PROGRESS = 0xFF2AABEE
+        const val INK = 0xFFEDEDF2
     }
 
     private fun ImageVector.Builder.layer(argb: Long, data: String) {
@@ -99,13 +140,21 @@ const val BRAND_NAME = "TMPlayer"
 /**
  * How large a [BrandLockup] is drawn: the mark's side, the name's type to go with it, and the
  * room between them. [Small] for bars and corners, [Medium] for sign in, the lock and setup,
- * [Large] for About and the start-up loader.
+ * [Large] for About and the start-up loader, [Desktop] for the computer's Home corner.
  */
 class BrandSize(val mark: Dp, val name: TextUnit, val gap: Dp) {
     companion object {
         val Small = BrandSize(26.dp, 18.sp, 10.dp)
         val Medium = BrandSize(44.dp, 26.sp, 14.dp)
         val Large = BrandSize(64.dp, 36.sp, 18.dp)
+
+        /**
+         * The desktop's corner lockup over Home: a step above [Small] (which read smaller than the
+         * row headings on a computer screen, 2026-11-01) and well under the 40 dp, 28 sp it was
+         * drawn at, which was too big (HX60), most of all at 150% and 200% scale where a small
+         * window has few dp to give.
+         */
+        val Desktop = BrandSize(32.dp, 22.sp, 12.dp)
     }
 }
 

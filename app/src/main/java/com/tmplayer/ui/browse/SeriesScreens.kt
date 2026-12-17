@@ -14,7 +14,10 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
+import com.tmplayer.App
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -59,7 +62,8 @@ internal fun SeriesCard(
     val summary = listOfNotNull(seriesSummary(series), seriesProgressLine(progress)).joinToString("  ·  ")
     VideoTile(
         title = series.title,
-        onClick = onClick,
+        // A show whose newest episode is 18+ reveals first, then opens (LG7).
+        onClick = remember(series.cover, onClick) { { com.tmplayer.ui.components.SensitiveGate.openOrReveal(series.cover, onClick) } },
         onFocused = onFocused,
         onLongClick = onLongClick ?: LocalSeriesHold.current?.let { hold -> { hold(series) } },
         dense = dense,
@@ -74,6 +78,8 @@ internal fun SeriesCard(
                 if (poster) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                 remember(begun, accent, ink) { if (begun) androidx.compose.ui.graphics.ColorProducer { accent } else ink },
             )
+            // Debug builds with "No poster only" on: the show's parsed title and why there is no poster.
+            com.tmplayer.ui.browse.DebugPosterCaption(series.cover)
         },
     ) {
         // VideoTile already rounds the art's corners.
@@ -103,6 +109,7 @@ internal fun SeriesMenuOpened(
         chatTitle = chatTitle,
         onMessage = { com.tmplayer.ui.components.showMessage(context, it) },
         onOpenChat = onOpenChat,
+        undoToast = com.tmplayer.ui.components.rememberActionToast().takeIf { isTouch() },
     )
     ShowMenu(whole, watch, actions, onDismiss = onDismiss, onOpen = onOpen)
 }
@@ -125,6 +132,11 @@ internal fun SeriesOpened(
     chatTitle: String? = null,
     /** The show's chat, from a page opened outside it (Home, search, Watch later); null leaves Go to out. */
     onOpenChat: (() -> Unit)? = null,
+    /**
+     * "Find in other chats" on a missing episode: runs after the page has closed, to take the viewer
+     * to the search. A chat's grid goes back to the chat list first, where the search opens.
+     */
+    onSearchOpened: () -> Unit = {},
 ) {
     // Every episode its chat holds, not only those the screen behind had read.
     val whole = com.tmplayer.ui.browse.rememberWholeSeries(series)
@@ -146,7 +158,7 @@ internal fun SeriesOpened(
     // from, as the video page's Start over does.
     val startOver: (MediaItem) -> Unit = { item ->
         scope.launch {
-            runCatching { settings.clearResumePosition(item.chatId, item.messageId, item) }
+            val _ = runCatching { settings.clearResumePosition(item.chatId, item.messageId, item) }
             onPlay(item)
         }
     }
@@ -156,8 +168,80 @@ internal fun SeriesOpened(
         chatTitle = chatTitle.orEmpty(),
         onMessage = { com.tmplayer.ui.components.showMessage(context, it) },
         onOpenChat = onOpenChat,
+        undoToast = com.tmplayer.ui.components.rememberActionToast().takeIf { isTouch() },
     )
-    SeriesPage(whole, watch, onPlay, startOver, onDismiss, onLongClick.takeIf { isTouch() }, onDownload, chatTitle, downloadedIds, showActions)
+    val onlyMine by remember(settings) { settings.seriesOnlyMine }.collectAsStateWithLifecycle(initialValue = false)
+    // Smart downloads (WP-84): on a phone or a tablet, where the runner runs ([KeepNextDownloads]);
+    // never on a television. Turned on, it says what it does and asks for a pass at once.
+    val keepShows by remember(settings) { settings.keepNextShows }.collectAsStateWithLifecycle(initialValue = emptySet())
+    val keepChat = whole.episodes.firstOrNull()?.item?.chatId
+    val keepNext = if (keepChat == null || !isTouch() || com.tmplayer.data.FormFactor.isTv(context)) {
+        null
+    } else {
+        val show = com.tmplayer.data.KeepNextShow(keepChat, whole.key)
+        KeepNextSwitch(on = show in keepShows) { on ->
+            scope.launch {
+                val _ = runCatching { settings.setKeepNext(show, on) }
+                if (on) {
+                    com.tmplayer.ui.components.showMessage(context, com.tmplayer.i18n.L.downloadsKeepNextDetail)
+                    KeepNextDownloads.ask()
+                }
+            }
+        }
+    }
+    // Group versions of an episode (issue #43): on, an episode's 1080p and 720p are one row with a
+    // versions chip, and the version the viewer chose is remembered on this device; off, each is a row.
+    val groupVersions by remember(settings) { settings.groupEpisodeVersions }.collectAsStateWithLifecycle(initialValue = true)
+    val picks by remember(settings) { settings.copyPicks }.collectAsStateWithLifecycle(initialValue = emptyMap())
+    val shownSeries = remember(whole, groupVersions) { if (groupVersions) whole else com.tmplayer.data.EpisodeVersions.ungrouped(whole) }
+    val versionChoice = if (groupVersions) {
+        remember(picks) { EpisodeVersionChoice(picks) { copy -> scope.launch { val _ = runCatching { settings.setCopyPick(copy) } } } }
+    } else {
+        null
+    }
+    // Fix match: the sheet of a video's page, over the show's first episode (the match is the show's).
+    val fixItem = whole.episodes.firstOrNull()?.item
+    var fixing by remember { mutableStateOf(false) }
+    val strings = com.tmplayer.ui.i18n.LocalStrings.current
+    if (fixing && fixItem != null) {
+        val corrections by com.tmplayer.data.VideoCorrections.state.collectAsStateWithLifecycle()
+        val fixState = com.tmplayer.ui.browse.rememberFixVideoState(
+            fixItem,
+            corrections[fixItem.id],
+            com.tmplayer.ui.online.rememberMatched(fixItem)?.info,
+            canReportTitle = com.tmplayer.data.TitleReports.canReport(fixItem),
+        )
+        FixVideoSheet(
+            state = fixState,
+            onSave = {
+                val app = context.applicationContext
+                fixing = false
+                App.backgroundScope.launch {
+                    val fault = runCatching { com.tmplayer.ui.browse.saveFix(settings, fixState, chatTitle?.ifBlank { null }) }.getOrNull()
+                    if (fault != null) {
+                        withContext(Dispatchers.Main) {
+                            com.tmplayer.ui.components.showMessage(app, strings.fixOwnSavedNot(com.tmplayer.ui.browse.ownPosterMessage(fault, strings)))
+                        }
+                    }
+                }
+            },
+            onDismiss = { fixing = false },
+        )
+    }
+    SeriesPage(
+        shownSeries, watch, onPlay, startOver, onDismiss, onLongClick.takeIf { isTouch() }, onDownload, chatTitle, downloadedIds, showActions,
+        versions = versionChoice,
+        keepNext = keepNext,
+        onlyMine = onlyMine,
+        onOnlyMine = { on -> scope.launch { settings.setSeriesOnlyMine(on) } },
+        onFixMatch = if (fixItem != null) ({ fixing = true }) else null,
+        // The search page opens on the show and the episode's code, once this page has gone.
+        onFindElsewhere = { words ->
+            SearchRequest.ask(words)
+            onDismiss()
+            onSearchOpened()
+        },
+    )
 }
 
 /**
@@ -178,9 +262,15 @@ private fun SeriesPage(
     chatTitle: String?,
     downloadedIds: Set<String>,
     showActions: ShowActions,
+    keepNext: KeepNextSwitch?,
+    onlyMine: Boolean,
+    onOnlyMine: (Boolean) -> Unit,
+    onFindElsewhere: (String) -> Unit,
+    onFixMatch: (() -> Unit)? = null,
+    versions: EpisodeVersionChoice? = null,
 ) {
     val touch = isTouch()
-    // On a phone the page grows out of the show's tile, and folds back towards it.
+    // On a touch screen the show's page rises from the bottom on the tap frame and drags down to close.
     val motion = com.tmplayer.ui.components.rememberPageMotion(onDismiss)
     Dialog(
         onDismissRequest = motion.close,
@@ -201,6 +291,12 @@ private fun SeriesPage(
                 downloadedIds = downloadedIds,
                 chatTitle = chatTitle,
                 showActions = showActions,
+                onlyMine = onlyMine,
+                onOnlyMine = onOnlyMine,
+                onFixMatch = onFixMatch,
+                onFindElsewhere = onFindElsewhere,
+                keepNext = keepNext,
+                versions = versions,
                 contentPadding = if (touch) {
                     PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)
                 } else {
@@ -231,7 +327,7 @@ object ScreenshotBarsOverride {
 }
 
 @Composable
-private fun HideDialogBars() {
+internal fun HideDialogBars() {
     val view = androidx.compose.ui.platform.LocalView.current
     androidx.compose.runtime.LaunchedEffect(view) {
         val window = (view.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window ?: return@LaunchedEffect

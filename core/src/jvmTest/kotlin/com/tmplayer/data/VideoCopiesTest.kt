@@ -125,6 +125,82 @@ class VideoCopiesTest {
         assertEquals("S02E04", old.toMediaItem().fileName)
     }
 
+    // ---- file ids from an earlier run -------------------------------------------------------
+
+    /**
+     * A stored record keeps the TDLib file id of the run that wrote it, and the next run hands the
+     * same number to another file ([FileIdScope]). Two unrelated videos of one length, neither
+     * named with a year or an episode, so only the file id could join them.
+     */
+    private val times = video(1, 10, "Quiet Market.mp4").copy(durationSec = 2_400)
+    private val notes = video(2, 20, "Harbour Notes.mp4").copy(durationSec = 2_400)
+
+    private fun recordOf(item: MediaItem, fileId: Int, positionMs: Long, at: Long) = ResumeRecord(
+        item.chatId, item.messageId, fileId, item.title, "Films", item.sizeBytes, item.durationSec,
+        positionMs, item.durationSec * 1000L, updatedAt = at, fileName = item.fileName,
+    )
+
+    @Test
+    fun `a file id another run gave another video never makes it a copy`() {
+        // Last run: the place at 18:04 was written while the video's file id was 57.
+        val own = recordOf(times, fileId = 57, positionMs = 1_084_000, at = 100)
+        // Later, another video was watched to 5:00 while its file id was 99.
+        val stranger = recordOf(notes, fileId = 99, positionMs = 300_000, at = 200)
+        // This run, TDLib hands 99 to the first video.
+        val live = times.copy(fileId = 99)
+        assertEquals(false, VideoCopies.sameVideo(live, stranger))
+        assertEquals(1_084_000L, VideoCopies.resumeOf(live, listOf(own, stranger))?.positionMs)
+        assertEquals(1_084_000L, VideoCopies.resumeOf(live, listOf(stranger, own))?.positionMs)
+        // Its own record still matches by its message, whatever file id it kept.
+        assertEquals(true, VideoCopies.sameVideo(live, own))
+    }
+
+    @Test
+    fun `a forward stays a copy by its file name and size, whatever file id either run gave it`() {
+        // A phone clip: its name reads as no title, so only the file itself joins the two posts.
+        val clip = video(1, 30, "IMG_4471.MP4").copy(durationSec = 2_400)
+        assertNull(VideoCopies.keyOf(clip))
+        val forwarded = clip.copy(chatId = 3, messageId = 70, fileId = 12)
+        val there = recordOf(forwarded, fileId = 12, positionMs = 900_000, at = 300)
+        val own = recordOf(clip, fileId = 57, positionMs = 600_000, at = 100)
+        val live = clip.copy(fileId = 4)
+        assertEquals(true, VideoCopies.sameVideo(live, there))
+        assertEquals(900_000L, VideoCopies.resumeOf(live, listOf(own, there))?.positionMs)
+        // Another upload of that name at another size is not the same file.
+        assertEquals(false, VideoCopies.sameVideo(live, there.copy(sizeBytes = there.sizeBytes + 1)))
+        // Two unrelated clips of one name and size, but of other lengths, are two videos.
+        assertEquals(false, VideoCopies.sameVideo(live, there.copy(durationSec = 1_200)))
+        // A length unknown on either side leaves the name and size to decide.
+        assertEquals(true, VideoCopies.sameVideo(live, there.copy(durationSec = 0)))
+        assertEquals(true, VideoCopies.sameVideo(live.copy(durationSec = 0), there))
+    }
+
+    @Test
+    fun `garbage records match nothing they should not`() {
+        val live = times.copy(fileId = 0)
+        val garbage = listOf(
+            ResumeRecord(9, 9, 0, "", "", 0, 0, 300_000, 0, updatedAt = 999, fileName = ""),
+            ResumeRecord(9, 8, -1, "", "", -5, -1, -1, -1, updatedAt = Long.MAX_VALUE, fileName = null),
+            ResumeRecord(9, 7, 0, "", "", 0, 0, 300_000, 0, updatedAt = 998, fileName = "  "),
+        )
+        garbage.forEach { assertEquals(false, VideoCopies.sameVideo(live, it)) }
+        assertNull(VideoCopies.resumeOf(live, garbage))
+        // A live video with no name or size of its own matches a nameless record by nothing either.
+        val bare = times.copy(fileName = "", sizeBytes = 0, fileId = 0)
+        garbage.forEach { assertEquals(false, VideoCopies.sameVideo(bare, it)) }
+    }
+
+    @Test
+    fun `finishing a video never clears another video whose stale file id it now has`() = runBlocking {
+        val settings = store()
+        // The other video's place was written in a run where its file id was 99.
+        settings.saveResumePosition(2, 20, 1_084_000, 2_400_000, describe(notes.copy(fileId = 99), 100))
+        // This run, 99 is the first video's: its credits finish it, and its copies with it.
+        settings.saveResumePosition(1, 10, 2_350_000, 2_400_000, describe(times.copy(fileId = 99), 200))
+        assertEquals(1_084_000L, settings.resumePosition(2, 20))
+        assertEquals(listOf(20L), settings.continueWatching.first().map { it.messageId })
+    }
+
     // ---- the store, and what was stored before ----------------------------------------------
 
     @Test
@@ -181,7 +257,7 @@ class VideoCopiesTest {
     // ---- which copy plays --------------------------------------------------------------------
 
     @Test
-    fun `the pick order is chosen, on device, started, usual quality, newest`() {
+    fun `the pick order is chosen, on device, started, usual quality, then the best picture for this device`() {
         val newest = video(1, 20, "Night.Train.2019.2160p.mkv", date = 900)
         val small = video(1, 21, "Night.Train.2019.720p.mkv", date = 500)
         val full = video(1, 22, "Night.Train.2019.1080p.mkv", date = 400)
@@ -194,7 +270,8 @@ class VideoCopiesTest {
         val remote = all - kept
         assertEquals(small, VideoCopies.pick(remote, started = { it == small }, habit = habit))
         assertEquals(full, VideoCopies.pick(remote, habit = habit))
-        assertEquals(newest, VideoCopies.pick(remote))
+        // Nothing else to go on: the tallest picture a phone shows in full, not the newest post (a television takes the 4K one).
+        assertEquals(full, VideoCopies.pick(remote))
         // A pick that no longer exists (the message was deleted) is passed over.
         assertEquals(full, VideoCopies.pick(remote, chosen = "1:999", habit = habit))
     }
@@ -274,11 +351,12 @@ class VideoCopiesTest {
 
     @Test
     fun `the page's quality badge names the copy as the copy line does`() {
-        // The name says 1080p while Telegram states 1280 x 720: the badge followed the size and
-        // said 720p over a copy line of "1080p  ·  HEVC" (Mi TV, 2026-10-23).
+        // The name says 1080p while Telegram states 1280 x 720: the stated size decides (HX38,
+        // 2026-10-31), one answer for the badge, the copies list and the order.
         val copy = video(1, 70, "Night Train 2019 1080p WEBRip x265.mkv", width = 1280, height = 720)
-        assertEquals("1080p", VideoCopies.qualityLabel(copy))
+        assertEquals("720p", VideoCopies.qualityLabel(copy))
         assertEquals(copy.copyQuality(), VideoCopies.qualityLabel(copy))
+        assertEquals("720p", GlobalSearch.qualityOf(copy))
         // Only the stated size: it decides, a scope 4K film included.
         assertEquals("720p", VideoCopies.qualityLabel(video(1, 71, "Night Train.mkv", width = 1280, height = 720)))
         assertEquals("4K", VideoCopies.qualityLabel(video(1, 72, "Night Train.mkv", width = 3840, height = 1600)))
@@ -295,5 +373,83 @@ class VideoCopiesTest {
         val group = ResultGroup("night train", listOf(one, forwarded, other))
         assertEquals(2, group.fileCount)
         assertEquals(VideoCopies.distinctFiles(group.asItem().versions).size, group.fileCount)
+    }
+
+    @Test
+    fun `VersionChoices folds 20 copies into 3 quality tiles and 2 audio languages while deduping identical rows`() {
+        val sameDay = 1_710_000_000
+        val copies = buildList {
+            // 4K copies (Malayalam & Tamil, plus reposts and identical-fact posts)
+            add(video(1, 100, "Night.Train.2019.2160p.WEB-DL.HEVC.Malayalam.ESub.mkv", size = 6_400L shl 20, date = sameDay))
+            add(video(1, 101, "Night.Train.2019.2160p.WEB-DL.HEVC.Malayalam.ESub.mkv", size = 6_400L shl 20, date = sameDay))
+            add(video(1, 102, "Night_Train_2019_2160p_WEB-DL_x265_Malayalam_ESub.mkv", size = 6_400L shl 20, date = sameDay))
+            add(video(1, 103, "Night.Train.2019.2160p.WEBRip.HEVC.Tamil.mkv", size = 5_100L shl 20, date = sameDay))
+            add(video(1, 104, "Night.Train.2019.2160p.WEBRip.HEVC.Tamil.mkv", size = 5_100L shl 20, date = sameDay))
+
+            // 1080p copies (best 1080p is 3.2 GB BluRay; plus caption-named language/quality and duplicates)
+            add(video(1, 110, "Night.Train.2019.1080p.BluRay.x264.Malayalam.ESub.mkv", size = 3_200L shl 20, date = sameDay))
+            add(video(2, 111, "Night.Train.2019.1080p.BluRay.x264.Malayalam.ESub.mkv", size = 3_200L shl 20, date = sameDay).copy(fileId = 110))
+            add(video(1, 112, "Night.Train.2019.1080p.WEB-DL.HEVC.Malayalam.mkv", size = 1_800L shl 20, date = sameDay))
+            add(video(1, 113, "Night_Train_2019_1080p_WEB-DL_x265_Malayalam.mkv", size = 1_800L shl 20, date = sameDay))
+            add(video(1, 114, "video_upload.mkv", size = 2_100L shl 20, date = sameDay).copy(caption = "Night Train (2019) 1080p WEB-DL Tamil ESub"))
+            add(video(1, 115, "Night.Train.2019.1080p.HDRip.x264.Tamil.mkv", size = 1_500L shl 20, date = sameDay))
+            add(video(1, 116, "Night.Train.2019.1080p.HDRip.x264.Tamil.mkv", size = 1_500L shl 20, date = sameDay))
+
+            // 720p copies (best 720p is 950 MB; plus reposts across 8 more messages to reach 20 total)
+            add(video(1, 120, "Night.Train.2019.720p.WEB-DL.x264.Malayalam.mkv", size = 950L shl 20, date = sameDay))
+            add(video(1, 121, "Night.Train.2019.720p.WEB-DL.x264.Tamil.mkv", size = 900L shl 20, date = sameDay))
+            for (extra in 122L..127L) {
+                add(video(1, extra, "Night_Train_2019_720p_WEB-DL_H264_Malayalam.mkv", size = 950L shl 20, date = sameDay))
+            }
+        }
+        assertEquals(20, copies.size)
+
+        val choices = VersionChoices.of(copies, allowed = null)
+        assertEquals(listOf("4K", "1080p", "720p"), choices.tiles.map { it.label })
+        assertEquals(listOf(6_400L shl 20, 3_200L shl 20, 950L shl 20), choices.tiles.map { it.sizeBytes })
+        assertEquals(setOf("ml", "ta"), choices.languages.toSet())
+        assertEquals(2, choices.languages.size)
+        // Same calendar day across all 20 posts: dates do not differ, so postedDay is omitted.
+        assertEquals(false, choices.datesDiffer)
+        assertEquals(true, choices.rows.all { it.postedDay == null })
+        // Identical rows were deduped (20 posts -> 8 distinct rows).
+        assertEquals(8, choices.rows.size)
+        // Caption-only upload resolved its 1080p quality, Tamil language and subtitle flag.
+        val fromCaption = choices.rows.first { it.lead.messageId == 114L }
+        assertEquals(1080, fromCaption.height)
+        assertEquals(listOf("ta"), fromCaption.languages)
+        assertEquals(true, fromCaption.hasSubtitles)
+
+        // Picking quality preserves language when available, and picking language preserves quality.
+        val tamil1080 = choices.pickLanguage("ta", current = copies.first { it.messageId == 110L })
+        assertEquals(1080, tamil1080?.let(VideoCopies::heightOf))
+        assertEquals(true, "ta" in VideoCopies.languagesOf(tamil1080!!))
+        val tamil720 = choices.pickQuality(720, current = tamil1080)
+        assertEquals(121L, tamil720?.messageId)
+    }
+
+    @Test
+    fun `VersionChoices handles unknown quality, differing dates, 300 copies and garbage names`() {
+        val dayOne = 1_710_000_000
+        val dayTwo = dayOne + 3 * 86_400
+        val unknownA = video(1, 1, "raw_clip_a.mp4", size = 300L shl 20, date = dayOne)
+        val unknownB = video(1, 2, "raw_clip_b.mp4", size = 450L shl 20, date = dayTwo)
+        val unknownChoices = VersionChoices.of(listOf(unknownA, unknownB), allowed = null)
+        assertEquals(emptyList<VersionChoices.QualityTile>(), unknownChoices.tiles)
+        assertEquals(true, unknownChoices.datesDiffer)
+        assertEquals(2, unknownChoices.rows.mapNotNull { it.postedDay }.distinct().size)
+
+        // 300 copies + garbage names never throw and stay deduplicated and ordered.
+        val threeHundred = (1L..300L).map { n ->
+            val q = when ((n % 3).toInt()) {
+                0 -> "2160p"
+                1 -> "1080p"
+                else -> ""
+            }
+            video(1, n, "??..Night--Train__${q}__#$n.mkv", size = (200L + (n % 25) * 40L) shl 20, date = dayOne + (n % 2).toInt() * 86_400)
+        }
+        val large = VersionChoices.of(threeHundred, allowed = null)
+        assertEquals(listOf("4K", "1080p"), large.tiles.map { it.label })
+        assertEquals(true, large.rows.isNotEmpty() && large.rows.size <= 300)
     }
 }
