@@ -1,7 +1,7 @@
 // One asked Refresh for Home and Chats (WP-40, the web half of core's AskedRefresh): the button, a pull
 // on a phone, and the page coming back after a while all go through `ask`, so a refresh already running is
 // not started twice. Pure (the clock and the timers are handed in) so `node --test` drives it; the status
-// is the work status of ui/workStatus.ts, shown by ui/WorkStatus.tsx: nothing under 400 ms, "Updating…"
+// is the work status of ui/workStatus.ts, shown by ui/WorkStatusLine.tsx: nothing under 400 ms, "Updating…"
 // after that, "Up to date" for 2 s when it ended after being shown, "Could not update" with Try again
 // when it failed or ran past its time box.
 import type { WorkStatus } from './workStatus'

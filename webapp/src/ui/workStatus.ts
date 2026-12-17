@@ -1,6 +1,6 @@
 // The work status (WP-98, the web half of the 3.10 spec's shared status line): what a wait that is
 // not a first full page load says. Pure, so `node --test src/ui/workStatus.test.ts` (pnpm test:ui)
-// can drive it without a page; ui/WorkStatus.tsx draws it. The states and keys are the apps' (core's
+// can drive it without a page; ui/WorkStatusLine.tsx draws it. The states and keys are the apps' (core's
 // WorkStatus, WP-91): `state.updating`, `state.updated`, `state.failed_kept`, `state.rate_limited`.
 
 export type WorkStatus =
