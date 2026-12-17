@@ -139,6 +139,8 @@ function tooOldStrings(): Plugin {
 function hugeiconsPerIcon(): Plugin {
     const from = /import\s*\{([^}]*)\}\s*from\s*(['"])@hugeicons\/core-free-icons\2/g
     const dir = fileURLToPath(new URL('./node_modules/@hugeicons/core-free-icons/dist/esm/', import.meta.url))
+    // The path as an import says it: a Windows path's backslashes would be read as escapes in the quotes.
+    const spec = dir.replace(/\\/g, '/')
     // An icon has several names (Cancel01Icon, CancelIcon, Cancel ...): the index says which file holds each.
     let files: Map<string, string> | null = null
     const fileOf = (name: string): string | undefined => {
@@ -165,7 +167,7 @@ function hugeiconsPerIcon(): Plugin {
                 const lines = parts.map((n) => {
                     const [name, alias] = n.split(/\s+as\s+/)
                     const file = fileOf(name)
-                    return file ? `import ${alias ?? name} from '${dir}${file}'` : null
+                    return file ? `import ${alias ?? name} from '${spec}${file}'` : null
                 })
                 // A name the index does not list stays as it was, so the build says so.
                 return lines.some((l) => l === null) ? whole : lines.join('\n')
